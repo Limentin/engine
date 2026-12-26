@@ -1,11 +1,19 @@
 //! What HTTP asks of a gateway between two connections.
 
+mod ahead;
 mod body;
+mod buffer;
+mod coding;
 mod grpc;
 mod headers;
 mod websocket;
 
-pub use body::{Body, Progress, Untouched, hold, limit_idle, track};
+pub use ahead::{Ahead, read_ahead};
+pub use body::{
+  Body, Progress, TooLong, Untouched, full, hold, limit_idle, limit_size, slow_down, track,
+};
+pub use buffer::{Buffer, buffer};
+pub use coding::{choose_coding, pack, unpack};
 pub use grpc::{end_grpc_at, grpc_refusal, grpc_timeout, is_grpc};
 pub use headers::{Forwarded, join_cookies, remove_connection_headers, set_forwarded_headers};
 pub use websocket::{

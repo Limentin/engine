@@ -1,19 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_config::Config;
+use limentin_config::{Condition, Config};
 use limentin_upstream::PoolStatus;
 use serde::Serialize;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
+use crate::explain::{Question, explain};
 use crate::listen::{Places, Running, open};
 use crate::snapshot::Snapshot;
+use crate::tell::{Metrics, send_spans, tell_again_and_again};
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -34,6 +37,7 @@ struct Addresses {
   open: HashMap<SocketAddr, Running>,
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
+  metrics: Option<Metrics>,
 }
 
 #[derive(Debug, Serialize)]
@@ -91,7 +95,8 @@ impl Gateway {
       challenges: Challenges::default(),
     });
     gateway.apply(config).await?;
-    tokio::spawn(look_after_certificates(Arc::downgrade(&gateway)));
+    tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
+    tokio::spawn(look_after_files(Arc::downgrade(&gateway)));
     tokio::spawn(renew_certificates(Arc::downgrade(&gateway)));
     Ok(gateway)
   }
@@ -110,20 +115,18 @@ impl Gateway {
     self.apply_to(&mut addresses, config).await
   }
 
-  /// Uses the files of certificates again if they changed.
+  /// Reads the files that the config names again if they changed.
   async fn read_new_files(self: &Arc<Self>) {
     let mut addresses = self.addresses.lock().await;
     let now = self.snapshot();
-    let tls = Arc::clone(&now.tls);
-    if !matches!(spawn_blocking(move || tls.have_new_files()).await, Ok(true)) {
+    let config = now.config.clone();
+    if !matches!(spawn_blocking(move || now.have_new_files()).await, Ok(true)) {
       return;
     }
-    match self.apply_to(&mut addresses, now.config.clone()).await {
-      Ok(_) => log("the certificates were read again"),
+    match self.apply_to(&mut addresses, config).await {
+      Ok(_) => log("changed files were read again"),
       // Often a file that somebody is still writing.
-      Err(error) => log(&format!(
-        "new certificates, but the old ones stay in use: {error}"
-      )),
+      Err(error) => log(&format!("new files, but the old ones stay in use: {error}")),
     }
   }
 
@@ -163,6 +166,15 @@ impl Gateway {
       }
     }
 
+    // The old one stays open if the address is the same.
+    let metrics = match new.config.metrics {
+      Some(address) if addresses.metrics.as_ref().map(|open| open.address) != Some(address) => {
+        Some(Some(Metrics::open(address, Arc::downgrade(self)).await?))
+      }
+      Some(_) => None,
+      None => Some(None),
+    };
+
     let new = Arc::new(new);
     new.pools.start_checks();
     *self
@@ -170,6 +182,12 @@ impl Gateway {
       .write()
       .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
     old.make_way_for(&new);
+    if let Some(metrics) = metrics {
+      if let Some(open) = &metrics {
+        log(&format!("metrics on http://{}/metrics", open.local));
+      }
+      addresses.metrics = metrics;
+    }
     self.places.resize(limits.connections);
     for (options, listener) in opened {
       let address = options.address;
@@ -210,6 +228,55 @@ impl Gateway {
     all
   }
 
+  /// Where the metrics are.
+  pub async fn metrics_address(&self) -> Option<SocketAddr> {
+    let addresses = self.addresses.lock().await;
+    addresses.metrics.as_ref().map(|open| open.local)
+  }
+
+  /// Shows what would become of a request, one line for each step. It is sent nowhere.
+  ///
+  /// # Errors
+  /// When the question itself makes no sense.
+  pub fn explain(&self, question: Question) -> Result<Vec<String>, String> {
+    explain(&self.snapshot(), question)
+  }
+
+  /// Sends the next requests that fit, in JSON, once they are over. Dropping the channel ends it.
+  pub fn capture(
+    &self,
+    when: Option<Condition>,
+    count: usize,
+    bodies: bool,
+  ) -> UnboundedReceiver<String> {
+    self.snapshot().observer.captures.start(when, count, bodies)
+  }
+
+  /// All entries of a table, with the changes since the start.
+  ///
+  /// # Errors
+  /// When there is no such table.
+  pub async fn table(&self, name: &str) -> Result<BTreeMap<String, String>, String> {
+    let (snapshot, name) = (self.snapshot(), name.to_owned());
+    let list = spawn_blocking(move || snapshot.tables().list(&name));
+    list.await.map_err(|error| error.to_string())?
+  }
+
+  /// Changes one entry of a table until the gateway stops. Without a value, it is removed.
+  ///
+  /// # Errors
+  /// When there is no such table, or it can't have this key.
+  pub async fn change_table(
+    &self,
+    name: &str,
+    key: &str,
+    value: Option<String>,
+  ) -> Result<(), String> {
+    let (snapshot, name, key) = (self.snapshot(), name.to_owned(), key.to_owned());
+    let change = spawn_blocking(move || snapshot.tables().change(&name, &key, value));
+    change.await.map_err(|error| error.to_string())?
+  }
+
   /// Closes every address and lets open requests finish, for as long as the config allows.
   pub async fn stop(&self) {
     let limit = self.snapshot().config.limits.shutdown_timeout;
@@ -225,6 +292,9 @@ impl Gateway {
     if timeout(limit, all).await.is_err() {
       log("some requests did not finish in time and were cut");
     }
+    let snapshot = self.snapshot();
+    let _ = send_spans(&snapshot).await;
+    let _ = spawn_blocking(move || snapshot.observer.logs.finish()).await;
   }
 
   #[must_use]
@@ -278,7 +348,8 @@ impl Gateway {
           } else if server
             .routes
             .iter()
-            .all(|route| has_server(route.pool.as_str()))
+            .filter_map(|route| route.pool.as_ref())
+            .all(|pool| has_server(pool.as_str()))
           {
             "up"
           } else {
@@ -299,7 +370,7 @@ impl Gateway {
   }
 }
 
-async fn look_after_certificates(gateway: Weak<Gateway>) {
+async fn look_after_files(gateway: Weak<Gateway>) {
   let mut warned: Option<Instant> = None;
   loop {
     let Some(gateway) = gateway.upgrade() else {

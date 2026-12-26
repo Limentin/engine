@@ -8,10 +8,14 @@ use http::uri::Authority;
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
+use crate::check_observe::{check_access_log, check_traces};
+use crate::check_rule::{Names, check_counter, check_split, check_table};
 use crate::{
-  Acme, Balance, Certificate, ClientCertificates, Config, Health, HealthRequest, HostPattern, Key,
-  Limits, Listener, Network, Passive, Pool, PoolTls, PostQuantum, ProxyProtocol, Queue, Retry,
-  Route, Server, ServerState, Sticky, StickyBy, Tls, TlsVersion, Unavailable, VirtualServer, file,
+  Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
+  Config, Counter, Failing, Health, HealthRequest, HostPattern, Key, Limiter, Limits, Listener,
+  Network, Passive, Pool, PoolTls, PostQuantum, ProxyProtocol, Queue, Retry, Route, Rule, Server,
+  ServerState, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Unavailable, VirtualServer, file,
+  file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -31,9 +35,9 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-type Result<T> = std::result::Result<T, ConfigError>;
+pub type Result<T> = std::result::Result<T, ConfigError>;
 
-fn wrong<T>(message: String) -> Result<T> {
+pub fn wrong<T>(message: String) -> Result<T> {
   Err(ConfigError(message))
 }
 
@@ -52,11 +56,31 @@ pub fn check(file: file::File) -> Result<Config> {
     pools.push(pool);
   }
 
+  let names = check_names(
+    pool_names,
+    file.policies,
+    file.tables,
+    file.splits,
+    file.counters,
+    file.limiters,
+  )?;
+  let Named {
+    names: known,
+    tables,
+    splits,
+    counters,
+    limiters,
+  } = names;
+
   let mut names = HashSet::new();
   let mut taken = HashSet::new();
   let mut virtual_servers = Vec::new();
-  for server in file.virtual_servers {
-    let server = check_virtual_server(server, &pool_names)?;
+  for mut server in file.virtual_servers {
+    for route in &mut server.routes {
+      let general = file.limits.max_request_bytes;
+      route.max_request_bytes.get_or_insert(general);
+    }
+    let server = check_virtual_server(server, &known)?;
     if !names.insert(server.name.clone()) {
       return wrong(format!("two virtual servers are named {}", server.name));
     }
@@ -89,7 +113,7 @@ pub fn check(file: file::File) -> Result<Config> {
     trusted_proxies.push(network);
   }
 
-  let used = taken.iter().map(|(listen, _)| *listen).collect();
+  let used: HashSet<SocketAddr> = taken.iter().map(|(listen, _)| *listen).collect();
   let written = virtual_servers
     .iter()
     .flat_map(|server| server.listen.iter().copied())
@@ -117,7 +141,29 @@ pub fn check(file: file::File) -> Result<Config> {
     tls.any(|tls| tls.certificates.contains(name))
   };
   certificates.retain(|certificate| in_use(&certificate.name));
+  let server_names: Vec<Name> = virtual_servers
+    .iter()
+    .map(|server| server.name.clone())
+    .collect();
+  let mut access_logs = Vec::new();
+  for (number, log) in file.access_logs.into_iter().enumerate() {
+    access_logs.push(check_access_log(number + 1, log, &known, &server_names)?);
+  }
+  let traces = file.traces.map(|traces| check_traces(traces, &known));
+  let metrics = file
+    .metrics
+    .map(|metrics| match metrics.listen.parse::<SocketAddr>() {
+      Ok(address) if address.port() == 0 || !used.contains(&address) => Ok(address),
+      Ok(_) => wrong(format!(
+        "metrics: a virtual server listens on {}",
+        metrics.listen
+      )),
+      Err(_) => wrong("metrics: listen is an address such as 127.0.0.1:9145".to_owned()),
+    });
   Ok(Config {
+    access_logs,
+    metrics: metrics.transpose()?,
+    traces: traces.transpose()?,
     listeners,
     certificates,
     acme,
@@ -125,16 +171,96 @@ pub fn check(file: file::File) -> Result<Config> {
     pools,
     trusted_proxies,
     limits: check_limits(&file.limits)?,
+    tables,
+    splits,
+    counters,
+    limiters,
     admin_socket: file.admin.socket.map(PathBuf::from),
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
 }
 
-fn check_name(what: &str, text: &str) -> Result<Name> {
+struct Named {
+  names: Names,
+  tables: Vec<Table>,
+  splits: Vec<Split>,
+  counters: Vec<Counter>,
+  limiters: Vec<Limiter>,
+}
+
+/// Everything that rules can name, each part checked with those before it.
+fn check_names(
+  pools: HashSet<Name>,
+  policies: Vec<file_rule::Policy>,
+  tables: Vec<file_rule::Table>,
+  splits: Vec<file_rule::Split>,
+  counters: Vec<file_rule::Counter>,
+  limiters: Vec<file_rule::Limiter>,
+) -> Result<Named> {
+  let mut names = Names {
+    pools,
+    ..Names::default()
+  };
+  let once = |what: &str, new: bool, name: &Name| {
+    if new {
+      Ok(())
+    } else {
+      wrong(format!("two {what} are named {name}"))
+    }
+  };
+  let tables: Vec<Table> = tables.into_iter().map(check_table).collect::<Result<_>>()?;
+  for table in &tables {
+    once(
+      "tables",
+      names.tables.insert(table.name.clone()),
+      &table.name,
+    )?;
+  }
+  let splits: Vec<Split> = splits.into_iter().map(check_split).collect::<Result<_>>()?;
+  for split in &splits {
+    once(
+      "splits",
+      names.splits.insert(split.name.clone()),
+      &split.name,
+    )?;
+  }
+  let counters: Vec<Counter> = counters
+    .into_iter()
+    .map(check_counter)
+    .collect::<Result<_>>()?;
+  for counter in &counters {
+    let new = names.counters.insert(counter.name.clone());
+    once("counters", new, &counter.name)?;
+  }
+  let limiters: Vec<Limiter> = limiters
+    .into_iter()
+    .map(|limiter| names.limiter(limiter))
+    .collect::<Result<_>>()?;
+  for limiter in &limiters {
+    let new = names.limiters.insert(limiter.name.clone());
+    once("limiters", new, &limiter.name)?;
+  }
+  for policy in policies {
+    let name = check_name("policy", &policy.name)?;
+    let new = names.policies.iter().all(|(other, _)| *other != name);
+    once("policies", new, &name)?;
+    let rules = names.rules(&format!("policy {name}"), &[], policy.rules)?;
+    names.policies.push((name, rules));
+  }
+  Ok(Named {
+    names,
+    tables,
+    splits,
+    counters,
+    limiters,
+  })
+}
+
+pub fn check_name(what: &str, text: &str) -> Result<Name> {
   Name::try_from(text).or_else(|error| wrong(format!("{what} {text:?}: {error}")))
 }
 
-fn above_zero(name: &str, value: u32) -> Result<u32> {
+pub fn above_zero(name: &str, value: u32) -> Result<u32> {
   if value == 0 {
     wrong(format!("{name} must be above 0"))
   } else {
@@ -142,11 +268,11 @@ fn above_zero(name: &str, value: u32) -> Result<u32> {
   }
 }
 
-fn seconds(name: &str, value: u32) -> Result<Duration> {
+pub fn seconds(name: &str, value: u32) -> Result<Duration> {
   above_zero(name, value).map(|value| Duration::from_secs(u64::from(value)))
 }
 
-fn count(name: &str, value: u32) -> Result<usize> {
+pub fn count(name: &str, value: u32) -> Result<usize> {
   usize::try_from(above_zero(name, value)?).or_else(|_| wrong(format!("{name} is too large")))
 }
 
@@ -375,6 +501,10 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       &format!("{what}: within_seconds"),
       pool.retry.within_seconds,
     )?,
+    percent: match pool.retry.percent {
+      percent @ 0..=100 => percent,
+      _ => return wrong(format!("{what}: retry percent is at most 100")),
+    },
     statuses: pool
       .retry
       .statuses
@@ -437,6 +567,30 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
         })
       })
       .transpose()?,
+    adaptive: pool
+      .adaptive
+      .map(|adaptive| {
+        let min = count(&format!("{what}: adaptive min"), adaptive.min)?;
+        let max = count(&format!("{what}: adaptive max"), adaptive.max)?;
+        if min > max {
+          return wrong(format!("{what}: adaptive min is above max"));
+        }
+        Ok(Adaptive { min, max })
+      })
+      .transpose()?,
+    failing: pool
+      .failing
+      .map(|failing| {
+        if !(1..=99).contains(&failing.percent) {
+          return wrong(format!("{what}: failing percent is from 1 to 99"));
+        }
+        Ok(Failing {
+          percent: failing.percent,
+          window: seconds(&format!("{what}: failing seconds"), failing.seconds)?,
+          requests: above_zero(&format!("{what}: failing requests"), failing.requests)?,
+        })
+      })
+      .transpose()?,
     slow_start: Duration::from_secs(u64::from(pool.slow_start_seconds)),
     min_available: count(&format!("{what}: min_available"), pool.min_available)?,
     send_proxy_protocol: match pool.send_proxy_protocol.as_deref() {
@@ -451,6 +605,33 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
     },
     resolve_every: seconds(&format!("{what}: resolve_seconds"), pool.resolve_seconds)?,
     name,
+  })
+}
+
+fn check_compression(server: &Name, compression: file::Compression) -> Result<Compression> {
+  let what = format!("virtual server {server}: compression");
+  let mut codings = Vec::new();
+  for name in &compression.codings {
+    match Coding::parse(name) {
+      Some(coding) if !codings.contains(&coding) => codings.push(coding),
+      Some(_) => return wrong(format!("{what}: {name:?} is there twice")),
+      None => return wrong(format!("{what}: {name:?} is not gzip, br or zstd")),
+    }
+  }
+  let types: Vec<String> = compression
+    .types
+    .iter()
+    .map(|kind| kind.to_ascii_lowercase())
+    .collect();
+  if let Some(kind) = types.iter().find(|kind| !kind.contains('/')) {
+    return wrong(format!("{what}: {kind:?} is no type such as text/html"));
+  }
+  Ok(Compression {
+    codings,
+    min_bytes: compression.min_bytes,
+    types,
+    private: compression.private,
+    unpack: compression.unpack,
   })
 }
 
@@ -625,10 +806,7 @@ fn check_health(what: &str, health: &file::Health) -> Result<Health> {
   })
 }
 
-fn check_virtual_server(
-  server: file::VirtualServer,
-  pools: &HashSet<Name>,
-) -> Result<VirtualServer> {
+fn check_virtual_server(server: file::VirtualServer, known: &Names) -> Result<VirtualServer> {
   let name = check_name("virtual server", &server.name)?;
   let mut listen = Vec::new();
   for text in &server.listen.0 {
@@ -665,7 +843,24 @@ fn check_virtual_server(
     return wrong(format!("virtual server {name}: {status} is not an answer"));
   }
   Ok(VirtualServer {
-    routes: check_routes(&name, server.routes, pools)?,
+    routes: check_routes(&name, server.routes, known)?,
+    rules: known.rules(
+      &format!("virtual server {name}"),
+      &server.policies,
+      server.rules,
+    )?,
+    compression: server
+      .compression
+      .map(|compression| check_compression(&name, compression))
+      .transpose()?,
+    visitor_cookie: match server.visitor_cookie {
+      Some(cookie) if !is_cookie_name(&cookie) => {
+        return wrong(format!(
+          "virtual server {name}: {cookie:?} can't name a cookie"
+        ));
+      }
+      cookie => cookie,
+    },
     listen,
     enabled: server.enabled,
     hosts,
@@ -685,11 +880,7 @@ fn check_virtual_server(
   })
 }
 
-fn check_routes(
-  server: &Name,
-  written: Vec<file::Route>,
-  pools: &HashSet<Name>,
-) -> Result<Vec<Route>> {
+fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Result<Vec<Route>> {
   if written.is_empty() {
     return wrong(format!(
       "virtual server {server}: it needs at least one route"
@@ -698,8 +889,11 @@ fn check_routes(
   let mut paths = HashSet::new();
   let mut routes = Vec::new();
   for route in written {
-    let pool = check_name("pool", &route.pool)?;
-    if !pools.contains(&pool) {
+    let pool = match &route.pool {
+      None => None,
+      Some(pool) => Some(check_name("pool", pool)?),
+    };
+    if let Some(pool) = pool.as_ref().filter(|pool| !known.pools.contains(*pool)) {
       return wrong(format!(
         "virtual server {server}: there is no pool named {pool}"
       ));
@@ -710,7 +904,25 @@ fn check_routes(
         "virtual server {server}: two routes have the path {path}"
       ));
     }
+    let place = format!("virtual server {server}: route {path}");
+    let rules = known.rules(&place, &route.policies, route.rules)?;
+    let answers = |rule: &Rule| {
+      let mut actions = rule.actions.iter();
+      rule.when.is_none()
+        && actions.any(|action| {
+          matches!(
+            action,
+            Action::Pool(_) | Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_)
+          )
+        })
+    };
+    if pool.is_none() && !rules.iter().any(answers) {
+      return wrong(format!(
+        "{place}: it needs a pool, or a rule without a condition that gives the answer"
+      ));
+    }
     routes.push(Route {
+      rules,
       path,
       pool,
       strip_prefix: route.strip_prefix,
@@ -718,6 +930,13 @@ fn check_routes(
         .idle_seconds
         .map(|value| seconds(&format!("virtual server {server}: idle_seconds"), value))
         .transpose()?,
+      max_request: route.max_request_bytes.filter(|most| *most > 0),
+      compression: route.compression,
+      buffer: Buffering {
+        request: usize::try_from(route.buffer.request_bytes).unwrap_or(usize::MAX),
+        answer: usize::try_from(route.buffer.answer_bytes).unwrap_or(usize::MAX),
+        answer_on_disk: route.buffer.answer_disk_bytes,
+      },
     });
   }
   Ok(routes)
@@ -771,6 +990,8 @@ fn check_limits(limits: &file::Limits) -> Result<Limits> {
   let seconds = |name: &str, value: u32| seconds(&format!("limits: {name}"), value);
   Ok(Limits {
     connections: count("limits: connections", limits.connections)?,
+    buffer_folder: limits.buffer_folder.clone().into(),
+    inspect_bytes: count("limits: inspect_bytes", limits.inspect_bytes)?,
     header_timeout: seconds("header_timeout_seconds", limits.header_timeout_seconds)?,
     connect_timeout: seconds("connect_timeout_seconds", limits.connect_timeout_seconds)?,
     idle_timeout: seconds("idle_timeout_seconds", limits.idle_timeout_seconds)?,
@@ -780,6 +1001,8 @@ fn check_limits(limits: &file::Limits) -> Result<Limits> {
 
 #[cfg(test)]
 mod tests {
+  use limentin_expression::Moment;
+
   use super::*;
 
   const GOOD: &str = r#"
@@ -1060,6 +1283,140 @@ mod tests {
         .expect_err(words)
         .to_string();
       assert!(error.contains(words), "{error}");
+    }
+  }
+
+  const RULES: &str = r#"
+    [[virtual_servers]]
+    name = "web"
+    listen = "127.0.0.1:8080"
+    policies = ["common"]
+    rules = [
+      { when = 'path ~ "^/old/(.*)$"', redirect = "https://${host}/new/${1}" },
+      { when = 'split.canary == "new"', pool = "test" },
+      { when = 'status >= 500', answer = { status = 503, text = "sorry ${request_id}" } },
+    ]
+    [[virtual_servers.routes]]
+    path = "/"
+    pool = "app"
+    [[virtual_servers.routes]]
+    path = "/health"
+    rules = [{ answer = { status = 200, text = "ok" } }]
+
+    [[policies]]
+    name = "common"
+    rules = [
+      { limit = "each", headers = { set = { X-Region = "${table.regions}" }, remove = ["x-debug"] } },
+      { when = 'json.model == "big"', pool = "test" },
+      { when = 'status == 401', count = "logins" },
+    ]
+    [[tables]]
+    name = "regions"
+    by = "${client}"
+    kind = "network"
+    entries = { "10.0.0.0/8" = "inside" }
+    [[splits]]
+    name = "canary"
+    by = "${client}"
+    parts = [{ value = "new", percent = 2.5 }, { value = "old", percent = 97.5 }]
+    [[counters]]
+    name = "logins"
+    by = "${client}"
+    seconds = 60
+    [[limiters]]
+    name = "each"
+    by = "${client}"
+    requests = 10
+
+    [[pools]]
+    name = "app"
+    servers = ["127.0.0.1:9000"]
+    [[pools]]
+    name = "test"
+    servers = ["127.0.0.1:9001"]
+  "#;
+
+  #[test]
+  fn reads_rules_and_puts_policies_first() {
+    let config = Config::parse(RULES).unwrap_or_else(|error| panic!("{error}"));
+    let server = config.virtual_servers.first().expect("one");
+    let places: Vec<&str> = server
+      .rules
+      .iter()
+      .map(|rule| rule.place.as_str())
+      .collect();
+    assert_eq!(places[0], "policy common: rule 1");
+    assert_eq!(places[3], "virtual server web: rule 1");
+    let moments: Vec<Moment> = server.rules.iter().map(|rule| rule.moment).collect();
+    use Moment::{Answer, Body, Request};
+    assert_eq!(moments, [Request, Body, Answer, Request, Request, Answer]);
+    assert!(server.routes.iter().any(|route| route.pool.is_none()));
+  }
+
+  #[test]
+  fn refuses_rules_that_can_not_work() {
+    for (from, to, words) in [
+      (
+        "pool = \"test\" },\n      { when = 'status >",
+        "pool = \"none\" },\n      { when = 'status >",
+        "no pool named none",
+      ),
+      (
+        "limit = \"each\"",
+        "limit = \"all\"",
+        "no limiter named all",
+      ),
+      (
+        "split.canary ==",
+        "split.canery ==",
+        "no split named canery",
+      ),
+      ("[\"common\"]", "[\"other\"]", "no policy named other"),
+      ("count = \"logins\"", "limit = \"each\"", "too late"),
+      (
+        "redirect = \"https://${host}/new/${1}\"",
+        "redirect = \"${status}\"",
+        "isn't there yet",
+      ),
+      (
+        "redirect = \"https://${host}/new/${1}\"",
+        "rewrite = \"new\"",
+        "start with a slash",
+      ),
+      ("x-debug", "transfer-encoding", "not for rules"),
+      ("percent = 97.5", "percent = 97", "100 percent"),
+      ("10.0.0.0/8", "10.0.0.0/99", "no network"),
+      (
+        "by = \"${client}\"\n    seconds",
+        "by = \"${table.regions}\"\n    seconds",
+        "can't use tables",
+      ),
+      (
+        "by = \"${client}\"\n    requests",
+        "by = \"${status}\"\n    requests",
+        "when the request comes",
+      ),
+      (
+        "rules = [{ answer = { status = 200, text = \"ok\" } }]",
+        "",
+        "needs a pool",
+      ),
+      (
+        "status == 401",
+        "status == 401 && json.a",
+        "body of the request",
+      ),
+      (
+        "pool = \"test\" },\n      { when = 'status ==",
+        "},\n      { when = 'status ==",
+        "does nothing",
+      ),
+    ] {
+      assert!(RULES.contains(from), "{from}");
+      let error = Config::parse(&RULES.replacen(from, to, 1))
+        .expect_err(words)
+        .to_string();
+      assert!(error.contains(words), "{words}: {error}");
     }
   }
 }

@@ -32,6 +32,31 @@ impl Network {
     client.is_ipv4() == self.address.is_ipv4() && self.cut(client) == bits(self.address)
   }
 
+  /// Its first address and the length of its prefix, with IPv4 as a part of IPv6.
+  #[must_use]
+  pub fn in_ipv6(&self) -> (u128, u8) {
+    let length = if self.address.is_ipv4() {
+      self.prefix + 96
+    } else {
+      self.prefix
+    };
+    (Self::first_in_ipv6(self.address, length), length)
+  }
+
+  /// The first address of the network of this length around an address, in the same way.
+  #[must_use]
+  pub fn first_in_ipv6(address: IpAddr, length: u8) -> u128 {
+    let bits = match address.to_canonical() {
+      IpAddr::V4(address) => address.to_ipv6_mapped().to_bits(),
+      IpAddr::V6(address) => address.to_bits(),
+    };
+    let away = u32::from(128 - length.min(128));
+    bits
+      .checked_shr(away)
+      .and_then(|kept| kept.checked_shl(away))
+      .unwrap_or(0)
+  }
+
   /// The address with everything after the prefix set to zero.
   fn cut(&self, address: IpAddr) -> u128 {
     let width = if address.is_ipv4() { 32 } else { 128 };

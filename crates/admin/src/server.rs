@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fs;
 use std::io;
@@ -22,6 +23,7 @@ use tokio::sync::Semaphore;
 use tokio::time::sleep;
 
 use crate::edit::{self, Change};
+use crate::look;
 use crate::show;
 use crate::versions::{Admin, Applied, Refused};
 
@@ -220,6 +222,31 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
       let from = format!("the API: without {address} in {pool}");
       let remove = |text: &str| edit::remove_server(text, pool, address);
       applied(admin.change(&from, expected, remove).await)
+    }
+    (Method::GET, ["tables", table]) => {
+      let entries = admin.gateway().table(table).await;
+      entries
+        .map(|entries| as_json(&json!(entries)))
+        .map_err(|error| (StatusCode::NOT_FOUND, error))
+    }
+    (Method::PATCH, ["tables", table]) => {
+      let changes: BTreeMap<String, Option<String>> = from_json(&body().await?)?;
+      for (key, value) in changes {
+        let change = admin.gateway().change_table(table, &key, value).await;
+        change.map_err(|error| refused(&error))?;
+      }
+      Ok(as_json(&json!({ "changed": true })))
+    }
+    (Method::POST, ["explain"]) => {
+      let asked = from_json(&body().await?)?;
+      look::explain(admin.gateway(), asked)
+        .map(as_text)
+        .map_err(|error| bad(&error))
+    }
+    (Method::POST, ["capture"]) => {
+      let asked = from_json(&body().await?)?;
+      let lines = look::capture(admin.gateway(), asked).await;
+      lines.map(as_text).map_err(|error| bad(&error))
     }
     _ => Err(not_found()),
   }

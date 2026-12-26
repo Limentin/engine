@@ -1,0 +1,214 @@
+use limentin_base::Name;
+
+use crate::{ExpressionError, wrong};
+
+/// One thing that a rule can ask about.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum Field {
+  Method,
+  Host,
+  /// Cleaned up: `%61` is `a`, and `//` is `/`.
+  Path,
+  /// The path before any rule changed it.
+  SentPath,
+  /// The names of the config for the virtual server and the route that took the request.
+  VirtualServer,
+  Route,
+  /// All of it, without the `?`.
+  Query,
+  /// `http` or `https`.
+  Scheme,
+  /// `1.1` or `2`.
+  Version,
+  /// The address of the client, behind trusted proxies the one that they name.
+  Client,
+  /// Of the address that the client connected to.
+  Port,
+  RequestId,
+  /// The same for the whole way of a request through several programs.
+  TraceId,
+  /// The value of the cookie that tells the visitors of a virtual server apart.
+  Visitor,
+  /// The private connection of a cloud (AWS, Azure or Google) through which the client came.
+  PrivateLink,
+  /// Who signed in with a password.
+  User,
+  /// The first value of one header of the request, by its lowercase name.
+  Header(String),
+  /// One value of the query, decoded.
+  QueryValue(String),
+  Cookie(String),
+  TlsVersion,
+  /// The host that the client asked for in the handshake.
+  TlsHost,
+  /// `yes` when the keys are safe from a quantum computer.
+  TlsPostQuantum,
+  /// Of the certificate of the client.
+  TlsClientSubject,
+  TlsClientSerial,
+  /// In UTC.
+  Time(TimePart),
+  /// What a table of the config says about this request.
+  Table(Name),
+  /// Which part of a split this request belongs to.
+  Split(Name),
+  /// How often something happened, counted by the config's `[[counters]]`.
+  Counter(Name),
+  /// A value of the body, for requests with JSON.
+  Json(Vec<String>),
+  /// A value of the token in `Authorization`. Nobody checked its signature.
+  Token(Vec<String>),
+  /// Of the answer.
+  Status,
+  /// One header of the answer.
+  AnswerHeader(String),
+  /// The address of the server that answered.
+  Server,
+  /// Milliseconds until its answer began.
+  ServerTime,
+  /// Milliseconds until the client had everything.
+  Duration,
+  /// Of the body that the client got.
+  BytesSent,
+  /// `yes`, or `no` if the answer broke off.
+  Finished,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum TimePart {
+  /// 0 to 23.
+  Hour,
+  Minute,
+  /// `mon` to `sun`.
+  Weekday,
+  /// `2026-12-26`.
+  Date,
+  /// `2026-12-26T09:30:00.123Z`.
+  Stamp,
+}
+
+/// When something is known.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Moment {
+  /// The head of the request is there.
+  Request,
+  /// Its body is there too, which means waiting for it.
+  Body,
+  /// The backend has answered.
+  Answer,
+  /// The client has everything.
+  End,
+}
+
+/// Those that need nothing more than their name.
+const PLAIN: [(&str, Field); 32] = [
+  ("method", Field::Method),
+  ("host", Field::Host),
+  ("path", Field::Path),
+  ("sent_path", Field::SentPath),
+  ("virtual_server", Field::VirtualServer),
+  ("route", Field::Route),
+  ("trace_id", Field::TraceId),
+  ("visitor", Field::Visitor),
+  ("private_link", Field::PrivateLink),
+  ("server_ms", Field::ServerTime),
+  ("duration_ms", Field::Duration),
+  ("bytes_sent", Field::BytesSent),
+  ("finished", Field::Finished),
+  ("query", Field::Query),
+  ("scheme", Field::Scheme),
+  ("version", Field::Version),
+  ("client", Field::Client),
+  ("port", Field::Port),
+  ("request_id", Field::RequestId),
+  ("user", Field::User),
+  ("status", Field::Status),
+  ("server", Field::Server),
+  ("tls.version", Field::TlsVersion),
+  ("tls.host", Field::TlsHost),
+  ("tls.post_quantum", Field::TlsPostQuantum),
+  ("tls.client_subject", Field::TlsClientSubject),
+  ("tls.client_serial", Field::TlsClientSerial),
+  ("time.hour", Field::Time(TimePart::Hour)),
+  ("time.minute", Field::Time(TimePart::Minute)),
+  ("time.weekday", Field::Time(TimePart::Weekday)),
+  ("time.stamp", Field::Time(TimePart::Stamp)),
+  ("time.date", Field::Time(TimePart::Date)),
+];
+
+const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, client, port, request_id, trace_id, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, finished, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
+tls.version, tls.host, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
+time.minute, time.weekday, time.date and time.stamp";
+
+impl Field {
+  pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {
+    let named = |name: &str| {
+      Name::try_from(name).map_err(|error| ExpressionError(format!("{text}: {error}")))
+    };
+    let steps = |path: &str| path.split('.').map(str::to_owned).collect();
+    if let Some((_, field)) = PLAIN.iter().find(|(name, _)| *name == text) {
+      return Ok(field.clone());
+    }
+    let field = match text.split_once('.') {
+      None => return wrong(format!("there is no {text:?}, only {KNOWN}")),
+      Some((_, "")) => return wrong(format!("{text:?} needs a name after the dot")),
+      Some(("header", name)) => Self::Header(name.to_ascii_lowercase()),
+      Some(("answer", name)) => Self::AnswerHeader(name.to_ascii_lowercase()),
+      Some(("query", name)) => Self::QueryValue(name.to_owned()),
+      Some(("cookie", name)) => Self::Cookie(name.to_owned()),
+      Some(("json", path)) => Self::Json(steps(path)),
+      Some(("token", path)) => Self::Token(steps(path)),
+      Some(("table", name)) => Self::Table(named(name)?),
+      Some(("split", name)) => Self::Split(named(name)?),
+      Some(("counter", name)) => Self::Counter(named(name)?),
+      Some(_) => return wrong(format!("there is no {text:?}, only {KNOWN}")),
+    };
+    Ok(field)
+  }
+
+  /// As it is written in a rule.
+  #[must_use]
+  pub fn name(&self) -> String {
+    let path = |start: &str, path: &[String]| format!("{start}.{}", path.join("."));
+    let plain = match self {
+      Self::Header(name) => return format!("header.{name}"),
+      Self::AnswerHeader(name) => return format!("answer.{name}"),
+      Self::QueryValue(name) => return format!("query.{name}"),
+      Self::Cookie(name) => return format!("cookie.{name}"),
+      Self::Table(name) => return format!("table.{name}"),
+      Self::Split(name) => return format!("split.{name}"),
+      Self::Counter(name) => return format!("counter.{name}"),
+      Self::Json(steps) => return path("json", steps),
+      Self::Token(steps) => return path("token", steps),
+      other => PLAIN.iter().find(|(_, field)| field == other),
+    };
+    plain.map_or("?", |(name, _)| *name).to_owned()
+  }
+
+  /// Whether its value always is a number.
+  #[must_use]
+  pub fn is_number(&self) -> bool {
+    matches!(
+      self,
+      Self::Port
+        | Self::Status
+        | Self::ServerTime
+        | Self::Duration
+        | Self::BytesSent
+        | Self::Counter(_)
+    )
+  }
+
+  /// When its value is known. Tables, splits and counters have a key of their own, which the config
+  /// keeps to what is known from the start.
+  #[must_use]
+  pub fn moment(&self) -> Moment {
+    match self {
+      Self::Status | Self::AnswerHeader(_) | Self::Server | Self::ServerTime => Moment::Answer,
+      Self::Duration | Self::BytesSent | Self::Finished => Moment::End,
+      Self::Json(_) => Moment::Body,
+      _ => Moment::Request,
+    }
+  }
+}

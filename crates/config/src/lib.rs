@@ -2,8 +2,12 @@
 //! A [`Config`] that exists is valid.
 
 mod check;
+mod check_observe;
+mod check_rule;
 mod file;
-mod network;
+mod file_rule;
+mod observe;
+mod rule;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -14,7 +18,39 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
 pub use check::ConfigError;
-pub use network::Network;
+pub use limentin_expression::{Condition, Field, Moment, Network, Template};
+pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
+pub use rule::{
+  Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
+  Fault, Fetch, HeaderChange, Limiter, Password, Rate, Rule, Share, Split, Table, TableKind,
+  read_range,
+};
+
+/// Names of headers and values under which secrets usually travel.
+pub const SECRETS: [&str; 22] = [
+  "access_token",
+  "api_key",
+  "apikey",
+  "authorization",
+  "client_secret",
+  "code",
+  "cookie",
+  "id_token",
+  "key",
+  "passwd",
+  "password",
+  "proxy-authorization",
+  "refresh_token",
+  "secret",
+  "session",
+  "set-cookie",
+  "sig",
+  "signature",
+  "token",
+  "x-amz-security-token",
+  "x-amz-signature",
+  "x-api-key",
+];
 
 /// A whole config, checked.
 #[derive(Clone, Debug)]
@@ -29,6 +65,14 @@ pub struct Config {
   /// Who may say, in a header or with the PROXY protocol, which client it speaks for.
   pub trusted_proxies: Vec<Network>,
   pub limits: Limits,
+  pub tables: Vec<Table>,
+  pub splits: Vec<Split>,
+  pub counters: Vec<Counter>,
+  pub limiters: Vec<Limiter>,
+  pub access_logs: Vec<AccessLog>,
+  /// Where Prometheus finds the metrics.
+  pub metrics: Option<SocketAddr>,
+  pub traces: Option<Traces>,
   /// Where the config API listens. Without it there is none.
   pub admin_socket: Option<PathBuf>,
   /// Signs sticky cookies. Without it, the cookies of one run mean nothing to the next.
@@ -45,6 +89,11 @@ pub struct VirtualServer {
   /// Empty: every host that no other virtual server on this address names.
   pub hosts: Vec<HostPattern>,
   pub routes: Vec<Route>,
+  /// They run before a route is chosen.
+  pub rules: Vec<Rule>,
+  pub compression: Option<Compression>,
+  /// The cookie that tells visitors apart. The gateway sets it for those without one.
+  pub visitor_cookie: Option<String>,
   /// Requests at the same time. More get status 503.
   pub concurrent_requests: Option<usize>,
   /// More get status 429.
@@ -152,11 +201,18 @@ pub enum HostPattern {
 pub struct Route {
   /// Starts with a slash and doesn't end with one, except `/` itself.
   pub path: String,
-  pub pool: Name,
+  /// Without it, its rules always give the answer.
+  pub pool: Option<Name>,
+  pub rules: Vec<Rule>,
   /// The backend gets the path without `path` in front.
   pub strip_prefix: bool,
   /// Instead of the general limit: how long an answer or a WebSocket may stay silent.
   pub idle: Option<Duration>,
+  /// Of the body of a request. A longer one is refused.
+  pub max_request: Option<u64>,
+  /// Whether the compression of the virtual server is for this route too.
+  pub compression: bool,
+  pub buffer: Buffering,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +226,10 @@ pub struct Pool {
   pub passive: Passive,
   pub retry: Retry,
   pub queue: Option<Queue>,
+  /// Finds the limit of each server by itself.
+  pub adaptive: Option<Adaptive>,
+  /// Refuses a part of the requests while too many of them fail.
+  pub failing: Option<Failing>,
   /// The time in which a server that came back works up to its full share.
   pub slow_start: Duration,
   /// With fewer usable servers in the first group, the next group joins in.
@@ -292,8 +352,27 @@ pub struct Retry {
   pub attempts: u32,
   /// No new try after this time.
   pub within: Duration,
+  /// Second tries for each 100 requests. 100 of them are always saved up at first.
+  pub percent: u32,
   /// Answers that count as a failure of the server, for requests that may be repeated.
   pub statuses: Vec<StatusCode>,
+}
+
+/// The bounds for the requests at the same time that a server gets.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Adaptive {
+  pub min: usize,
+  pub max: usize,
+}
+
+/// When a pool fails so much that asking it less helps it most.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Failing {
+  /// From this part of failed requests on. An answer with status 500 or more is one.
+  pub percent: u32,
+  pub window: Duration,
+  /// With fewer requests within that time, nobody can say.
+  pub requests: u32,
 }
 
 /// Requests that wait when every server is at its limit.
@@ -319,6 +398,10 @@ pub struct Limits {
   pub connect_timeout: Duration,
   /// Without any progress, in either direction.
   pub idle_timeout: Duration,
+  /// Of a body that a rule wants to read. A longer one is refused.
+  pub inspect_bytes: usize,
+  /// For files of bodies that don't fit in memory. They have no name there.
+  pub buffer_folder: PathBuf,
   /// For open requests to finish when the gateway stops.
   pub shutdown_timeout: Duration,
 }

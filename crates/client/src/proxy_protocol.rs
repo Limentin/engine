@@ -15,6 +15,24 @@ const LONGEST_V1: usize = 107;
 /// Far more than addresses and the usual extras need.
 const LONGEST_V2: usize = 4096;
 
+/// Whom a proxy speaks for.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Named {
+  pub client: SocketAddr,
+  /// The private connection of a cloud through which the client came: an endpoint of AWS such as
+  /// `vpce-08d2bf15fac5001c9`, or the number that Azure or Google gave it.
+  pub private_link: Option<String>,
+}
+
+impl From<SocketAddr> for Named {
+  fn from(client: SocketAddr) -> Self {
+    Self {
+      client,
+      private_link: None,
+    }
+  }
+}
+
 #[derive(Debug)]
 pub enum HeaderError {
   Read(io::Error),
@@ -46,7 +64,7 @@ impl From<io::Error> for HeaderError {
 /// When the connection breaks or starts with something else.
 pub async fn read_header<S: AsyncRead + Unpin>(
   stream: &mut S,
-) -> Result<Option<SocketAddr>, HeaderError> {
+) -> Result<Option<Named>, HeaderError> {
   let mut start = [0; 12];
   stream.read_exact(&mut start).await?;
   if &start == SIGNATURE {
@@ -72,7 +90,7 @@ pub async fn read_header<S: AsyncRead + Unpin>(
   read_v1(&line)
 }
 
-fn read_v1(line: &[u8]) -> Result<Option<SocketAddr>, HeaderError> {
+fn read_v1(line: &[u8]) -> Result<Option<Named>, HeaderError> {
   let line = std::str::from_utf8(line).map_err(|_| HeaderError::Invalid)?;
   let line = line.strip_suffix("\r\n").ok_or(HeaderError::Invalid)?;
   let mut words = line.split(' ');
@@ -104,11 +122,11 @@ fn read_v1(line: &[u8]) -> Result<Option<SocketAddr>, HeaderError> {
     _ => return Err(HeaderError::Invalid),
   };
   source
-    .map(|source| Some(SocketAddr::new(source, port)))
+    .map(|source| Some(SocketAddr::new(source, port).into()))
     .map_err(|_| HeaderError::Invalid)
 }
 
-fn read_v2(version: u8, family: u8, body: &[u8]) -> Result<Option<SocketAddr>, HeaderError> {
+fn read_v2(version: u8, family: u8, body: &[u8]) -> Result<Option<Named>, HeaderError> {
   match version {
     0x20 => return Ok(None),
     0x21 => {}
@@ -118,13 +136,23 @@ fn read_v2(version: u8, family: u8, body: &[u8]) -> Result<Option<SocketAddr>, H
     // TCP over IPv4: two addresses, two ports.
     0x11 => {
       let (source, rest) = body.split_first_chunk::<4>().ok_or(HeaderError::Invalid)?;
-      let port = port_after::<4>(rest)?;
-      Ok(Some((*source, port).into()))
+      let (port, more) = port_after::<4>(rest)?;
+      let client = (*source, port).into();
+      let private_link = private_link(more);
+      Ok(Some(Named {
+        client,
+        private_link,
+      }))
     }
     0x21 => {
       let (source, rest) = body.split_first_chunk::<16>().ok_or(HeaderError::Invalid)?;
-      let port = port_after::<16>(rest)?;
-      Ok(Some((*source, port).into()))
+      let (port, more) = port_after::<16>(rest)?;
+      let client = (*source, port).into();
+      let private_link = private_link(more);
+      Ok(Some(Named {
+        client,
+        private_link,
+      }))
     }
     // Not said, or a Unix socket.
     0x00 | 0x31 => Ok(None),
@@ -132,14 +160,45 @@ fn read_v2(version: u8, family: u8, body: &[u8]) -> Result<Option<SocketAddr>, H
   }
 }
 
-/// The first port after the second address, if both ports are there.
-fn port_after<const ADDRESS: usize>(rest: &[u8]) -> Result<u16, HeaderError> {
+/// Looks through what follows the addresses: a kind, a length and that many bytes, again and again.
+/// Every cloud has a kind of its own.
+fn private_link(mut rest: &[u8]) -> Option<String> {
+  while let Some(([kind, high, low], after)) = rest.split_first_chunk::<3>() {
+    let length = usize::from(u16::from_be_bytes([*high, *low]));
+    let (value, after) = after.split_at_checked(length)?;
+    rest = after;
+    match (kind, value) {
+      (0xEA, [1, name @ ..]) => {
+        let is_name = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'-';
+        let name = std::str::from_utf8(name).ok()?;
+        return name.as_bytes().iter().all(is_name).then(|| name.to_owned());
+      }
+      (0xEE, [1, id @ ..]) => {
+        return id
+          .try_into()
+          .ok()
+          .map(|id| u32::from_le_bytes(id).to_string());
+      }
+      (0xE0, id) => {
+        return id
+          .try_into()
+          .ok()
+          .map(|id| u64::from_be_bytes(id).to_string());
+      }
+      _ => {}
+    }
+  }
+  None
+}
+
+/// The first port after the second address, if both ports are there, and what follows them.
+fn port_after<const ADDRESS: usize>(rest: &[u8]) -> Result<(u16, &[u8]), HeaderError> {
   let (_, ports) = rest
     .split_first_chunk::<ADDRESS>()
     .ok_or(HeaderError::Invalid)?;
-  let (ports, _) = ports.split_first_chunk::<4>().ok_or(HeaderError::Invalid)?;
+  let (ports, rest) = ports.split_first_chunk::<4>().ok_or(HeaderError::Invalid)?;
   let [high, low, ..] = *ports;
-  Ok(u16::from_be_bytes([high, low]))
+  Ok((u16::from_be_bytes([high, low]), rest))
 }
 
 /// The header to send to a backend.
@@ -210,8 +269,34 @@ mod tests {
   /// The client in the header, and what is left for the next reader.
   async fn read(bytes: &[u8]) -> Result<(Option<SocketAddr>, Vec<u8>), HeaderError> {
     let mut stream = bytes;
-    let client = read_header(&mut stream).await?;
-    Ok((client, stream.to_vec()))
+    let named = read_header(&mut stream).await?;
+    Ok((named.map(|named| named.client), stream.to_vec()))
+  }
+
+  #[tokio::test]
+  async fn knows_the_private_links_of_the_clouds() {
+    let address: SocketAddr = "1.2.3.4:5".parse().expect("an address");
+    for (more, wanted) in [
+      (
+        b"\x04\x00\x01x\xEA\x00\x09\x01vpce-08d".as_slice(),
+        Some("vpce-08d"),
+      ),
+      (b"\xEE\x00\x05\x01\x01\x00\x00\x01", Some("16777217")),
+      (b"\xE0\x00\x08\0\0\0\0\0\0\x01\0", Some("256")),
+      (b"\xEA\x00\x05\x01a\nbc", None),
+      (b"\xEA\xff\xff\x01", None),
+      (b"\xEA", None),
+      (b"", None),
+    ] {
+      let mut bytes = write_header(ProxyProtocol::V2, address, address);
+      let length = u16::try_from(12 + more.len()).expect("short");
+      bytes.splice(14..16, length.to_be_bytes());
+      bytes.extend_from_slice(more);
+      let named = read_header(&mut bytes.as_slice()).await.expect("a header");
+      let named = named.expect("a client");
+      assert_eq!(named.client, address);
+      assert_eq!(named.private_link.as_deref(), wanted, "{more:?}");
+    }
   }
 
   #[tokio::test]

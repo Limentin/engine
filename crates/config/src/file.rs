@@ -1,11 +1,15 @@
 //! The file as it is written, before any check.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+
+use crate::SECRETS;
+use crate::file_rule::{Counter, Limiter, Policy, Rule, Split, Table};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +28,64 @@ pub struct File {
   pub limits: Limits,
   #[serde(default)]
   pub admin: Admin,
+  #[serde(default)]
+  pub policies: Vec<Policy>,
+  #[serde(default)]
+  pub tables: Vec<Table>,
+  #[serde(default)]
+  pub splits: Vec<Split>,
+  #[serde(default)]
+  pub counters: Vec<Counter>,
+  #[serde(default)]
+  pub limiters: Vec<Limiter>,
+  #[serde(default)]
+  pub access_logs: Vec<AccessLog>,
+  pub metrics: Option<Metrics>,
+  pub traces: Option<Traces>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccessLog {
+  pub file: Option<String>,
+  pub syslog: Option<String>,
+  pub line: Option<String>,
+  pub fields: Option<BTreeMap<String, String>>,
+  pub when: Option<String>,
+  #[serde(default = "all_percent")]
+  pub percent: f64,
+  pub virtual_servers: Option<OneOrMany>,
+  #[serde(default = "secrets")]
+  pub mask: Vec<String>,
+  pub sessions: Option<Sessions>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Sessions {
+  pub by: String,
+  #[serde(default = "half_an_hour")]
+  pub idle_seconds: u32,
+  #[serde(default = "entries")]
+  pub entries: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Metrics {
+  pub listen: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Traces {
+  pub pool: String,
+  #[serde(default = "traces_path")]
+  pub path: String,
+  #[serde(default = "all_percent")]
+  pub percent: f64,
+  #[serde(default = "own_name")]
+  pub service: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -42,6 +104,12 @@ pub struct VirtualServer {
   #[serde(default)]
   pub hosts: Vec<String>,
   pub routes: Vec<Route>,
+  #[serde(default)]
+  pub policies: Vec<String>,
+  #[serde(default)]
+  pub rules: Vec<Rule>,
+  pub compression: Option<Compression>,
+  pub visitor_cookie: Option<String>,
   pub concurrent_requests: Option<u32>,
   pub requests_per_second: Option<u32>,
   #[serde(default)]
@@ -131,10 +199,62 @@ pub struct ClientCertificates {
 #[serde(deny_unknown_fields)]
 pub struct Route {
   pub path: String,
-  pub pool: String,
+  pub pool: Option<String>,
+  #[serde(default)]
+  pub policies: Vec<String>,
+  #[serde(default)]
+  pub rules: Vec<Rule>,
   #[serde(default)]
   pub strip_prefix: bool,
   pub idle_seconds: Option<u32>,
+  pub max_request_bytes: Option<u64>,
+  #[serde(default = "yes")]
+  pub compression: bool,
+  #[serde(default)]
+  pub buffer: Buffering,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Buffering {
+  pub request_bytes: u32,
+  pub answer_bytes: u32,
+  pub answer_disk_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Compression {
+  pub codings: Vec<String>,
+  pub min_bytes: u64,
+  pub types: Vec<String>,
+  pub private: bool,
+  pub unpack: bool,
+}
+
+impl Default for Compression {
+  fn default() -> Self {
+    let all = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    Self {
+      codings: all(&["zstd", "br", "gzip"]),
+      min_bytes: 1024,
+      types: all(&[
+        "application/javascript",
+        "application/json",
+        "application/manifest+json",
+        "application/wasm",
+        "application/xml",
+        "image/svg+xml",
+        "text/css",
+        "text/html",
+        "text/javascript",
+        "text/plain",
+        "text/xml",
+      ]),
+      private: false,
+      unpack: false,
+    }
+  }
 }
 
 #[derive(Deserialize)]
@@ -152,6 +272,8 @@ pub struct Pool {
   #[serde(default)]
   pub retry: Retry,
   pub queue: Option<Queue>,
+  pub adaptive: Option<Adaptive>,
+  pub failing: Option<Failing>,
   #[serde(default)]
   pub slow_start_seconds: u32,
   #[serde(default = "one")]
@@ -244,6 +366,7 @@ impl Default for Passive {
 pub struct Retry {
   pub attempts: u32,
   pub within_seconds: u32,
+  pub percent: u32,
   pub statuses: Vec<u16>,
 }
 
@@ -252,9 +375,29 @@ impl Default for Retry {
     Self {
       attempts: 2,
       within_seconds: 5,
+      percent: 20,
       statuses: Vec::new(),
     }
   }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adaptive {
+  #[serde(default = "one")]
+  pub min: u32,
+  #[serde(default = "thousand")]
+  pub max: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failing {
+  pub percent: u32,
+  #[serde(default = "ten")]
+  pub seconds: u32,
+  #[serde(default = "twenty")]
+  pub requests: u32,
 }
 
 #[derive(Deserialize)]
@@ -272,6 +415,9 @@ pub struct Limits {
   pub connect_timeout_seconds: u32,
   pub idle_timeout_seconds: u32,
   pub shutdown_timeout_seconds: u32,
+  pub max_request_bytes: u64,
+  pub inspect_bytes: u32,
+  pub buffer_folder: String,
 }
 
 impl Default for Limits {
@@ -282,6 +428,9 @@ impl Default for Limits {
       connect_timeout_seconds: 5,
       idle_timeout_seconds: 60,
       shutdown_timeout_seconds: 30,
+      max_request_bytes: 0,
+      inspect_bytes: 65_536,
+      buffer_folder: std::env::temp_dir().to_string_lossy().into_owned(),
     }
   }
 }
@@ -303,6 +452,27 @@ fn five() -> u32 {
 }
 fn ten() -> u32 {
   10
+}
+fn twenty() -> u32 {
+  20
+}
+fn thousand() -> u32 {
+  1000
+}
+fn all_percent() -> f64 {
+  100.0
+}
+fn half_an_hour() -> u32 {
+  1800
+}
+fn traces_path() -> String {
+  "/v1/traces".to_owned()
+}
+fn own_name() -> String {
+  "limentin".to_owned()
+}
+fn secrets() -> Vec<String> {
+  SECRETS.map(str::to_owned).into()
 }
 fn backlog() -> u32 {
   1024

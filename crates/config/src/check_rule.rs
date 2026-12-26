@@ -1,0 +1,525 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use http::{HeaderName, HeaderValue, StatusCode};
+use limentin_base::Name;
+use limentin_expression::{Condition, Field, Moment, Template};
+
+use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
+use crate::file::TextOr;
+use crate::{
+  Action, Answer, AnswerBody, Ask, CookieChange, Copy, Counter, Fault, Fetch, HeaderChange,
+  Limiter, Password, Rate, Rule, Share, Split, Table, TableKind, file_rule as file,
+};
+
+/// These belong to one connection or to the length of a body, and a rule would only break them.
+const NOT_FOR_RULES: [&str; 9] = [
+  "connection",
+  "content-length",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+  "http2-settings",
+];
+
+/// What a config names, for rules that use it.
+#[derive(Default)]
+pub struct Names {
+  pub pools: HashSet<Name>,
+  pub tables: HashSet<Name>,
+  pub splits: HashSet<Name>,
+  pub counters: HashSet<Name>,
+  pub limiters: HashSet<Name>,
+  pub policies: Vec<(Name, Vec<Rule>)>,
+}
+
+impl Names {
+  /// The rules of the named policies, then the own ones.
+  pub fn rules(&self, place: &str, policies: &[String], own: Vec<file::Rule>) -> Result<Vec<Rule>> {
+    let mut rules = Vec::new();
+    for name in policies {
+      let name = check_name("policy", name)?;
+      let Some((_, policy)) = self.policies.iter().find(|(other, _)| *other == name) else {
+        return wrong(format!("{place}: there is no policy named {name}"));
+      };
+      rules.extend(policy.iter().cloned());
+    }
+    for (number, rule) in own.into_iter().enumerate() {
+      rules.push(self.rule(format!("{place}: rule {}", number + 1), rule)?);
+    }
+    Ok(rules)
+  }
+
+  fn rule(&self, place: String, rule: file::Rule) -> Result<Rule> {
+    let when = match &rule.when {
+      None => None,
+      Some(text) => {
+        Some(Condition::parse(text).or_else(|error| wrong(format!("{place}: when: {error}")))?)
+      }
+    };
+    if let Some(when) = &when {
+      self.fields(&place, when.fields())?;
+    }
+    let is_json = |field: &Field| matches!(field, Field::Json(_));
+    if let Some(when) = &when
+      && when.moment() == Moment::Answer
+      && when.fields().any(is_json)
+    {
+      return wrong(json_too_late(&place));
+    }
+    let too_late = "a rule can't know how the request ends";
+    if when.as_ref().map(Condition::moment) == Some(Moment::End) {
+      return wrong(format!("{place}: {too_late}"));
+    }
+    let last = rule.last;
+    let after_answer = when.as_ref().map(Condition::moment) == Some(Moment::Answer);
+    let actions = self.actions(&place, rule, after_answer)?;
+    if actions.is_empty() && !last {
+      return wrong(format!("{place}: it does nothing"));
+    }
+    let mut moment = when.as_ref().map_or(Moment::Request, Condition::moment);
+    for action in &actions {
+      let (known, template) = needs(action);
+      if after_answer && known != Moment::Answer {
+        return wrong(format!(
+          "{place}: its condition is about the answer, and then it is too late for all but \
+           answer_headers, cookies, fix_redirects, count, redirect, answer and fetch"
+        ));
+      }
+      let Some(template) = template else { continue };
+      match template.moment() {
+        Moment::End => return wrong(format!("{place}: {too_late}")),
+        Moment::Answer if !after_answer && (known == Moment::Request || ends(action)) => {
+          return wrong(format!(
+            "{place}: {:?} needs the answer, which isn't there yet",
+            template.text()
+          ));
+        }
+        // It is read before the request goes on, or never.
+        Moment::Body if !after_answer => moment = moment.max(Moment::Body),
+        _ => {}
+      }
+      if after_answer && template.fields().any(is_json) {
+        return wrong(json_too_late(&place));
+      }
+      if template.uses_found() && when.is_none() {
+        return wrong(format!(
+          "{place}: {:?} needs a condition with ~",
+          template.text()
+        ));
+      }
+    }
+    if after_answer && last {
+      return wrong(format!("{place}: last is only for rules before the answer"));
+    }
+    Ok(Rule {
+      place,
+      when,
+      moment,
+      actions,
+      last,
+    })
+  }
+
+  /// In the order in which they are done.
+  fn actions(&self, place: &str, rule: file::Rule, after_answer: bool) -> Result<Vec<Action>> {
+    let mut actions = Vec::new();
+    for name in rule.limit.into_iter().flat_map(|names| names.0) {
+      let name = known(place, "limiter", &name, &self.limiters)?;
+      actions.push(Action::Limit(name));
+    }
+    if let Some(password) = rule.password {
+      let quoted = format!("Basic realm=\"{}\"", password.realm);
+      actions.push(Action::Password(Password {
+        file: password.file.into(),
+        realm: match HeaderValue::from_str(&quoted) {
+          Ok(value) if !password.realm.contains(['"', '\\']) => value,
+          _ => {
+            return wrong(format!(
+              "{place}: realm {:?} has a letter that it can't have",
+              password.realm
+            ));
+          }
+        },
+      }));
+    }
+    if let Some(ask) = rule.ask {
+      actions.push(Action::Ask(Ask {
+        pool: known(place, "pool", &ask.pool, &self.pools)?,
+        path: self.path(place, &ask.path)?,
+        copy_headers: ask
+          .copy_headers
+          .iter()
+          .map(|name| header(place, name))
+          .collect::<Result<_>>()?,
+      }));
+    }
+    for name in rule.count.into_iter().flat_map(|names| names.0) {
+      let name = known(place, "counter", &name, &self.counters)?;
+      actions.push(Action::Count(name));
+    }
+    let changes = self.header_changes(place, rule.headers)?;
+    actions.extend(changes.into_iter().map(Action::Header));
+    if let Some(text) = &rule.rewrite {
+      actions.push(Action::Rewrite(self.path(place, text)?));
+    }
+    if let Some(pool) = &rule.pool {
+      actions.push(Action::Pool(known(place, "pool", pool, &self.pools)?));
+    }
+    if let Some(copy) = rule.copy_to {
+      let (pool, percent) = match copy {
+        TextOr::Text(pool) => (pool, 100.0),
+        TextOr::Table(copy) => (copy.pool, copy.percent),
+      };
+      actions.push(Action::CopyTo(Copy {
+        pool: known(place, "pool", &pool, &self.pools)?,
+        share: share(place, percent)?,
+      }));
+    }
+    if let Some(fault) = rule.fault {
+      if fault.delay_ms == 0 && fault.status.is_none() {
+        return wrong(format!("{place}: a fault needs delay_ms or status"));
+      }
+      actions.push(Action::Fault(Fault {
+        share: share(place, fault.percent)?,
+        delay: Duration::from_millis(u64::from(fault.delay_ms)),
+        status: fault.status.map(|code| status(place, code)).transpose()?,
+      }));
+    }
+    if rule.fix_redirects {
+      actions.push(Action::FixRedirects);
+    }
+    if let Some(cookies) = rule.cookies {
+      actions.push(Action::Cookies(cookie_change(place, cookies)?));
+    }
+    let changes = self.header_changes(place, rule.answer_headers)?;
+    actions.extend(changes.into_iter().map(Action::AnswerHeader));
+    let mut endings = 0;
+    if let Some(redirect) = rule.redirect {
+      let (to, code) = match redirect {
+        TextOr::Text(to) => (to, 302),
+        TextOr::Table(redirect) => (redirect.to, redirect.status),
+      };
+      if ![301, 302, 303, 307, 308].contains(&code) {
+        return wrong(format!("{place}: {code} is not a redirect"));
+      }
+      let to = self.template(place, &to)?;
+      actions.push(Action::Redirect(to, status(place, code)?));
+      endings += 1;
+    }
+    if let Some(answer) = rule.answer {
+      actions.push(Action::Answer(self.answer(place, answer, after_answer)?));
+      endings += 1;
+    }
+    if let Some(fetch) = rule.fetch {
+      actions.push(Action::Fetch(Fetch {
+        pool: known(place, "pool", &fetch.pool, &self.pools)?,
+        path: self.path(place, &fetch.path)?,
+        status: fetch.status.map(|code| status(place, code)).transpose()?,
+      }));
+      endings += 1;
+    }
+    if endings > 1 {
+      return wrong(format!(
+        "{place}: write only one of redirect, answer and fetch"
+      ));
+    }
+    Ok(actions)
+  }
+
+  fn answer(&self, place: &str, answer: file::Answer, after_answer: bool) -> Result<Answer> {
+    if after_answer && answer.status.is_none() {
+      return wrong(format!(
+        "{place}: this answer needs its status, or an error would look like a success"
+      ));
+    }
+    Ok(Answer {
+      status: status(place, answer.status.unwrap_or(200))?,
+      content_type: HeaderValue::from_str(&answer.content_type)
+        .or_else(|_| wrong(format!("{place}: {:?} is no type", answer.content_type)))?,
+      body: match (answer.text, answer.file) {
+        (Some(_), Some(_)) => {
+          return wrong(format!("{place}: an answer has a text or a file"));
+        }
+        (text, None) => AnswerBody::Text(self.template(place, &text.unwrap_or_default())?),
+        (None, Some(file)) => AnswerBody::File(file.into()),
+      },
+    })
+  }
+
+  fn header_changes(&self, place: &str, headers: file::Headers) -> Result<Vec<HeaderChange>> {
+    let mut changes = Vec::new();
+    for name in &headers.remove {
+      changes.push(HeaderChange::Remove(header(place, name)?));
+    }
+    for (name, value) in &headers.set {
+      let value = self.template(place, value)?;
+      changes.push(HeaderChange::Set(header(place, name)?, value));
+    }
+    for (name, value) in &headers.add {
+      let value = self.template(place, value)?;
+      changes.push(HeaderChange::Add(header(place, name)?, value));
+    }
+    Ok(changes)
+  }
+
+  fn path(&self, place: &str, text: &str) -> Result<Template> {
+    if !text.starts_with(['/', '$']) {
+      return wrong(format!(
+        "{place}: the path {text:?} must start with a slash"
+      ));
+    }
+    self.template(place, text)
+  }
+
+  pub fn template(&self, place: &str, text: &str) -> Result<Template> {
+    let template = Template::parse(text).or_else(|error| wrong(format!("{place}: {error}")))?;
+    self.fields(place, template.fields())?;
+    Ok(template)
+  }
+
+  /// Whether the names in them exist.
+  pub fn fields<'a>(&self, place: &str, fields: impl Iterator<Item = &'a Field>) -> Result<()> {
+    for field in fields {
+      let (what, name, names) = match field {
+        Field::Table(name) => ("table", name, &self.tables),
+        Field::Split(name) => ("split", name, &self.splits),
+        Field::Counter(name) => ("counter", name, &self.counters),
+        _ => continue,
+      };
+      if !names.contains(name) {
+        return wrong(format!("{place}: there is no {what} named {name}"));
+      }
+    }
+    Ok(())
+  }
+
+  pub fn limiter(&self, limiter: file::Limiter) -> Result<Limiter> {
+    let name = check_name("limiter", &limiter.name)?;
+    let what = format!("limiter {name}");
+    let by = self.template(&what, &limiter.by)?;
+    if by.moment() != Moment::Request {
+      return wrong(format!("{what}: by must be known when the request comes"));
+    }
+    if limiter.requests.is_none()
+      && limiter.concurrent.is_none()
+      && limiter.bytes_per_second.is_none()
+    {
+      return wrong(format!(
+        "{what}: it needs requests, concurrent or bytes_per_second"
+      ));
+    }
+    if limiter.requests.is_none() && limiter.burst > 0 {
+      return wrong(format!("{what}: burst needs requests"));
+    }
+    let rate = match limiter.requests {
+      None => None,
+      Some(requests) => Some(Rate {
+        requests: above_zero(&format!("{what}: requests"), requests)?,
+        per: seconds(&format!("{what}: seconds"), limiter.seconds)?,
+        burst: limiter.burst,
+      }),
+    };
+    let concurrent = limiter
+      .concurrent
+      .map(|most| count(&format!("{what}: concurrent"), most));
+    let bytes = limiter
+      .bytes_per_second
+      .map(|most| above_zero(&format!("{what}: bytes_per_second"), most).map(u64::from));
+    Ok(Limiter {
+      by,
+      rate,
+      concurrent: concurrent.transpose()?,
+      bytes_per_second: bytes.transpose()?,
+      status: status(&what, limiter.status)?,
+      dry_run: limiter.dry_run,
+      entries: count(&format!("{what}: entries"), limiter.entries)?,
+      name,
+    })
+  }
+}
+
+fn json_too_late(place: &str) -> String {
+  format!("{place}: a rule about the answer can't read the body of the request any more")
+}
+
+/// When the backend's answer is still open to an action, and the text that it fills in.
+fn needs(action: &Action) -> (Moment, Option<&Template>) {
+  match action {
+    Action::Limit(_)
+    | Action::Password(_)
+    | Action::Pool(_)
+    | Action::CopyTo(_)
+    | Action::Fault(_) => (Moment::Request, None),
+    Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
+    Action::Rewrite(to) => (Moment::Request, Some(to)),
+    Action::Header(change) => (Moment::Request, change.value()),
+    Action::Count(_) | Action::FixRedirects | Action::Cookies(_) => (Moment::Answer, None),
+    Action::AnswerHeader(one) => (Moment::Answer, one.value()),
+    Action::Redirect(to, _) => (Moment::Answer, Some(to)),
+    Action::Fetch(fetch) => (Moment::Answer, Some(&fetch.path)),
+    Action::Answer(answer) => match &answer.body {
+      AnswerBody::Text(text) => (Moment::Answer, Some(text)),
+      AnswerBody::File(_) => (Moment::Answer, None),
+    },
+  }
+}
+
+/// Whether the request is over with it.
+fn ends(action: &Action) -> bool {
+  matches!(
+    action,
+    Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_)
+  )
+}
+
+fn known(place: &str, what: &str, name: &str, names: &HashSet<Name>) -> Result<Name> {
+  let name = check_name(what, name)?;
+  if names.contains(&name) {
+    return Ok(name);
+  }
+  wrong(format!("{place}: there is no {what} named {name}"))
+}
+
+fn header(place: &str, name: &str) -> Result<HeaderName> {
+  let Ok(name) = name.parse::<HeaderName>() else {
+    return wrong(format!("{place}: {name:?} can't be the name of a header"));
+  };
+  if NOT_FOR_RULES.contains(&name.as_str()) {
+    return wrong(format!("{place}: {name} is not for rules"));
+  }
+  Ok(name)
+}
+
+fn status(place: &str, code: u16) -> Result<StatusCode> {
+  match StatusCode::from_u16(code) {
+    Ok(status) if (200..=599).contains(&code) => Ok(status),
+    _ => wrong(format!("{place}: {code} is not a status from 200 to 599")),
+  }
+}
+
+pub fn share(place: &str, percent: f64) -> Result<Share> {
+  let hundredths = (percent * 100.0).round();
+  if !(1.0..=10_000.0).contains(&hundredths) {
+    return wrong(format!("{place}: percent is from 0.01 to 100"));
+  }
+  #[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "it is a whole number from 1 to 10000"
+  )]
+  Ok(Share(hundredths as u32))
+}
+
+fn cookie_change(place: &str, cookies: file::Cookies) -> Result<CookieChange> {
+  let is_good = |text: &String| !text.contains([';', ',', '\r', '\n']) && text.is_ascii();
+  if !cookies.domain.iter().chain(&cookies.path).all(is_good) {
+    return wrong(format!("{place}: domain or path can't be in a cookie"));
+  }
+  let same_site = match cookies.same_site.as_deref() {
+    None => None,
+    Some(name @ ("Strict" | "Lax" | "None")) => Some(name.to_owned()),
+    Some(other) => {
+      return wrong(format!(
+        "{place}: same_site is Strict, Lax or None, not {other:?}"
+      ));
+    }
+  };
+  Ok(CookieChange {
+    domain: cookies.domain,
+    path: cookies.path,
+    secure: cookies.secure,
+    http_only: cookies.http_only,
+    same_site,
+  })
+}
+
+/// The key of a table, a split or a counter. It can't ask for another one of them, or two could
+/// ask each other for ever.
+fn key(what: &str, text: &str) -> Result<Template> {
+  let template = Template::parse(text).or_else(|error| wrong(format!("{what}: by: {error}")))?;
+  if template.moment() != Moment::Request {
+    return wrong(format!("{what}: by must be known when the request comes"));
+  }
+  let has_key =
+    |field: &Field| matches!(field, Field::Table(_) | Field::Split(_) | Field::Counter(_));
+  if template.fields().any(has_key) {
+    return wrong(format!("{what}: by can't use tables, splits or counters"));
+  }
+  if template.fields().next().is_none() {
+    return wrong(format!("{what}: by is the same for every request"));
+  }
+  Ok(template)
+}
+
+pub fn check_table(table: file::Table) -> Result<Table> {
+  let name = check_name("table", &table.name)?;
+  let what = format!("table {name}");
+  let kind = match (table.kind.as_str(), table.value) {
+    ("place", Some(value)) => TableKind::Place(value.split('.').map(str::to_owned).collect()),
+    ("place", None) => {
+      return wrong(format!(
+        "{what}: a place needs value, for example \"country.iso_code\""
+      ));
+    }
+    (_, Some(_)) => return wrong(format!("{what}: value is only for kind = \"place\"")),
+    ("text", None) => TableKind::Text,
+    ("range", None) => TableKind::Range,
+    ("network", None) => TableKind::Network,
+    (other, None) => {
+      return wrong(format!(
+        "{what}: kind is text, range, network or place, not {other:?}"
+      ));
+    }
+  };
+  let is_place = matches!(kind, TableKind::Place(_));
+  if is_place && (table.file.is_none() || !table.entries.is_empty()) {
+    return wrong(format!("{what}: places come from a file"));
+  }
+  let entries: Vec<(String, String)> = table.entries.into_iter().collect();
+  for (key, _) in &entries {
+    if let Err(why) = kind.check(key) {
+      return wrong(format!("{what}: {why}"));
+    }
+  }
+  Ok(Table {
+    by: key(&what, &table.by)?,
+    kind,
+    entries,
+    file: table.file.map(PathBuf::from),
+    default: table.default,
+    name,
+  })
+}
+
+pub fn check_split(split: file::Split) -> Result<Split> {
+  let name = check_name("split", &split.name)?;
+  let what = format!("split {name}");
+  let mut parts = Vec::new();
+  for part in split.parts {
+    parts.push((part.value, share(&what, part.percent)?));
+  }
+  if parts.iter().map(|(_, share)| share.0).sum::<u32>() != Share::ALL.0 {
+    return wrong(format!("{what}: the parts must be 100 percent together"));
+  }
+  Ok(Split {
+    by: key(&what, &split.by)?,
+    parts,
+    name,
+  })
+}
+
+pub fn check_counter(counter: file::Counter) -> Result<Counter> {
+  let name = check_name("counter", &counter.name)?;
+  let what = format!("counter {name}");
+  Ok(Counter {
+    by: key(&what, &counter.by)?,
+    window: seconds(&format!("{what}: seconds"), counter.seconds)?,
+    entries: count(&format!("{what}: entries"), counter.entries)?,
+    name,
+  })
+}

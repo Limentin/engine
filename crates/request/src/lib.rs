@@ -11,8 +11,12 @@ use http::{Method, header};
 pub struct Target {
   /// Lowercase, without the port and without a dot at the end.
   pub host: String,
-  /// As the client sent it. It starts with a slash and never climbs with `..`.
+  /// For the rules, cleaned up: `%61` is `a`, and `//` is `/`. Otherwise `/%61dmin` and `//admin`
+  /// would get past a rule for `/admin`, and most backends read them as the same path. It starts
+  /// with a slash and never climbs with `..`.
   pub path: String,
+  /// The same, but with every slash that the client sent, for the backend.
+  pub sent_path: String,
   pub query: Option<String>,
 }
 
@@ -51,15 +55,62 @@ pub fn read(request: &Parts) -> Result<Target, Refusal> {
   {
     return Err(Refusal::TwoLengths);
   }
-  let path = request.uri.path();
+  let path = clean_path(request.uri.path())?;
+  Ok(Target {
+    host: host(request)?,
+    path: merge_slashes(&path),
+    sent_path: path,
+    query: request.uri.query().map(str::to_owned),
+  })
+}
+
+/// A path that every server reads in the same way, with only those letters encoded that need it.
+///
+/// # Errors
+/// Refuses what doesn't start with a slash, or climbs with `..`.
+pub fn clean_path(path: &str) -> Result<String, Refusal> {
   if !path.starts_with('/') || climbs(path) {
     return Err(Refusal::Path);
   }
-  Ok(Target {
-    host: host(request)?,
-    path: path.to_owned(),
-    query: request.uri.query().map(str::to_owned),
-  })
+  if !path.contains('%') {
+    return Ok(path.to_owned());
+  }
+  let mut clean = String::with_capacity(path.len());
+  let mut rest = path;
+  while let Some((before, after)) = rest.split_once('%') {
+    clean.push_str(before);
+    let is_code = |code: &&str| code.bytes().all(|byte| byte.is_ascii_hexdigit());
+    let code = after.get(..2).filter(is_code);
+    let Some(byte) = code.and_then(|code| u8::from_str_radix(code, 16).ok()) else {
+      // Not an encoding, and nobody can say what it is.
+      return Err(Refusal::Path);
+    };
+    if byte == 0 {
+      // Where a program in C would think that the path ends.
+      return Err(Refusal::Path);
+    }
+    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+      clean.push(char::from(byte));
+    } else {
+      clean.push('%');
+      clean.push_str(&code.unwrap_or_default().to_ascii_uppercase());
+    }
+    rest = after.get(2..).unwrap_or_default();
+  }
+  clean.push_str(rest);
+  Ok(clean)
+}
+
+/// `//a///b` is `/a/b`.
+#[must_use]
+pub fn merge_slashes(path: &str) -> String {
+  let mut merged = String::with_capacity(path.len());
+  for letter in path.chars() {
+    if letter != '/' || !merged.ends_with('/') {
+      merged.push(letter);
+    }
+  }
+  merged
 }
 
 fn host(request: &Parts) -> Result<String, Refusal> {
@@ -120,9 +171,32 @@ mod tests {
       Target {
         host: "example.com".into(),
         path: "/a%20b".into(),
+        sent_path: "/a%20b".into(),
         query: Some("c=d".into())
       }
     );
+  }
+
+  #[test]
+  fn different_spellings_of_a_path_are_one_path() {
+    for (sent, path) in [
+      ("/%61dmin", "/admin"),
+      ("//admin///x", "/admin/x"),
+      ("/a%2fb%c3%a9", "/a%2Fb%C3%A9"),
+      ("/%7Eme", "/~me"),
+    ] {
+      let target = read_with(sent, &[("host", "a")]).expect("a target");
+      assert_eq!(target.path, path);
+    }
+    let target = read_with("/a//%62", &[("host", "a")]).expect("a target");
+    assert_eq!(target.sent_path, "/a//b");
+    for path in ["/a%00.png", "/%", "/%6", "/%zz", "/%+1"] {
+      assert_eq!(
+        read_with(path, &[("host", "a")]),
+        Err(Refusal::Path),
+        "{path}"
+      );
+    }
   }
 
   #[test]

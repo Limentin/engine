@@ -1,22 +1,41 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
+use bytes::Bytes;
+use limentin_access::Passwords;
 use limentin_base::Name;
-use limentin_config::Config;
+use limentin_config::{Action, AnswerBody, Config, Rule};
 use limentin_http::Body;
+use limentin_limits::Limiters;
+use limentin_rules::Tables;
 use limentin_tls::Tls;
 use limentin_upstream::{Backends, Pools};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 
 use crate::caps::Counters;
+use crate::record::Observer;
+
+/// Copies of requests that may be on their way at the same time. They are never worth a request that
+/// somebody waits for.
+const MOST_COPIES: usize = 1000;
+
+type Stamp = (SystemTime, u64);
 
 /// One config and everything made from it. A request keeps the snapshot it started with.
 pub struct Snapshot {
   pub config: Config,
   pub tls: Arc<Tls>,
   pub pools: Pools,
+  files: Arc<Files>,
+  /// How often something happened, for rules.
+  pub counts: limentin_limits::Counters,
+  pub limiters: Limiters,
+  pub copies: Arc<Semaphore>,
+  pub observer: Observer,
   backends: HashMap<Name, Backends<Body>>,
   counters: HashMap<Name, Arc<Counters>>,
   /// For each address with TLS: turns true once other clients are let in than before, such as after
@@ -24,17 +43,77 @@ pub struct Snapshot {
   outdated: HashMap<SocketAddr, watch::Sender<bool>>,
 }
 
+/// What rules need from files.
+struct Files {
+  tables: Tables,
+  passwords: HashMap<PathBuf, Passwords>,
+  answers: HashMap<PathBuf, (Option<Stamp>, Bytes)>,
+}
+
+impl Files {
+  fn load(config: &Config, before: Option<&Self>) -> Result<Self, String> {
+    let tables = Tables::load(&config.tables, before.map(|before| &before.tables))?;
+    let mut files = Self {
+      tables,
+      passwords: HashMap::new(),
+      answers: HashMap::new(),
+    };
+    let servers = config.virtual_servers.iter();
+    let lists = servers.flat_map(|server| {
+      let routes = server.routes.iter().map(|route| &route.rules);
+      routes.chain([&server.rules])
+    });
+    for action in lists.flatten().flat_map(|rule: &Rule| &rule.actions) {
+      match action {
+        Action::Password(password) => {
+          let file = &password.file;
+          if !files.passwords.contains_key(file) {
+            files.passwords.insert(file.clone(), Passwords::load(file)?);
+          }
+        }
+        Action::Answer(answer) => {
+          if let AnswerBody::File(file) = &answer.body {
+            let stamp = stamp(file);
+            let content =
+              std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+            files.answers.insert(file.clone(), (stamp, content.into()));
+          }
+        }
+        _ => {}
+      }
+    }
+    Ok(files)
+  }
+
+  fn have_changed(&self) -> bool {
+    let mut answers = self.answers.iter();
+    self.tables.have_new_files()
+      || self.passwords.values().any(Passwords::has_new_file)
+      || answers.any(|(file, (before, _))| stamp(file) != *before)
+  }
+}
+
+fn stamp(file: &PathBuf) -> Option<Stamp> {
+  let about = std::fs::metadata(file).ok()?;
+  Some((about.modified().ok()?, about.len()))
+}
+
 impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let tls = {
-      let (config, before) = (config.clone(), before.map(|before| Arc::clone(&before.tls)));
+    let (tls, files) = {
+      let config = config.clone();
+      let before = before.map(|before| (Arc::clone(&before.tls), Arc::clone(&before.files)));
       // It reads files.
       spawn_blocking(move || {
         // An address with TLS can't open without any certificate.
         limentin_acme::fill_in(&config)?;
-        Tls::load(&config, before.as_deref())
+        let (tls, files) = before
+          .as_ref()
+          .map(|(tls, files)| (&**tls, &**files))
+          .unzip();
+        Ok::<_, String>((Tls::load(&config, tls)?, Files::load(&config, files)?))
       })
       .await
       .map_err(|error| error.to_string())??
@@ -74,9 +153,18 @@ impl Snapshot {
         .and_then(|before| before.outdated.get(&address).cloned());
       outdated.insert(address, known.unwrap_or_else(|| watch::Sender::new(false)));
     }
+    let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
+      observer,
+      counts: limentin_limits::Counters::new(&config.counters, before.map(|before| &before.counts)),
+      limiters: Limiters::new(&config.limiters, before.map(|before| &before.limiters)),
+      copies: before.map_or_else(
+        || Arc::new(Semaphore::new(MOST_COPIES)),
+        |before| Arc::clone(&before.copies),
+      ),
       config,
       tls: Arc::new(tls),
+      files: Arc::new(files),
       pools,
       backends,
       counters,
@@ -97,6 +185,28 @@ impl Snapshot {
         outdated.send_replace(true);
       }
     }
+  }
+
+  /// Whether a file that the config names is no longer the one that was read.
+  pub fn have_new_files(&self) -> bool {
+    self.tls.have_new_files() || self.files.have_changed()
+  }
+
+  pub fn tables(&self) -> &Tables {
+    &self.files.tables
+  }
+
+  pub fn passwords(&self, file: &PathBuf) -> Option<&Passwords> {
+    self.files.passwords.get(file)
+  }
+
+  /// The content of a file that a rule answers with.
+  pub fn answer_file(&self, file: &PathBuf) -> Option<Bytes> {
+    self
+      .files
+      .answers
+      .get(file)
+      .map(|(_, content)| content.clone())
   }
 
   pub fn backends(&self, pool: &Name) -> Option<&Backends<Body>> {

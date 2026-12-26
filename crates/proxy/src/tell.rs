@@ -1,0 +1,285 @@
+//! What the gateway tells others by itself: metrics for Prometheus, traces for a collector.
+
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+
+use http::uri::PathAndQuery;
+use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use limentin_base::{QuietLog, log};
+use limentin_http::{Body, full};
+use limentin_observe::{Page, export};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
+
+use crate::exchange::{Exchange, Way};
+use crate::gateway::Gateway;
+use crate::reply::Failure;
+use crate::snapshot::Snapshot;
+
+const EVERY: Duration = Duration::from_secs(1);
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Of those who read the metrics.
+const CONNECTIONS: usize = 32;
+
+/// The open address of the metrics. Dropping it closes the address.
+pub struct Metrics {
+  pub address: SocketAddr,
+  pub local: SocketAddr,
+  task: JoinHandle<()>,
+}
+
+impl Drop for Metrics {
+  fn drop(&mut self) {
+    self.task.abort();
+  }
+}
+
+impl Metrics {
+  pub async fn open(address: SocketAddr, gateway: Weak<Gateway>) -> Result<Self, String> {
+    let wrong = |error: std::io::Error| format!("metrics on {address}: {error}");
+    let listener = TcpListener::bind(address).await.map_err(wrong)?;
+    let local = listener.local_addr().map_err(wrong)?;
+    Ok(Self {
+      address,
+      local,
+      task: tokio::spawn(answer_all(listener, gateway)),
+    })
+  }
+}
+
+async fn answer_all(listener: TcpListener, gateway: Weak<Gateway>) {
+  let places = Arc::new(Semaphore::new(CONNECTIONS));
+  while let Ok(place) = Arc::clone(&places).acquire_owned().await {
+    let stream = match listener.accept().await {
+      Ok((stream, _)) => stream,
+      Err(error) => {
+        log(&format!("metrics: {error}"));
+        sleep(EVERY).await;
+        continue;
+      }
+    };
+    let gateway = Weak::clone(&gateway);
+    tokio::spawn(async move {
+      let service = service_fn(|request: Request<Incoming>| {
+        let gateway = gateway.upgrade();
+        async move { Ok::<_, Infallible>(answer(gateway.as_deref(), &request)) }
+      });
+      let serve = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(TIMEOUT)
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service);
+      let _ = timeout(TIMEOUT * 2, serve).await;
+      drop(place);
+    });
+  }
+}
+
+fn answer(gateway: Option<&Gateway>, request: &Request<Incoming>) -> Response<Body> {
+  let is_known = request.method() == Method::GET && request.uri().path() == "/metrics";
+  let Some(gateway) = gateway.filter(|_| is_known) else {
+    let mut response = Response::new(full("the metrics are at /metrics\n"));
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    return response;
+  };
+  let mut response = Response::new(full(page(gateway)));
+  let kind = HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8");
+  response.headers_mut().insert(header::CONTENT_TYPE, kind);
+  response
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn page(gateway: &Gateway) -> String {
+  let (snapshot, status) = (gateway.snapshot(), gateway.status());
+  let mut page = Page::default();
+  page.requests(&snapshot.observer.requests());
+  for server in &status.virtual_servers {
+    let labels = [("virtual_server", server.name.as_str())];
+    let help = "Requests that are open.";
+    page.add(
+      "active_requests",
+      "gauge",
+      help,
+      &labels,
+      server.active as f64,
+    );
+  }
+  let servers = || {
+    status.pools.iter().flat_map(|pool| {
+      let of_pool = |server| (pool.name.as_str(), server);
+      pool.servers.iter().map(of_pool)
+    })
+  };
+  let mut add = |name: &str, kind: &str, help: &str, value: &dyn Fn(&_) -> f64| {
+    for (pool, server) in servers() {
+      let server: &limentin_upstream::ServerStatus = server;
+      let labels = [("pool", pool), ("server", server.address.as_str())];
+      page.add(name, kind, help, &labels, value(server));
+    }
+  };
+  add(
+    "server_up",
+    "gauge",
+    "1 if the server gets requests.",
+    &|server| {
+      f64::from(u8::from(matches!(
+        server.state,
+        "up" | "unproven" | "drain"
+      )))
+    },
+  );
+  let help = "Requests that are open.";
+  add("server_active_requests", "gauge", help, &|server| {
+    server.active as f64
+  });
+  let help = "Requests that it got.";
+  add("server_requests_total", "counter", help, &|server| {
+    server.requests as f64
+  });
+  let help = "Requests without an answer.";
+  add("server_failures_total", "counter", help, &|server| {
+    server.failures as f64
+  });
+  let help = "Usual time until an answer begins.";
+  add("server_seconds", "gauge", help, &|server| {
+    server.latency_ms / 1000.0
+  });
+  for pool in &status.pools {
+    let labels = [("pool", pool.name.as_str())];
+    let help = "Requests that wait for a server.";
+    page.add("pool_waiting", "gauge", help, &labels, pool.waiting as f64);
+  }
+  for (name, refused) in snapshot.limiters.refused() {
+    let labels = [("limiter", name.as_str())];
+    let help = "Requests that it refused, or would have refused.";
+    page.add(
+      "limiter_refused_total",
+      "counter",
+      help,
+      &labels,
+      refused as f64,
+    );
+  }
+  for tls in &status.tls {
+    let address = tls.address.to_string();
+    for (kind, count) in [
+      ("yes", tls.post_quantum),
+      ("no", tls.connections - tls.post_quantum),
+    ] {
+      let labels = [("address", address.as_str()), ("post_quantum", kind)];
+      let help = "TLS connections of clients.";
+      page.add(
+        "tls_connections_total",
+        "counter",
+        help,
+        &labels,
+        count as f64,
+      );
+    }
+  }
+  for certificate in &status.certificates {
+    let labels = [("certificate", certificate.name.as_str())];
+    let help = "Days until the certificate ends.";
+    page.add(
+      "certificate_days",
+      "gauge",
+      help,
+      &labels,
+      certificate.days_left as f64,
+    );
+  }
+  let lost = snapshot.observer.logs.lost();
+  page.add(
+    "log_lines_lost_total",
+    "counter",
+    "Lines without room.",
+    &[],
+    lost as f64,
+  );
+  let lost = snapshot.observer.spans.lost();
+  page.add(
+    "spans_lost_total",
+    "counter",
+    "Spans without room.",
+    &[],
+    lost as f64,
+  );
+  page.into_text()
+}
+
+/// Sends the traces, and ends sessions in the logs.
+pub async fn tell_again_and_again(gateway: Weak<Gateway>) {
+  let quiet = QuietLog::default();
+  loop {
+    sleep(EVERY).await;
+    let Some(snapshot) = gateway.upgrade().map(|gateway| gateway.snapshot()) else {
+      return;
+    };
+    snapshot.observer.logs.look_after();
+    if let Err(error) = send_spans(&snapshot).await {
+      quiet.log(&format!("traces: {error}"));
+    }
+  }
+}
+
+pub async fn send_spans(snapshot: &Snapshot) -> Result<(), String> {
+  let spans = snapshot.observer.spans.take();
+  let Some(traces) = snapshot
+    .config
+    .traces
+    .as_ref()
+    .filter(|_| !spans.is_empty())
+  else {
+    return Ok(());
+  };
+  let result = send(snapshot, traces, export(&traces.service, &spans)).await;
+  if result.is_err() {
+    // Keeping them would only make the next message larger.
+    snapshot.observer.spans.lose(spans.len());
+  }
+  result
+}
+
+async fn send(
+  snapshot: &Snapshot,
+  traces: &limentin_config::Traces,
+  text: String,
+) -> Result<(), String> {
+  let wrong = |error: http::Error| error.to_string();
+  let path: PathAndQuery = traces
+    .path
+    .parse()
+    .map_err(|error| wrong(http::Error::from(error)))?;
+  let request = Request::post(path.clone())
+    .header(header::HOST, traces.pool.as_str())
+    .header(header::CONTENT_TYPE, "application/json")
+    .header(header::CONTENT_LENGTH, text.len());
+  let (parts, ()) = request.body(()).map_err(wrong)?.into_parts();
+  let own = SocketAddr::from(([127, 0, 0, 1], 0));
+  let way = Way {
+    client: own,
+    local: own,
+    idle: TIMEOUT,
+    websocket: false,
+    trace: None,
+  };
+  let exchange = Exchange::new(snapshot, &traces.pool, &parts, &path, full(text), way);
+  let exchange = exchange.ok_or("its pool is gone")?;
+  let nobody = Failure::new(StatusCode::SERVICE_UNAVAILABLE, "no collector is up");
+  let run = timeout(TIMEOUT, exchange.run(nobody)).await;
+  let (answer, _taken) = run
+    .map_err(|_| "no answer in time")?
+    .map_err(|failure| failure.text)?;
+  match answer.status() {
+    status if status.is_success() => Ok(()),
+    status => Err(format!("the collector answers with status {status}")),
+  }
+}

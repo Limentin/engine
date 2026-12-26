@@ -6,7 +6,7 @@ mod counts;
 mod listener;
 
 pub use backend::BackendTls;
-pub use certificate::{Certificate, CertificateStatus};
+pub use certificate::{Certificate, CertificateStatus, Identity};
 pub use counts::{Counts, Handshakes};
 pub use listener::{Listener, Tls};
 

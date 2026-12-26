@@ -1,0 +1,124 @@
+# A shop with rules, limits and logs. docs/features/rules-and-logs in the workspace explains all of it.
+# `limentin explain /tmp/limentin-shop.sock http://shop.test/old/shoes --from 10.0.0.7` says what
+# happens to a request, rule by rule, without sending it.
+
+trusted_proxies = ["127.0.0.1"]    # so that X-Forwarded-For can play other clients
+limits = { max_request_bytes = 10485760 }
+
+# --- What rules can ask ---
+
+# Answers one text with another. `limentin table` changes the entries while the gateway runs.
+[[tables]]
+name = "moved"
+by = "${path}"
+entries = { "/team" = "/about/people" }
+
+[[tables]]
+name = "place"
+kind = "network"                   # or range ("100-199"), or place for a MaxMind file
+by = "${client}"
+entries = { "10.0.0.0/8" = "office", "203.0.113.0/24" = "blocked" }
+default = "elsewhere"
+
+# The same visitor always gets the same part.
+[[splits]]
+name = "design"
+by = "${visitor}"
+parts = [{ value = "new", percent = 10 }, { value = "old", percent = 90 }]
+
+[[counters]]
+name = "wrong-passwords"
+by = "${client}"
+seconds = 300
+
+# --- Limits ---
+
+[[limiters]]
+name = "per-client"
+by = "${client}"
+requests = 20                      # each second
+burst = 40
+concurrent = 10
+# dry_run = true                   # only logs whom it would refuse
+
+[[limiters]]
+name = "downloads"
+by = "${client}"
+bytes_per_second = 1000000
+
+# --- The site ---
+
+# Rules to use in several places.
+[[policies]]
+name = "safe"
+rules = [
+  { when = "table.place == 'blocked' || counter.wrong-passwords > 20", answer = { status = 403, text = "no" } },
+  { answer_headers = { set = { Strict-Transport-Security = "max-age=31536000" }, remove = ["X-Powered-By"] } },
+]
+
+[[virtual_servers]]
+name = "shop"
+listen = "127.0.0.1:18473"
+hosts = ["shop.test"]
+visitor_cookie = "visitor"
+policies = ["safe"]
+compression = {}                   # zstd, Brotli or gzip, whatever the client prefers
+rules = [
+  { limit = "per-client" },
+  { when = "table.moved", redirect = { to = "${table.moved}", status = 301 } },
+  { when = "path ~ '^/old/(.*)'", redirect = { to = "/new/${1}", status = 301 } },
+  { when = "path ~ '^/item/([0-9]+)$'", rewrite = "/product?id=${1}" },
+  { when = "status in [502, 503, 504]", answer = { status = 503, text = "Back in a minute.\n" } },
+]
+routes = [
+  { path = "/", pool = "shop", rules = [
+    { when = "split.design == 'new'", headers = { set = { X-Design = "new" } } },
+  ] },
+  # One percent of the orders also goes to the new version. Nobody waits for its answer.
+  { path = "/orders", pool = "shop", rules = [
+    { when = "method == 'POST' && json.total > 10000", headers = { set = { X-Check = "by hand" } } },
+    { copy_to = { pool = "next", percent = 1 } },
+  ] },
+  { path = "/login", pool = "shop", rules = [{ when = "status == 401", count = "wrong-passwords" }] },
+  { path = "/files", pool = "shop", rules = [{ limit = "downloads" }] },
+  { path = "/staff", pool = "shop", rules = [
+    { when = "table.place != 'office'", answer = { status = 404, text = "not here" } },
+    # password = { file = "/etc/limentin/staff" }      # made with htpasswd -B
+    # ask = { pool = "sign-in", path = "/check", copy_headers = ["X-User"] }
+  ] },
+]
+
+[[pools]]
+name = "shop"
+servers = ["127.0.0.1:18474"]
+# As many requests at once as the servers answer quickly, found out by trying.
+adaptive = { min = 2, max = 500 }
+# When half of the answers are errors, most requests are refused at once, until it gets better.
+failing = { percent = 50, seconds = 10, requests = 20 }
+
+[[pools]]
+name = "next"
+servers = ["127.0.0.1:18475"]
+
+# --- What it tells ---
+
+[[access_logs]]
+file = "/tmp/limentin-shop.log"
+fields = { time = "${time.stamp}", client = "${client}", method = "${method}", path = "${sent_path}", query = "${query}", status = "${status}", ms = "${duration_ms}", server = "${server}", id = "${request_id}" }
+# when = "status >= 400 || duration_ms > 1000"
+# percent = 10
+
+# One line for each visitor, when nothing came for half an hour.
+[[access_logs]]
+file = "/tmp/limentin-visits.log"
+sessions = { by = "${visitor}" }
+
+[metrics]
+listen = "127.0.0.1:18476"         # Prometheus reads /metrics there
+
+# [traces]                         # OpenTelemetry, over HTTP
+# pool = "collector"
+# percent = 5
+
+[admin]
+socket = "/tmp/limentin-shop.sock"

@@ -16,8 +16,8 @@ python3 scripts/check_crates.py          # after a change to a Cargo.toml or the
 
 | Layer | Crates, once their code exists | Holds |
 |---|---|---|
-| Foundation | `base`, `request`, `config`, `tls` | Names and errors, the request model, the config model, certificates |
-| Part | `http`, `client`, `upstream`, `rules`, `acme`, `authority`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and rewriting, certificates that the gateway gets by itself, a private authority for the command line, WebRTC packets and sessions |
+| Foundation | `base`, `request`, `expression`, `config`, `tls` | Names and errors, the request model, the language of the rules, the config model, certificates |
+| Part | `http`, `client`, `upstream`, `rules`, `limits`, `access`, `observe`, `acme`, `authority`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and tables, limits and counters, passwords, logs with metrics and traces, certificates that the gateway gets by itself, a private authority for the command line, WebRTC packets and sessions |
 | Assembly | `proxy`, `admin` | The request path and the listeners, the config API |
 | Composition | `limentin` | The command line. Wiring only |
 
@@ -34,7 +34,7 @@ A part never uses another part. An outside library is listed in the manifest for
 
 ## How a request goes through
 
-`proxy::listen` accepts, `tls` has the certificates, and `client` finds out who the client is, `request::read` refuses what can be read in two ways, `rules` picks the virtual server and the route and rewrites the path, `http` cleans the headers, `upstream` picks a server and sends over connections that it keeps open. `acme` only writes files, which are noticed like any others. One `Snapshot` holds a checked config and all that is made from it: a request keeps the one it started with, and `Gateway::apply` swaps it as a whole. What has to survive that (health, counters, sticky clients) lives outside of it. A `Config` that exists is valid: put checks in `config::check`, not in the code that uses it.
+`proxy::listen` accepts, `tls` has the certificates, and `client` finds out who the client is, `request::read` refuses what can be read in two ways, `rules` picks the virtual server and the route, `proxy::visit` runs the rules of the config, `http` cleans the headers, `upstream` picks a server and sends over connections that it keeps open. `acme` only writes files, which are noticed like any others. One `Snapshot` holds a checked config and all that is made from it: a request keeps the one it started with, and `Gateway::apply` swaps it as a whole. `proxy::facts::Known` is all that rules and logs know about one request. When it is dropped, the request is over, and `record` writes its log line, numbers and trace. What has to survive that (health, counters, sticky clients) lives outside of it. A `Config` that exists is valid: put checks in `config::check`, not in the code that uses it.
 
 ## Code rules
 
@@ -46,10 +46,12 @@ A part never uses another part. An outside library is listed in the manifest for
 - **Format:** `cargo fmt`, 100 columns, 2 spaces.
 - **Never block the runtime**, and never hold a lock across an `.await`.
 - **Every queue, buffer, table and timeout has a limit.** Anyone can open connections.
+- **Futures of a request stay small.** hyper moves them, so a rare path with an `.await` goes in `Box::pin`.
 - **Decisions apart from I/O:** when a function mixes a decision and network access, move the decision into a pure function and test that.
 
 ## Tests
 
+- `comparison/` holds a typical `nginx.conf`, its translation and the answers of NGINX. A difference is a mistake unless it is in `WANTED` with its reason.
 - Unit tests are in one `mod tests` at the end of each source file. Each test checks one rule and its name says which.
 - Everything that reads bytes from the network also gets tests with cut, oversized and malformed input.
 - A test of something that must be refused also shows that the same input gets through without the check.

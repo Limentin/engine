@@ -11,6 +11,8 @@ limentin-admin.workspace = true
 limentin-authority.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
+mimalloc.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [lints]

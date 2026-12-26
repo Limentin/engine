@@ -1,0 +1,144 @@
+# nginx.conf, translated by hand. {port}, {backend}, {api} and {folder} are filled in by compare.py.
+trusted_proxies = ["127.0.0.1"]
+limits = { max_request_bytes = 1024 }
+
+[[tables]]
+name = "moved"
+by = "${path}"
+entries = { "/team" = "/about/people", "/jobs" = "https://jobs.example.com/" }
+
+[[tables]]
+name = "office"
+kind = "network"
+by = "${client}"
+entries = { "10.0.0.0/8" = "yes", "10.9.0.0/16" = "no" }
+default = "no"
+
+[[limiters]]
+name = "login"
+by = "${client}"
+requests = 1
+seconds = 60
+burst = 2
+
+[[policies]]
+name = "for-backends"
+rules = [
+  { headers = { set = { X-Real-IP = "${client}", X-Office = "${table.office}", X-Device = "desktop" } } },
+  { when = "header.user-agent ~ '(?i)(bot|crawler)'", headers = { set = { X-Device = "bot" } } },
+  { when = "header.user-agent ~ '(?i)(android|iphone)'", headers = { set = { X-Device = "mobile" } } },
+]
+
+[[virtual_servers]]
+name = "any-other"
+listen = "127.0.0.1:{port}"
+routes = [{ path = "/", rules = [{ answer = { status = 404, text = "no such site\n", content_type = "text/plain" } }] }]
+
+[[virtual_servers]]
+name = "old-names"
+listen = "127.0.0.1:{port}"
+hosts = ["www.shop.test", "*.old-shop.test"]
+rules = [
+  { when = "query", redirect = { to = "http://shop.test${sent_path}?${query}", status = 301 } },
+]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "http://shop.test${sent_path}", status = 301 } }] },
+]
+
+[[virtual_servers]]
+name = "shop"
+listen = "127.0.0.1:{port}"
+hosts = ["shop.test"]
+policies = ["for-backends"]
+compression = { codings = ["gzip"], min_bytes = 200, types = ["text/html", "application/json", "text/css"], private = true }
+rules = [
+  { answer_headers = { set = { X-Frame-Options = "DENY" } } },
+  { when = "table.moved", redirect = { to = "${table.moved}", status = 301 } },
+  { when = "path ~ '^/item/([0-9]+)$' && query", rewrite = "/product?id=${1}&${query}" },
+  { when = "path ~ '^/item/([0-9]+)$'", rewrite = "/product?id=${1}" },
+  { when = "path ~ '^/old/(.*)$' && query", redirect = { to = "/new/${1}?${query}", status = 301 } },
+  { when = "path ~ '^/old/(.*)$'", redirect = { to = "/new/${1}", status = 301 } },
+]
+
+[[virtual_servers.routes]]
+path = "/"
+pool = "app"
+rules = [
+  { when = "path == '/health'", answer = { status = 200, text = "ok\n", content_type = "text/plain" } },
+  { when = "path ~ '[.](php|cgi)$'", answer = { status = 403, text = "not here\n", content_type = "text/plain" } },
+  { when = "path ~ '(?i)[.](png|jpg|css)$' && status < 400", answer_headers = { set = { Cache-Control = "public, max-age=86400" } } },
+]
+
+[[virtual_servers.routes]]
+path = "/api"
+pool = "api"
+strip_prefix = true
+max_request_bytes = 4096
+
+[[virtual_servers.routes]]
+path = "/admin"
+pool = "app"
+rules = [{ when = "!(client in ['10.1.0.0/16', '2001:db8::/32'])", answer = { status = 403 } }]
+
+[[virtual_servers.routes]]
+path = "/staff"
+pool = "app"
+rules = [
+  { password = { file = "{folder}/passwords", realm = "staff only" } },
+  { headers = { set = { X-User = "${user}" }, remove = ["Authorization"] } },
+]
+
+[[virtual_servers.routes]]
+path = "/private"
+pool = "app"
+rules = [{ ask = { pool = "app", path = "/who", copy_headers = ["X-User"] } }]
+
+[[virtual_servers.routes]]
+path = "/login"
+pool = "app"
+rules = [{ limit = "login" }]
+
+[[virtual_servers.routes]]
+path = "/legacy"
+pool = "app"
+strip_prefix = true
+rules = [
+  { fix_redirects = true, cookies = { path = "/legacy/", http_only = true, same_site = "Lax" }, answer_headers = { remove = ["X-Powered-By"] } },
+]
+
+[[virtual_servers.routes]]
+path = "/read-only"
+pool = "app"
+rules = [{ when = "!(method in ['GET', 'HEAD'])", answer = { status = 403 } }]
+
+[[virtual_servers.routes]]
+path = "/images"
+pool = "app"
+rules = [
+  { when = "header.referer ~ '(?i)^https?://' && !(header.referer ~ '(?i)^https?://([^/]+[.])?shop[.]test(:[0-9]+)?(/|$)')", answer = { status = 403, text = "look at our site\n", content_type = "text/plain" } },
+]
+
+[[virtual_servers.routes]]
+path = "/pages"
+pool = "app"
+rules = [
+  { when = "status == 404", fetch = { pool = "app", path = "/errors/404", status = 404 } },
+  { when = "status in [500, 502, 503]", fetch = { pool = "app", path = "/errors/busy", status = 200 } },
+]
+
+[[virtual_servers.routes]]
+path = "/errors"
+rules = [{ answer = { status = 404 } }]
+
+[[virtual_servers.routes]]
+path = "/plain"
+pool = "app"
+compression = false
+
+[[pools]]
+name = "app"
+servers = ["127.0.0.1:{backend}"]
+
+[[pools]]
+name = "api"
+servers = ["127.0.0.1:{api}"]

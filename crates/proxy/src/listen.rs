@@ -13,6 +13,7 @@ use limentin_base::{QuietLog, log};
 use limentin_client::{is_trusted, read_header};
 use limentin_config::{Limits, Listener};
 use limentin_http::hold;
+use limentin_tls::{Identity, is_post_quantum};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -20,9 +21,11 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_io_timeout::TimeoutStream;
 use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ProtocolVersion;
 
-use crate::forward::{Ends, TlsFacts, answer, certificate_header, plain_answer};
+use crate::forward::{Ends, TlsFacts, answer, certificate_header};
 use crate::gateway::Gateway;
+use crate::reply::plain_answer;
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -203,6 +206,17 @@ pub struct Held {
   _place: Option<OwnedSemaphorePermit>,
 }
 
+impl Held {
+  /// For a connection that doesn't exist.
+  pub fn nothing() -> Self {
+    let (_, stopping) = watch::channel(false);
+    Self {
+      stopping,
+      _place: None,
+    }
+  }
+}
+
 impl Ends {
   /// Waits until the connection has to end, because its address closes or lets in other clients.
   pub fn have_to_leave(&self) -> impl Future<Output = ()> + Send + use<> {
@@ -253,6 +267,7 @@ async fn serve(
     listen: address,
     local: stream.local_addr().unwrap_or(address),
     client: peer,
+    private_link: None,
     tls: None,
     outdated: snapshot.outdated(address),
     held,
@@ -268,7 +283,10 @@ async fn serve(
       return Err("it is not a trusted proxy".to_owned());
     }
     match timeout(limits.header_timeout, read_header(&mut stream)).await {
-      Ok(Ok(Some(named))) => ends.client = named,
+      Ok(Ok(Some(named))) => {
+        ends.client = named.client;
+        ends.private_link = named.private_link;
+      }
       Ok(Ok(None)) => {}
       Ok(Err(error)) => return Err(error.to_string()),
       Err(_) => return Err("no PROXY protocol header in time".to_owned()),
@@ -298,12 +316,18 @@ async fn serve(
   tls.counts.add(connection);
   let http2 = connection.alpn_protocol() == Some(b"h2");
   let host = connection.server_name().map(str::to_ascii_lowercase);
+  let certificate = connection.peer_certificates().and_then(<[_]>::first);
   ends.tls = Some(TlsFacts {
+    version: match connection.protocol_version() {
+      Some(ProtocolVersion::TLSv1_3) => "1.3",
+      _ => "1.2",
+    },
+    post_quantum: connection
+      .negotiated_key_exchange_group()
+      .is_some_and(|group| is_post_quantum(group.name())),
     certificates: tls.certificates(host.as_deref()),
-    client: connection
-      .peer_certificates()
-      .and_then(<[_]>::first)
-      .and_then(|certificate| certificate_header(certificate)),
+    client: certificate.and_then(|certificate| certificate_header(certificate)),
+    identity: certificate.and_then(|certificate| Identity::of(certificate)),
     host,
   });
   speak_http(stream, http2, &limits, gateway, ends).await;
@@ -383,7 +407,9 @@ where
         if let Some(text) = challenge {
           return Ok::<_, Infallible>(plain_answer(text));
         }
-        let response = answer(snapshot, ends, request, Arc::clone(&busy) as Arc<_>).await;
+        // hyper moves this future around, and in a box that is cheap.
+        let response = answer(snapshot, ends, request, Arc::clone(&busy) as Arc<_>);
+        let response = Box::pin(response).await;
         Ok(response.map(|body| hold(body, busy)))
       }
     })

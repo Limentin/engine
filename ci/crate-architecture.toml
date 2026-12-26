@@ -31,7 +31,7 @@ allowed_external_dependencies = []
 name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
-allowed_internal_dependencies = ["limentin-base"]
+allowed_internal_dependencies = ["limentin-base", "limentin-expression"]
 allowed_external_dependencies = ["http", "serde", "toml"]
 
 [[packages]]
@@ -52,8 +52,8 @@ allowed_external_dependencies = ["http"]
 name = "limentin-rules"
 path = "crates/rules"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config"]
-allowed_external_dependencies = ["http"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["http", "maxminddb", "serde_json"]
 
 [[packages]]
 name = "limentin-client"
@@ -66,16 +66,20 @@ allowed_external_dependencies = ["http", "tokio"]
 name = "limentin-http"
 path = "crates/http"
 layer = "part"
-allowed_internal_dependencies = []
+allowed_internal_dependencies = ["limentin-config"]
 allowed_external_dependencies = [
   "base64",
+  "brotli",
   "bytes",
   "fastrand",
+  "flate2",
   "http",
   "http-body",
   "http-body-util",
   "hyper",
+  "tempfile",
   "tokio",
+  "zstd",
 ]
 
 [[packages]]
@@ -101,6 +105,34 @@ allowed_external_dependencies = [
 ]
 
 [[packages]]
+name = "limentin-expression"
+path = "crates/expression"
+layer = "foundation"
+allowed_internal_dependencies = ["limentin-base"]
+allowed_external_dependencies = ["regex"]
+
+[[packages]]
+name = "limentin-limits"
+path = "crates/limits"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["http"]
+
+[[packages]]
+name = "limentin-access"
+path = "crates/access"
+layer = "part"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["base64", "bcrypt", "getrandom", "hmac", "sha-crypt", "sha2", "tokio"]
+
+[[packages]]
+name = "limentin-observe"
+path = "crates/observe"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression"]
+allowed_external_dependencies = ["fastrand", "http", "serde", "serde_json"]
+
+[[packages]]
 name = "limentin-acme"
 path = "crates/acme"
 layer = "part"
@@ -119,12 +151,16 @@ name = "limentin-proxy"
 path = "crates/proxy"
 layer = "assembly"
 allowed_internal_dependencies = [
+  "limentin-access",
   "limentin-acme",
   "limentin-authority",
   "limentin-base",
   "limentin-client",
   "limentin-config",
+  "limentin-expression",
   "limentin-http",
+  "limentin-limits",
+  "limentin-observe",
   "limentin-request",
   "limentin-rules",
   "limentin-tls",
@@ -133,14 +169,17 @@ allowed_internal_dependencies = [
 allowed_external_dependencies = [
   "base64",
   "bytes",
+  "fastrand",
   "h2",
   "http",
+  "http-body",
   "http-body-util",
   "hyper",
   "hyper-util",
   "rcgen",
   "rustls",
   "serde",
+  "serde_json",
   "tokio",
   "tokio-io-timeout",
   "tokio-rustls",
@@ -167,5 +206,10 @@ allowed_external_dependencies = [
 name = "limentin"
 path = "limentin"
 layer = "composition"
-allowed_internal_dependencies = ["limentin-admin", "limentin-authority", "limentin-base", "limentin-config"]
-allowed_external_dependencies = ["http", "tokio"]
+allowed_internal_dependencies = [
+  "limentin-admin",
+  "limentin-authority",
+  "limentin-base",
+  "limentin-config",
+]
+allowed_external_dependencies = ["http", "mimalloc", "serde_json", "tokio"]

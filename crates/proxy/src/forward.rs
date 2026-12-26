@@ -1,39 +1,45 @@
 use std::any::Any;
+use std::borrow::Cow;
 use std::net::SocketAddr;
-use std::pin::pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use bytes::Bytes;
 use http::request::Parts;
 use http::uri::PathAndQuery;
-use http::{HeaderName, HeaderValue, Request, Response, StatusCode, Version, header};
-use http_body_util::{BodyExt, Empty, Full};
-use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
-use limentin_base::log;
-use limentin_client::resolve;
-use limentin_http::{
-  Body, Forwarded, Progress, Untouched, accept_websocket, ask_for_websocket, asks_for_websocket,
-  carry_websocket, end_grpc_at, grpc_refusal, grpc_timeout, hold, is_grpc, join_cookies,
-  limit_idle, remove_connection_headers, set_forwarded_headers, track,
+use http::{
+  HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version, header,
 };
-use limentin_tls::Certificate;
-use limentin_upstream::{Ask, Backends, Pool, Purpose, SendError, Taken};
-use tokio::sync::watch;
-use tokio::time::{timeout, timeout_at};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
+use hyper::upgrade::OnUpgrade;
+use hyper_util::rt::TokioIo;
+use limentin_base::Name;
+use limentin_client::resolve;
+use limentin_config::{Route, VirtualServer};
+use limentin_http::{
+  Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
+  carry_websocket, end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies, limit_idle,
+  remove_connection_headers, set_forwarded_headers, slow_down,
+};
+use limentin_tls::{Certificate, Identity};
+use limentin_upstream::Taken;
+use tokio::sync::{oneshot, watch};
+use tokio::time::timeout_at;
 
 use crate::caps;
+use crate::content::fit_to_client;
+use crate::exchange::{Exchange, FromBackend, Way};
+use crate::facts::{Answered, Known};
 use crate::listen::Held;
+use crate::record::{CAPTURED_BODY, tell_the_end};
+use crate::reply::{Failure, From, Reply, without_body};
 use crate::snapshot::Snapshot;
+use crate::visit::{Next, Visit, address_of_client, join};
 
 const CLIENT_CERT: HeaderName = HeaderName::from_static("client-cert");
 const CLIENT_CERT_CHAIN: HeaderName = HeaderName::from_static("client-cert-chain");
-
-/// Why the gateway answers itself.
-struct Failure(StatusCode, String);
 
 /// The two ends of a client connection.
 pub struct Ends {
@@ -43,6 +49,8 @@ pub struct Ends {
   pub local: SocketAddr,
   /// The other end, or whom it speaks for by the PROXY protocol.
   pub client: SocketAddr,
+  /// The private connection of a cloud through which it came.
+  pub private_link: Option<String>,
   pub tls: Option<TlsFacts>,
   /// Turns true when the address lets in other clients than before.
   pub outdated: Option<watch::Receiver<bool>>,
@@ -55,8 +63,27 @@ pub struct TlsFacts {
   pub host: Option<String>,
   /// The certificates that it may have got for that.
   pub certificates: Vec<Arc<Certificate>>,
+  /// `1.2` or `1.3`.
+  pub version: &'static str,
+  /// Whether a quantum computer can't find its keys.
+  pub post_quantum: bool,
   /// Its own certificate, ready for a header.
   pub client: Option<HeaderValue>,
+  pub identity: Option<Identity>,
+}
+
+impl TlsFacts {
+  /// Of a client as they usually are.
+  pub fn imagined(host: &str) -> Self {
+    Self {
+      host: Some(host.to_ascii_lowercase()),
+      certificates: Vec::new(),
+      version: "1.3",
+      post_quantum: true,
+      client: None,
+      identity: None,
+    }
+  }
 }
 
 /// The value of the `Client-Cert` header (RFC 9440).
@@ -70,42 +97,86 @@ pub type Guard = Arc<dyn Any + Send + Sync>;
 pub async fn answer(
   snapshot: Arc<Snapshot>,
   ends: Arc<Ends>,
-  request: Request<Incoming>,
+  mut request: Request<Incoming>,
   guard: Guard,
 ) -> Response<Body> {
   let grpc = is_grpc(request.headers());
-  forward(&snapshot, &ends, request, guard)
-    .await
-    .unwrap_or_else(|Failure(status, text)| {
-      if grpc {
-        grpc_refusal(status, &text)
-      } else {
-        own_answer(status, &text)
-      }
-    })
-}
-
-pub fn plain_answer(text: String) -> Response<Body> {
-  Response::new(Full::from(text).map_err(|e| match e {}).boxed_unsync())
-}
-
-fn own_answer(status: StatusCode, text: &str) -> Response<Body> {
-  let mut response = Response::new(
-    Full::from(format!("{text}\n"))
-      .map_err(|e| match e {})
-      .boxed_unsync(),
-  );
-  *response.status_mut() = status;
-  let headers = response.headers_mut();
-  headers.insert(
-    header::CONTENT_TYPE,
-    HeaderValue::from_static("text/plain; charset=utf-8"),
-  );
-  if status == StatusCode::BAD_REQUEST {
-    // Whatever follows a request we don't understand isn't read as another request.
-    headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+  let upgrade = hyper::upgrade::on(&mut request);
+  let (mut parts, body) = request.into_parts();
+  let websocket = asks_for_websocket(&mut parts).map(|asked| (asked, upgrade));
+  let trusted = &snapshot.config.trusted_proxies;
+  let client = resolve(ends.client.ip(), &parts.headers, trusted);
+  let mut known = Known::new(Arc::clone(&snapshot), ends, &parts, &client);
+  let (reply, mut known) = match find_server(&snapshot, &mut known, &parts) {
+    Err(failure) => (failure.into_reply(grpc), known),
+    Ok((server, sent_path)) => {
+      prepare(&mut parts, &client, &known);
+      let trip = Trip {
+        server,
+        route: None,
+        sent_path,
+        websocket,
+        deadline: None,
+        grpc,
+      };
+      let body = body.map_err(Into::into).boxed_unsync();
+      trip.go(&snapshot, known, parts, body, guard).await
+    }
+  };
+  let status = reply.response.status();
+  known.answer = Some(Answered {
+    status,
+    // Most logs don't ask for them.
+    headers: if snapshot.observer.logs.is_empty() && snapshot.observer.captures.is_empty() {
+      HeaderMap::new()
+    } else {
+      reply.response.headers().clone()
+    },
+    server: reply.from.as_ref().map(|from| from.server.clone()),
+  });
+  let has_no_body = known.method == Method::HEAD || matches!(status.as_u16(), 204 | 304);
+  let response = if reply.from.is_none() && !reply.switched && has_no_body {
+    without_body(reply.response)
+  } else {
+    reply.response
+  };
+  if let Some(until) = reply.lives {
+    // The end of a WebSocket is the end of its request.
+    tokio::spawn(async move {
+      let _ = until.await;
+      drop(known);
+    });
+    return response;
   }
-  response
+  response.map(|body| tell_the_end(body, known))
+}
+
+/// The virtual server for a request, and its path as the backend gets it if no rule changes it.
+fn find_server<'a>(
+  snapshot: &'a Snapshot,
+  known: &mut Known,
+  parts: &Parts,
+) -> Result<(&'a VirtualServer, String), Failure> {
+  let target =
+    limentin_request::read(parts).map_err(|refusal| Failure::bad_request(refusal.to_string()))?;
+  known.host.clone_from(&target.host);
+  known.path.clone_from(&target.path);
+  known.sent_path = target.path;
+  let tls = known.ends.tls.as_ref();
+  if tls.is_some_and(|tls| !belongs_here(tls, &target.host)) {
+    let text = "this connection is for another host";
+    return Err(Failure::new(StatusCode::MISDIRECTED_REQUEST, text));
+  }
+  let servers = &snapshot.config.virtual_servers;
+  let server = limentin_rules::select_virtual_server(servers, known.ends.listen, &target.host)
+    .ok_or_else(nothing)?;
+  known.virtual_server = Some(server.name.clone());
+  if let Some(name) = &server.visitor_cookie {
+    let sent = known.cookie(name).map(Cow::into_owned);
+    let is_ours = |id: &String| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit());
+    known.visitor = sent.filter(is_ours);
+  }
+  Ok((server, target.sent_path))
 }
 
 /// A browser may use one connection for several hosts, but only those that the certificate names.
@@ -121,169 +192,270 @@ fn belongs_here(tls: &TlsFacts, host: &str) -> bool {
       .any(|certificate| certificate.covers(host))
 }
 
-async fn forward(
-  snapshot: &Snapshot,
-  ends: &Ends,
-  mut request: Request<Incoming>,
-  guard: Guard,
-) -> Result<Response<Body>, Failure> {
-  let upgrade = hyper::upgrade::on(&mut request);
-  let (mut parts, body) = request.into_parts();
-  let websocket = asks_for_websocket(&mut parts);
-  let target = limentin_request::read(&parts)
-    .map_err(|refusal| Failure(StatusCode::BAD_REQUEST, refusal.to_string()))?;
-  if ends
-    .tls
-    .as_ref()
-    .is_some_and(|tls| !belongs_here(tls, &target.host))
-  {
-    return Err(Failure(
-      StatusCode::MISDIRECTED_REQUEST,
-      "this connection is for another host".to_owned(),
-    ));
-  }
+fn nothing() -> Failure {
+  Failure::new(StatusCode::NOT_FOUND, "nothing is served here")
+}
 
-  let nothing = || Failure(StatusCode::NOT_FOUND, "nothing is served here".to_owned());
-  let servers = &snapshot.config.virtual_servers;
-  let server = limentin_rules::select_virtual_server(servers, ends.listen, &target.host)
-    .ok_or_else(nothing)?;
-  let inside = snapshot
-    .counters(&server.name)
-    .ok_or_else(nothing)?
-    .enter(server, Instant::now())
-    .map_err(|full| match full {
-      caps::Full::TooMany => Failure(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "too many requests at the same time".to_owned(),
-      ),
-      caps::Full::TooFast => Failure(
-        StatusCode::TOO_MANY_REQUESTS,
-        "too many requests".to_owned(),
-      ),
-    })?;
-  let route = limentin_rules::select_route(server, &target.path).ok_or_else(nothing)?;
-  let path = limentin_rules::rewrite(route, &target.path, target.query.as_deref())
-    .ok_or_else(|| Failure(StatusCode::BAD_REQUEST, "the path is not valid".to_owned()))?;
-  let pool = snapshot.pools.get(&route.pool).ok_or_else(nothing)?;
-  let backends = snapshot.backends(&route.pool).ok_or_else(nothing)?;
-  let idle = route.idle.unwrap_or(snapshot.config.limits.idle_timeout);
+/// The way of a request through one virtual server.
+struct Trip<'a> {
+  server: &'a VirtualServer,
+  route: Option<&'a Route>,
+  sent_path: String,
+  websocket: Option<(Asked, OnUpgrade)>,
+  /// Until when a gRPC client waits.
+  deadline: Option<tokio::time::Instant>,
+  grpc: bool,
+}
 
-  let client = resolve(
-    ends.client.ip(),
-    &parts.headers,
-    &snapshot.config.trusted_proxies,
-  );
-  let deadline = is_grpc(&parts.headers)
-    .then(|| grpc_timeout(&parts.headers))
-    .flatten()
-    .and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
-  prepare(&mut parts, &target.host, &client, ends.tls.as_ref());
-  let (body, progress) = if websocket.is_some() {
-    // What follows belongs to the WebSocket.
-    ask_for_websocket(&mut parts.headers);
-    track(Empty::<Bytes>::new())
-  } else {
-    track::<Incoming>(body)
-  };
-  let exchange = Exchange {
-    backends,
-    pool,
-    parts: &parts,
-    path: &path,
-    body: Untouched::new(body),
-    progress,
-    // The port belongs to the address only if nobody named another one.
-    client: SocketAddr::new(
-      client.address,
-      if client.address == ends.client.ip().to_canonical() {
-        ends.client.port()
-      } else {
-        0
-      },
-    ),
-    local: ends.local,
-    idle,
-    websocket: websocket.is_some(),
-  };
-  let ask = |tried: &[SocketAddr]| {
-    let tried = tried.to_vec();
-    let (address, path, headers) = (client.address, &target.path, &parts.headers);
-    async move {
-      let ask = Ask {
-        client: address,
-        path,
-        headers,
-        tried: &tried,
-      };
-      pool.take(&ask).await
+impl<'a> Trip<'a> {
+  /// Whatever goes wrong from here on, the rules of the virtual server see it.
+  async fn go(
+    mut self,
+    snapshot: &'a Arc<Snapshot>,
+    mut known: Known,
+    mut parts: Parts,
+    mut body: Body,
+    guard: Guard,
+  ) -> (Reply, Known) {
+    let (server, grpc) = (self.server, self.grpc);
+    if self.websocket.is_some() {
+      // What follows belongs to the WebSocket.
+      ask_for_websocket(&mut parts.headers);
+      body = full("");
     }
-  };
-  let nobody = || Failure(server.unavailable.status, server.unavailable.text.clone());
-  let run = exchange.run(ask, nobody);
-  let (mut response, taken) = match deadline {
-    None => run.await?,
-    Some(end) => timeout_at(end, run).await.map_err(|_| {
-      let text = "the call took longer than the client wants to wait";
-      Failure(StatusCode::GATEWAY_TIMEOUT, text.to_owned())
-    })??,
-  };
-
-  if let (Some(asked), StatusCode::SWITCHING_PROTOCOLS) = (websocket, response.status()) {
-    let backend = hyper::upgrade::on(&mut response);
-    let mut response = response.map(|_| {
-      let nothing = Empty::new().map_err(|never| match never {});
-      nothing.boxed_unsync()
-    });
-    let Some(status) = accept_websocket(asked, response.headers_mut()) else {
-      let text = "the backend switched to something else".to_owned();
-      return Err(Failure(StatusCode::BAD_GATEWAY, text));
+    let is_new = server.visitor_cookie.is_some() && known.visitor.is_none();
+    if is_new {
+      known.visitor = Some(format!("{:032x}", fastrand::u128(..)));
+    }
+    let traces = snapshot.config.traces.as_ref();
+    let way = Way {
+      client: address_of_client(known.client, known.ends.client),
+      local: known.ends.local,
+      idle: snapshot.config.limits.idle_timeout,
+      websocket: self.websocket.is_some(),
+      trace: traces.map(|_| known.trace().0),
     };
-    *response.status_mut() = status;
-    response.extensions_mut().clear();
-    let held = Arc::clone(&ends.held);
-    let have_to_leave = ends.have_to_leave();
-    tokio::spawn(async move {
-      if let Ok((client, backend)) = tokio::try_join!(upgrade, backend) {
-        let (client, backend) = (TokioIo::new(client), TokioIo::new(backend));
-        let (stop, stopping) = watch::channel(false);
-        let leave = async {
-          have_to_leave.await;
-          let _ = stop.send(true);
-          std::future::pending::<()>().await;
-        };
-        tokio::select! {
-          _ = carry_websocket(client, backend, idle, stopping) => {}
-          () = leave => {}
-        }
+    let mut visit = Visit::new(snapshot, known, parts, body, way);
+    visit.guards.push(guard);
+    if grpc {
+      let timeout = grpc_timeout(&visit.parts.headers);
+      self.deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
+    }
+    let reply = match self.run(&mut visit).await {
+      Ok(reply) => reply,
+      Err(failure) => visit.blame(failure).into_reply(grpc),
+    };
+    let route = self.route;
+    let lists = [
+      server.rules.as_slice(),
+      route.map_or(&[][..], |route| &route.rules),
+    ];
+    let prefix = route
+      .filter(|route| route.strip_prefix && !visit.is_rewritten)
+      .map_or("", |route| &route.path);
+    let mut reply = visit.finish(lists, prefix, reply).await;
+    if is_new && let Some(cookie) = visitor_cookie(server, &visit.known) {
+      reply
+        .response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie);
+    }
+    if reply.switched {
+      return (reply, visit.known);
+    }
+    if let Some(compression) = &server.compression
+      && !grpc
+      && route.is_none_or(|route| route.compression)
+    {
+      reply = fit_to_client(&visit.known, compression, reply)
+        .unwrap_or_else(|failure| failure.into_reply(grpc));
+    }
+    // The request counts until its answer is through.
+    let (guards, speeds) = (visit.guards, visit.speeds);
+    reply.response = reply.response.map(|mut body| {
+      for speed in speeds {
+        body = slow_down(body, move |bytes| speed.sent(bytes, Instant::now()));
       }
-      drop((held, taken, inside, guard));
+      hold(body, guards)
     });
-    return Ok(response);
+    (reply, visit.known)
   }
 
-  let (mut parts, body) = response.into_parts();
-  remove_connection_headers(&mut parts.headers);
-  parts.version = Version::HTTP_11;
-  parts.extensions.clear();
-  pool.learn(&taken, &parts.headers);
-  if let Some(cookie) = &taken.set_cookie {
-    parts.headers.append(header::SET_COOKIE, cookie.clone());
+  async fn run(&mut self, visit: &mut Visit<'a>) -> Result<Reply, Failure> {
+    let snapshot = visit.snapshot;
+    let inside = snapshot
+      .counters(&self.server.name)
+      .ok_or_else(nothing)?
+      .enter(self.server, Instant::now())
+      .map_err(|full| match full {
+        caps::Full::TooMany => Failure::new(
+          StatusCode::SERVICE_UNAVAILABLE,
+          "too many requests at the same time",
+        ),
+        caps::Full::TooFast => Failure::new(StatusCode::TOO_MANY_REQUESTS, "too many requests"),
+      })?;
+    visit.guards.push(Arc::new(inside));
+    let next = visit.run(&self.server.rules).await?;
+    if let Next::Answer(reply) = next {
+      return Ok(reply);
+    }
+    let route = limentin_rules::select_route(self.server, &visit.known.path).ok_or_else(nothing)?;
+    self.route = Some(route);
+    visit.known.route = Some(route.path.clone());
+    if let Some(idle) = route.idle {
+      visit.way.idle = idle;
+    }
+    if let Some(most) = route.max_request {
+      visit.limit_body(most)?;
+    }
+    let was_rewritten = std::mem::take(&mut visit.is_rewritten);
+    if matches!(next, Next::MoreRules)
+      && let Next::Answer(reply) = visit.run(&route.rules).await?
+    {
+      return Ok(reply);
+    }
+    let query = visit.known.query.as_deref();
+    let path = if visit.is_rewritten {
+      // The rules of a route have the last word on its path.
+      join(&visit.known.path, query)?
+    } else if was_rewritten || route.strip_prefix {
+      limentin_rules::path_for_backend(route, &visit.known.path, query)
+        .ok_or_else(|| Failure::bad_request("the path is not valid"))?
+    } else {
+      join(&self.sent_path, query)?
+    };
+    let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
+    visit.wait_for(route.buffer.request).await?;
+    visit.send_copies(&path).await?;
+    if !snapshot.observer.captures.is_empty() {
+      if !visit.way.websocket {
+        visit.known.body_start = visit.read_ahead(CAPTURED_BODY).await?;
+      }
+      visit.known.to_backend = Some((path.to_string(), visit.parts.headers.clone()));
+    }
+    let start = Instant::now();
+    let reply = self.send(visit, pool, &path).await;
+    visit.known.server_time = Some(start.elapsed());
+    reply
   }
-  // The request counts until its answer is through.
-  let mut body = hold(limit_idle(body, idle), (taken, inside));
-  if let Some(end) = deadline {
-    body = end_grpc_at(body, end);
+
+  async fn send(
+    &mut self,
+    visit: &mut Visit<'a>,
+    pool: &Name,
+    path: &PathAndQuery,
+  ) -> Result<Reply, Failure> {
+    let snapshot = visit.snapshot;
+    let body = std::mem::replace(&mut visit.body, full(""));
+    let exchange = Exchange::new(snapshot, pool, &visit.parts, path, body, visit.way);
+    let exchange = exchange.ok_or_else(nothing)?;
+    let unavailable = &self.server.unavailable;
+    let run = exchange.run(Failure::new(unavailable.status, unavailable.text.clone()));
+    let (response, taken) = match self.deadline {
+      None => run.await?,
+      Some(end) => timeout_at(end, run).await.map_err(|_| {
+        let text = "the call took longer than the client wants to wait";
+        Failure::new(StatusCode::GATEWAY_TIMEOUT, text)
+      })??,
+    };
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS
+      && let Some((asked, upgrade)) = self.websocket.take()
+    {
+      return open_websocket(visit, asked, upgrade, response, taken);
+    }
+    let from = From::of(&taken);
+    let set_cookie = taken.set_cookie.clone();
+    if let Some(pool) = snapshot.pools.get(pool) {
+      pool.learn(&taken, response.headers());
+    }
+    let kept = self.route.map(|route| route.buffer).unwrap_or_default();
+    let buffered = Buffer {
+      memory: kept.answer,
+      disk: kept.answer_on_disk,
+      folder: snapshot.config.limits.buffer_folder.clone(),
+    };
+    let (idle, deadline) = (visit.way.idle, self.deadline);
+    let response = response.map(|body| {
+      let body = hold(limit_idle(body, idle), taken);
+      match deadline {
+        Some(end) => end_grpc_at(body, end),
+        None if kept.answer > 0 => buffer(body, buffered),
+        None => body,
+      }
+    });
+    let mut reply = Reply::from_backend(response, from);
+    if let Some(cookie) = set_cookie {
+      reply
+        .response
+        .headers_mut()
+        .append(header::SET_COOKIE, cookie);
+    }
+    Ok(reply)
   }
-  Ok(Response::from_parts(parts, body))
+}
+
+fn open_websocket(
+  visit: &mut Visit<'_>,
+  asked: Asked,
+  upgrade: OnUpgrade,
+  mut response: FromBackend,
+  taken: Taken,
+) -> Result<Reply, Failure> {
+  let backend = hyper::upgrade::on(&mut response);
+  let mut response = response.map(|_| full(""));
+  let Some(status) = accept_websocket(asked, response.headers_mut()) else {
+    let text = "the backend switched to something else";
+    return Err(Failure::new(StatusCode::BAD_GATEWAY, text));
+  };
+  *response.status_mut() = status;
+  response.extensions_mut().clear();
+  let ends = &visit.known.ends;
+  let (lives, until) = oneshot::channel::<()>();
+  let held = (
+    lives,
+    Arc::clone(&ends.held),
+    taken,
+    std::mem::take(&mut visit.guards),
+  );
+  let (idle, have_to_leave) = (visit.way.idle, ends.have_to_leave());
+  tokio::spawn(async move {
+    if let Ok((client, backend)) = tokio::try_join!(upgrade, backend) {
+      let (client, backend) = (TokioIo::new(client), TokioIo::new(backend));
+      let (stop, stopping) = watch::channel(false);
+      let leave = async {
+        have_to_leave.await;
+        let _ = stop.send(true);
+        std::future::pending::<()>().await;
+      };
+      tokio::select! {
+        _ = carry_websocket(client, backend, idle, stopping) => {}
+        () = leave => {}
+      }
+    }
+    drop(held);
+  });
+  Ok(Reply {
+    switched: true,
+    lives: Some(until),
+    ..Reply::own(response)
+  })
+}
+
+fn visitor_cookie(server: &VirtualServer, known: &Known) -> Option<HeaderValue> {
+  let (name, id) = (server.visitor_cookie.as_ref()?, known.visitor.as_ref()?);
+  let secure = if known.scheme == "https" {
+    "; Secure"
+  } else {
+    ""
+  };
+  let year = 365 * 24 * 60 * 60;
+  let cookie = format!("{name}={id}; Path=/; Max-Age={year}; HttpOnly; SameSite=Lax{secure}");
+  HeaderValue::from_str(&cookie).ok()
 }
 
 /// Turns the head of a request into what the backend gets.
-fn prepare(
-  parts: &mut Parts,
-  host: &str,
-  client: &limentin_client::Client,
-  tls: Option<&TlsFacts>,
-) {
+fn prepare(parts: &mut Parts, client: &limentin_client::Client, known: &Known) {
+  let (host, tls) = (known.host.as_str(), known.ends.tls.as_ref());
   join_cookies(&mut parts.headers);
   // HTTP/2 names the host, with its port, in the address of the request.
   let named = parts.uri.authority().map_or(host, |named| named.as_str());
@@ -317,157 +489,4 @@ fn prepare(
   parts.version = Version::HTTP_11;
   // Tells hyper that this isn't a request it received, but one to write from scratch.
   parts.extensions.clear();
-}
-
-/// One request on its way to the servers of a pool, until one of them answers.
-struct Exchange<'a> {
-  backends: &'a Backends<Body>,
-  pool: &'a Pool,
-  parts: &'a Parts,
-  path: &'a PathAndQuery,
-  body: Untouched,
-  progress: Progress,
-  client: SocketAddr,
-  local: SocketAddr,
-  idle: Duration,
-  websocket: bool,
-}
-
-type FromBackend = Response<limentin_upstream::Answer<Body>>;
-type Answer = (FromBackend, Taken);
-
-enum Trouble {
-  Send(SendError),
-  Silent,
-  /// It answered with a switch to another protocol, which we never asked for.
-  Switched,
-}
-
-impl Exchange<'_> {
-  async fn run<F>(
-    &self,
-    ask: impl Fn(&[SocketAddr]) -> F,
-    nobody: impl Fn() -> Failure,
-  ) -> Result<Answer, Failure>
-  where
-    F: Future<Output = Result<Taken, limentin_upstream::NoServer>>,
-  {
-    let retry = self.pool.retry();
-    let start = Instant::now();
-    let mut tried: Vec<SocketAddr> = Vec::new();
-    // What the client gets if no other server can do better.
-    let mut last: Result<Answer, Failure> = Err(nobody());
-    loop {
-      let Ok(taken) = ask(&tried).await else {
-        return last;
-      };
-      tried.push(taken.server().address);
-      let more = u32::try_from(tried.len()).is_ok_and(|count| count < retry.attempts)
-        && start.elapsed() < retry.within;
-      let result = self.try_once(&taken).await;
-      let untouched = self.body.is_untouched();
-      // A request that may have had an effect is never sent twice.
-      let repeatable = untouched && self.parts.method.is_idempotent();
-      match result {
-        Ok(response) => {
-          taken.answered();
-          let again = more && repeatable && retry.statuses.contains(&response.status());
-          if !again {
-            return Ok((response, taken));
-          }
-          last = Ok((response, taken));
-        }
-        Err(trouble) => {
-          if !matches!(&trouble, Trouble::Send(error) if !error.blames_server()) {
-            taken.failed();
-          }
-          let (failure, again) = self.explain(&trouble, &taken, repeatable, untouched);
-          if !(more && again) {
-            return Err(failure);
-          }
-          last = Err(failure);
-        }
-      }
-    }
-  }
-
-  fn explain(
-    &self,
-    trouble: &Trouble,
-    taken: &Taken,
-    repeatable: bool,
-    untouched: bool,
-  ) -> (Failure, bool) {
-    let bad = |text: &str| Failure(StatusCode::BAD_GATEWAY, text.to_owned());
-    let (what, failure, again) = match trouble {
-      Trouble::Send(error) => (
-        error.to_string(),
-        bad("the backend could not answer"),
-        repeatable || (untouched && error.is_before_sending()),
-      ),
-      Trouble::Switched => (
-        "it switched the protocol without being asked".to_owned(),
-        bad("the backend could not answer"),
-        false,
-      ),
-      Trouble::Silent => (
-        "no answer in time".to_owned(),
-        Failure(
-          StatusCode::GATEWAY_TIMEOUT,
-          "the backend did not answer".to_owned(),
-        ),
-        false,
-      ),
-    };
-    log(&format!("{}: {what}", taken.label()));
-    (failure, again)
-  }
-
-  async fn try_once(&self, taken: &Taken) -> Result<FromBackend, Trouble> {
-    let Some(body) = self.body.body() else {
-      return Err(Trouble::Silent);
-    };
-    let request = Request::from_parts(self.parts.clone(), body);
-    let server = taken.server();
-    let send = async {
-      let first = self
-        .pool
-        .send_proxy_protocol()
-        .map(|version| limentin_client::write_header(version, self.client, self.local));
-      let purpose = if self.websocket {
-        Purpose::Upgrade
-      } else {
-        Purpose::Requests
-      };
-      if first.is_none() && !self.websocket {
-        return self.backends.send(request, self.path, server).await;
-      }
-      let first = first.unwrap_or_default();
-      self
-        .backends
-        .send_alone(&first, request, self.path, server, purpose)
-        .await
-    };
-    let response = self.in_time(send, self.idle).await?;
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS && !self.websocket {
-      return Err(Trouble::Switched);
-    }
-    Ok(response)
-  }
-
-  /// A long upload may take its time, as long as it moves.
-  async fn in_time(
-    &self,
-    send: impl Future<Output = Result<FromBackend, SendError>>,
-    idle: Duration,
-  ) -> Result<FromBackend, Trouble> {
-    let mut send = pin!(send);
-    loop {
-      match timeout(idle, &mut send).await {
-        Ok(answer) => return answer.map_err(Trouble::Send),
-        Err(_) if self.progress.since_last_look() => {}
-        Err(_) => return Err(Trouble::Silent),
-      }
-    }
-  }
 }

@@ -1,5 +1,11 @@
 //! Which route a request takes, and what its path becomes on the way.
 
+mod split;
+mod table;
+
+pub use split::choose_part;
+pub use table::Tables;
+
 use std::net::SocketAddr;
 
 use http::uri::PathAndQuery;
@@ -54,7 +60,7 @@ fn below<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
 
 /// The path and query for the backend. `None` if the result isn't valid, which the caller refuses.
 #[must_use]
-pub fn rewrite(route: &Route, path: &str, query: Option<&str>) -> Option<PathAndQuery> {
+pub fn path_for_backend(route: &Route, path: &str, query: Option<&str>) -> Option<PathAndQuery> {
   let path = if route.strip_prefix {
     below(&route.path, path)?
   } else {
@@ -144,7 +150,7 @@ mod tests {
     let [strip, keep] = &config.virtual_servers[1].routes[..] else {
       panic!("two routes")
     };
-    let to = |route, path, query| rewrite(route, path, query).map(|path| path.to_string());
+    let to = |route, path, query| path_for_backend(route, path, query).map(|path| path.to_string());
     assert_eq!(
       to(strip, "/api/users", Some("a=1")).as_deref(),
       Some("/users?a=1")

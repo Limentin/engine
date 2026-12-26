@@ -131,7 +131,7 @@ where
       let known = (reused < MOST_REUSED).then(|| self.take(server.address));
       let (mut connection, is_new) = match known.flatten() {
         Some(connection) => (connection, false),
-        None => (self.connect(server).await?, true),
+        None => (Box::pin(self.connect(server)).await?, true),
       };
       let result = match &mut connection {
         Connection::Http1(sender) => {

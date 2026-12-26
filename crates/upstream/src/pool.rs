@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
-use http::{HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, StatusCode};
 use limentin_base::Name;
 use limentin_config::{self as config, Balance, ServerState, StickyBy};
 use serde::Serialize;
@@ -14,6 +14,7 @@ use tokio::time::timeout_at;
 use crate::balance::{self, Candidate};
 use crate::dial::Dial;
 use crate::member::{Member, lock};
+use crate::protect::{Budget, Failures};
 use crate::send::Server;
 use crate::sticky::{self, Table};
 use crate::vitals::Readiness;
@@ -34,6 +35,8 @@ pub(crate) struct Shared {
   waiting: AtomicUsize,
   freed: Notify,
   table: Mutex<Table>,
+  failures: Mutex<Failures>,
+  budget: Mutex<Budget>,
 }
 
 /// What a request brings to the choice of a server.
@@ -50,6 +53,8 @@ pub struct Taken {
   member: Arc<Member>,
   pool: Name,
   passive: config::Passive,
+  adaptive: Option<config::Adaptive>,
+  failing: Option<config::Failing>,
   shared: Arc<Shared>,
   since: Instant,
   /// To add to the answer, so that the client comes back to this server.
@@ -62,6 +67,8 @@ pub enum NoServer {
   Down,
   /// Each one works on as many requests as it may.
   Busy,
+  /// The pool fails so much that this request is better not sent.
+  Failing,
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +101,9 @@ pub struct ServerStatus {
   pub requests: u64,
   pub failures: u64,
   pub latency_ms: f64,
+  /// The most requests at the same time, if there is a limit.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub limit: Option<usize>,
 }
 
 impl Shared {
@@ -103,6 +113,8 @@ impl Shared {
       waiting: AtomicUsize::new(0),
       freed: Notify::new(),
       table: Mutex::new(Table::new(0, std::time::Duration::ZERO)),
+      failures: Mutex::new(Failures::new(Instant::now())),
+      budget: Mutex::new(Budget::new()),
     }
   }
 }
@@ -158,11 +170,39 @@ impl Pool {
     self.config.send_proxy_protocol
   }
 
+  /// Whether a request may be sent once more. Without any limit, a pool in trouble would get all
+  /// of its requests twice.
+  #[must_use]
+  pub fn may_try_again(&self) -> bool {
+    lock(&self.shared.budget).try_again()
+  }
+
+  /// The most requests at the same time for one server.
+  fn most(&self, member: &Member) -> Option<usize> {
+    let found = self
+      .config
+      .adaptive
+      .map(|bounds| lock(&member.state.limit).now(bounds));
+    match (member.server.connections, found) {
+      (Some(fixed), Some(found)) => Some(fixed.min(found)),
+      (fixed, found) => fixed.or(found),
+    }
+  }
+
   /// A place on the right server. When all are busy, waits for one as long as the config allows.
   ///
   /// # Errors
   /// When there is no server for this request.
   pub async fn take(&self, ask: &Ask<'_>) -> Result<Taken, NoServer> {
+    if ask.tried.is_empty() {
+      lock(&self.shared.budget).request(self.config.retry.percent);
+      if let Some(failing) = self.config.failing {
+        let part = lock(&self.shared.failures).refuse(Instant::now(), failing);
+        if part > 0.0 && fastrand::f64() < part {
+          return Err(NoServer::Failing);
+        }
+      }
+    }
     let busy = match self.try_take(ask) {
       Err(NoServer::Busy) => NoServer::Busy,
       done => return done,
@@ -208,7 +248,7 @@ impl Pool {
         let usable = member.server.state != ServerState::Offline
           && !ask.tried.contains(&member.address)
           && self.readiness(member, now) < Readiness::Paused;
-        if usable && member.state.enter(member.server.connections) {
+        if usable && member.state.enter(self.most(member)) {
           return Ok(self.taken(member, now, None));
         }
         if sticky.refuse_when_down {
@@ -256,13 +296,13 @@ impl Pool {
     loop {
       usable.retain(|member| {
         let active = member.state.active.load(Ordering::Acquire);
-        member.server.connections.is_none_or(|most| active < most)
+        self.most(member).is_none_or(|most| active < most)
       });
       let index = self.pick(&usable, ask, now, *turn).ok_or(NoServer::Busy)?;
       *turn = turn.wrapping_add(1);
       let member = usable.get(index).ok_or(NoServer::Busy)?;
       // A sticky client may have taken the last place in between.
-      if member.state.enter(member.server.connections) {
+      if member.state.enter(self.most(member)) {
         return Ok(Arc::clone(member));
       }
     }
@@ -349,6 +389,8 @@ impl Pool {
       member: Arc::clone(member),
       pool: self.config.name.clone(),
       passive: self.config.passive,
+      adaptive: self.config.adaptive,
+      failing: self.config.failing,
       shared: self.shared(),
       since,
       set_cookie,
@@ -396,6 +438,7 @@ impl Pool {
           requests: state.requests.load(Ordering::Relaxed),
           failures: state.failures.load(Ordering::Relaxed),
           latency_ms: state.latency.load(Ordering::Relaxed) as f64 / 1000.0,
+          limit: self.most(member),
         }
       })
       .collect();
@@ -415,6 +458,7 @@ impl Pool {
           requests: 0,
           failures: 0,
           latency_ms: 0.0,
+          limit: None,
         });
       }
     }
@@ -450,14 +494,32 @@ impl Taken {
   }
 
   /// The head of an answer arrived.
-  pub fn answered(&self) {
-    self.member.state.answered_in(self.since.elapsed());
+  pub fn answered(&self, status: StatusCode) {
+    let time = self.since.elapsed();
+    self.member.state.answered_in(time);
+    if let Some(bounds) = self.adaptive {
+      let active = self.member.state.active.load(Ordering::Acquire);
+      lock(&self.member.state.limit).answered(time, active, bounds);
+    }
+    self.count(status.is_server_error());
     self.member.state.vitals().request_worked();
   }
 
   /// The server couldn't be reached, broke the connection or stayed silent.
   pub fn failed(&self) {
+    if let Some(bounds) = self.adaptive {
+      lock(&self.member.state.limit).failed(bounds);
+    }
+    self.count(true);
     self.member.request_failed(&self.pool, self.passive);
+  }
+}
+
+impl Taken {
+  fn count(&self, is_failure: bool) {
+    if let Some(failing) = self.failing {
+      lock(&self.shared.failures).add(is_failure, Instant::now(), failing);
+    }
   }
 }
 

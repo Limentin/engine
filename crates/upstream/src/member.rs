@@ -11,6 +11,7 @@ use tokio::task::AbortHandle;
 use crate::balance::fingerprint;
 use crate::check;
 use crate::dial::Dial;
+use crate::protect::Limit;
 use crate::sticky::Secret;
 use crate::vitals::{Change, Vitals};
 
@@ -33,6 +34,8 @@ pub struct State {
   pub credit: AtomicI64,
   pub requests: AtomicU64,
   pub failures: AtomicU64,
+  /// Found out by itself, for pools that ask for it.
+  pub limit: Mutex<Limit>,
   vitals: Mutex<Vitals>,
   checks: Mutex<Option<(Health, Dial, Task)>>,
 }
@@ -59,6 +62,7 @@ impl State {
       credit: AtomicI64::new(0),
       requests: AtomicU64::new(0),
       failures: AtomicU64::new(0),
+      limit: Mutex::new(Limit::new()),
       vitals: Mutex::new(Vitals::new(Instant::now())),
       checks: Mutex::new(None),
     }

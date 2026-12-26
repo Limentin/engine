@@ -9,8 +9,13 @@ use limentin_admin::{Admin, call, open};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
 use limentin_config::Config;
+use serde_json::{Map, Value, json};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
+
+/// Every request takes and returns a few dozen small pieces of memory.
+#[global_allocator]
+static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 const USAGE: &str = "\
 usage: limentin run <config.toml>
@@ -26,6 +31,9 @@ with a running gateway, by the socket that its config names under [admin]:
        limentin status <socket>
        limentin reload <socket>
        limentin server <socket> <pool> <address> enabled|drain|offline
+       limentin table <socket> <table> [<key> <value>|<key> --remove]
+       limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
+       limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
        limentin history <socket>
        limentin return <socket> <number>
        limentin save <socket>";
@@ -60,6 +68,16 @@ fn main() -> ExitCode {
       &format!("/pools/{pool}/servers/{address}"),
       &format!("{{\"state\":\"{state}\"}}"),
     ),
+    ["table", socket, table] => ask(socket, Method::GET, &format!("/tables/{table}"), ""),
+    ["table", socket, table, key, value] => {
+      let value = Some(*value).filter(|value| *value != "--remove");
+      let change = json!({ (*key): value }).to_string();
+      ask(socket, Method::PATCH, &format!("/tables/{table}"), &change)
+    }
+    ["explain", socket, question @ ..] => explain(question)
+      .and_then(|question| ask(socket, Method::POST, "/explain", &question.to_string())),
+    ["capture", socket, options @ ..] => capture(options)
+      .and_then(|options| ask(socket, Method::POST, "/capture", &options.to_string())),
     _ => Err(USAGE.to_owned()),
   };
   match done {
@@ -69,6 +87,46 @@ fn main() -> ExitCode {
       ExitCode::FAILURE
     }
   }
+}
+
+fn explain(words: &[&str]) -> Result<Value, String> {
+  let mut question = Map::new();
+  let mut headers = Map::new();
+  let mut words = words.iter();
+  while let Some(word) = words.next() {
+    if *word == "--from" {
+      let address = words.next().ok_or_else(|| USAGE.to_owned())?;
+      question.insert("client".to_owned(), json!(address));
+    } else if word.contains("://") {
+      question.insert("url".to_owned(), json!(word));
+    } else if let Some((name, value)) = word.split_once(':') {
+      headers.insert(name.to_owned(), json!(value.trim()));
+    } else {
+      question.insert("method".to_owned(), json!(word));
+    }
+  }
+  if !question.contains_key("url") {
+    return Err("which address? Write for example https://example.com/path".to_owned());
+  }
+  question.insert("headers".to_owned(), headers.into());
+  Ok(question.into())
+}
+
+fn capture(words: &[&str]) -> Result<Value, String> {
+  let mut options = Map::new();
+  let mut words = words.iter();
+  while let Some(word) = words.next() {
+    match *word {
+      name @ ("--count" | "--seconds") => {
+        let number = words.next().and_then(|number| number.parse::<u64>().ok());
+        let number = number.ok_or_else(|| format!("{name} needs a number"))?;
+        options.insert(name.replace("--", ""), json!(number));
+      }
+      "--bodies" => drop(options.insert("bodies".to_owned(), json!(true))),
+      condition => drop(options.insert("when".to_owned(), json!(condition))),
+    }
+  }
+  Ok(options.into())
 }
 
 fn say(text: &str) -> Result<(), String> {

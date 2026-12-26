@@ -3,6 +3,7 @@
 
 mod client;
 mod edit;
+mod look;
 mod server;
 mod show;
 mod versions;

@@ -9,14 +9,22 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::BodyExt;
 use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, LengthLimitError};
 use tokio::time::{Instant, Sleep, sleep};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Any body on its way through the gateway.
 pub type Body = UnsyncBoxBody<Bytes, BoxError>;
+
+/// A body that is there already.
+#[must_use]
+pub fn full(bytes: impl Into<Bytes>) -> Body {
+  Full::new(bytes.into())
+    .map_err(|never| match never {})
+    .boxed_unsync()
+}
 
 /// Whether a body moved since the last look.
 #[derive(Clone, Default)]
@@ -77,6 +85,32 @@ where
   }
 }
 
+/// Whether a body was longer than allowed.
+#[derive(Clone, Debug, Default)]
+pub struct TooLong(Arc<AtomicBool>);
+
+impl TooLong {
+  #[must_use]
+  pub fn happened(&self) -> bool {
+    self.0.load(Ordering::Relaxed)
+  }
+}
+
+/// The same body, which fails as soon as it has more than `most` bytes.
+#[must_use]
+pub fn limit_size(body: Body, most: u64) -> (Body, TooLong) {
+  let too_long = TooLong::default();
+  let seen = too_long.clone();
+  let most = usize::try_from(most).unwrap_or(usize::MAX);
+  let body = http_body_util::Limited::new(body, most).map_err(move |error| {
+    if error.is::<LengthLimitError>() {
+      seen.0.store(true, Ordering::Relaxed);
+    }
+    error
+  });
+  (body.boxed_unsync(), too_long)
+}
+
 /// The same body, which fails if the next piece takes longer than `limit`. The time in which nobody
 /// asks for a piece, because the reader is slow, doesn't count.
 pub fn limit_idle<B>(body: B, limit: Duration) -> Body
@@ -125,6 +159,55 @@ where
     Poll::Ready(Some(Err(
       "the backend stopped in the middle of its answer".into(),
     )))
+  }
+
+  fn is_end_stream(&self) -> bool {
+    self.body.is_end_stream()
+  }
+
+  fn size_hint(&self) -> SizeHint {
+    self.body.size_hint()
+  }
+}
+
+/// The same body, which rests after each piece for as long as `pause` says about its length.
+pub fn slow_down(body: Body, pause: impl Fn(usize) -> Duration + Send + Unpin + 'static) -> Body {
+  Slowed {
+    body,
+    pause,
+    timer: None,
+  }
+  .boxed_unsync()
+}
+
+struct Slowed<F> {
+  body: Body,
+  pause: F,
+  timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl<F: Fn(usize) -> Duration + Unpin> HttpBody for Slowed<F> {
+  type Data = Bytes;
+  type Error = BoxError;
+
+  fn poll_frame(
+    mut self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+  ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+    if let Some(timer) = &mut self.timer {
+      ready!(timer.as_mut().poll(cx));
+      self.timer = None;
+    }
+    let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+    if let Some(Ok(frame)) = &frame
+      && let Some(data) = frame.data_ref()
+    {
+      let pause = (self.pause)(data.len());
+      if !pause.is_zero() {
+        self.timer = Some(Box::pin(sleep(pause)));
+      }
+    }
+    Poll::Ready(frame)
   }
 
   fn is_end_stream(&self) -> bool {

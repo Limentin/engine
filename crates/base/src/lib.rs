@@ -3,10 +3,12 @@
 mod name;
 mod quiet;
 mod secret;
+mod utc;
 
 pub use name::{Name, NameError};
 pub use quiet::QuietLog;
 pub use secret::write_secret;
+pub use utc::Utc;
 
 use std::io::Write;
 

@@ -49,6 +49,27 @@ pub struct CertificateStatus {
   pub ends_soon: bool,
 }
 
+/// Whom a certificate belongs to.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Identity {
+  /// Such as `CN=ann, O=Example`.
+  pub subject: String,
+  /// In hexadecimal, lowercase and without colons.
+  pub serial: String,
+}
+
+impl Identity {
+  /// Of a certificate in DER.
+  #[must_use]
+  pub fn of(certificate: &[u8]) -> Option<Self> {
+    let (_, parsed) = X509Certificate::from_der(certificate).ok()?;
+    Some(Self {
+      subject: parsed.subject().to_string(),
+      serial: format!("{:x}", parsed.tbs_certificate.serial),
+    })
+  }
+}
+
 impl Certificate {
   /// # Errors
   /// When a file is missing, the key belongs to another certificate, or it names no host.

@@ -1,0 +1,202 @@
+//! The parts of the file that rules are made of.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+
+use crate::file::{OneOrMany, TextOr};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Rule {
+  pub when: Option<String>,
+  pub limit: Option<OneOrMany>,
+  pub password: Option<Password>,
+  pub ask: Option<Ask>,
+  pub count: Option<OneOrMany>,
+  pub headers: Headers,
+  pub rewrite: Option<String>,
+  pub pool: Option<String>,
+  pub copy_to: Option<TextOr<Copy>>,
+  pub fault: Option<Fault>,
+  pub answer_headers: Headers,
+  pub fix_redirects: bool,
+  pub cookies: Option<Cookies>,
+  pub redirect: Option<TextOr<Redirect>>,
+  pub answer: Option<Answer>,
+  pub fetch: Option<Fetch>,
+  pub last: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Headers {
+  pub remove: Vec<String>,
+  pub set: BTreeMap<String, String>,
+  pub add: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Password {
+  pub file: String,
+  #[serde(default = "realm")]
+  pub realm: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ask {
+  pub pool: String,
+  pub path: String,
+  #[serde(default)]
+  pub copy_headers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Copy {
+  pub pool: String,
+  #[serde(default = "all")]
+  pub percent: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fault {
+  #[serde(default = "all")]
+  pub percent: f64,
+  #[serde(default)]
+  pub delay_ms: u32,
+  pub status: Option<u16>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cookies {
+  pub domain: Option<String>,
+  pub path: Option<String>,
+  pub secure: bool,
+  pub http_only: bool,
+  pub same_site: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Redirect {
+  pub to: String,
+  #[serde(default = "found")]
+  pub status: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+  pub status: Option<u16>,
+  pub text: Option<String>,
+  pub file: Option<String>,
+  #[serde(default = "plain_text")]
+  pub content_type: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fetch {
+  pub pool: String,
+  pub path: String,
+  pub status: Option<u16>,
+}
+
+/// Rules with a name, to use in several places.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+  pub name: String,
+  pub rules: Vec<Rule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Table {
+  pub name: String,
+  pub by: String,
+  #[serde(default = "text")]
+  pub kind: String,
+  #[serde(default)]
+  pub entries: BTreeMap<String, String>,
+  pub file: Option<String>,
+  /// For places.
+  pub value: Option<String>,
+  #[serde(default)]
+  pub default: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Split {
+  pub name: String,
+  pub by: String,
+  pub parts: Vec<Part>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+  pub value: String,
+  pub percent: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Counter {
+  pub name: String,
+  pub by: String,
+  pub seconds: u32,
+  #[serde(default = "entries")]
+  pub entries: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limiter {
+  pub name: String,
+  pub by: String,
+  pub requests: Option<u32>,
+  #[serde(default = "one")]
+  pub seconds: u32,
+  #[serde(default)]
+  pub burst: u32,
+  pub concurrent: Option<u32>,
+  pub bytes_per_second: Option<u32>,
+  #[serde(default = "too_many")]
+  pub status: u16,
+  #[serde(default)]
+  pub dry_run: bool,
+  #[serde(default = "entries")]
+  pub entries: u32,
+}
+
+fn realm() -> String {
+  "this site".to_owned()
+}
+fn all() -> f64 {
+  100.0
+}
+fn found() -> u16 {
+  302
+}
+fn plain_text() -> String {
+  "text/plain; charset=utf-8".to_owned()
+}
+fn text() -> String {
+  "text".to_owned()
+}
+fn entries() -> u32 {
+  100_000
+}
+fn one() -> u32 {
+  1
+}
+fn too_many() -> u16 {
+  429
+}

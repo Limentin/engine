@@ -1,0 +1,228 @@
+# One request in each block: the first line, headers, and after `body:` the body (`x*2000` is long).
+# All of them go to shop.test unless they say otherwise.
+GET /
+
+GET /?a=1&b=%20c
+User-Agent: Mozilla/5.0 (iPhone)
+
+GET /a%2Fb/%C3%A9t%C3%A9?q=%2F
+User-Agent: somebot/1.0
+X-Forwarded-For: 10.2.3.4
+
+GET /a//b/./c/../d
+
+HEAD /
+
+OPTIONS /thing
+
+DELETE /thing/7
+
+POST /form?x=1
+Content-Type: application/x-www-form-urlencoded
+body: a=1&b=2
+
+PUT /form
+body: x*1024
+
+POST /form
+body: x*1025
+
+POST /form
+Transfer-Encoding: chunked
+body: x*3000
+
+GET /
+Host: nobody.test
+
+GET /
+Host: SHOP.test
+
+GET /some/page?x=1
+Host: www.shop.test
+
+GET /some%20page
+Host: a.old-shop.test
+
+GET /team
+
+GET /team?x=1
+
+GET /jobs
+
+GET /teams
+
+GET /item/42
+
+GET /item/42?color=red
+
+GET /item/abc
+
+GET /old/shoes/red
+
+GET /old/shoes?size=42
+
+GET /health
+
+HEAD /health
+
+GET /health/more
+
+GET /api/users?page=2
+
+GET /api/
+
+POST /api/users
+Content-Type: application/json
+body: x*4096
+
+POST /api/users
+body: x*4097
+
+GET /shell.php
+
+GET /a/b.cgi?x=1
+
+GET /logo.png
+
+GET /LOGO.JPG
+
+GET /status/404/logo.png
+
+GET /admin/users
+X-Forwarded-For: 10.1.2.3
+
+GET /admin/users
+X-Forwarded-For: 10.2.2.3
+
+GET /admin/users
+X-Forwarded-For: 2001:db8::1
+
+GET /admin/users
+X-Forwarded-For: 10.1.2.3, 9.9.9.9
+
+GET /admin/tool.php
+X-Forwarded-For: 10.1.2.3
+
+GET /who-is-it
+X-Forwarded-For: 10.9.1.1
+
+GET /staff/list
+
+GET /staff/list
+Authorization: Basic YW5uOnNlY3JldA==
+
+GET /staff/list
+Authorization: Basic YW5uOndyb25n
+
+GET /staff/list
+Authorization: Basic Ym9iOnNlY3JldA==
+
+GET /private/x
+
+GET /private/x
+Cookie: session=ann
+
+GET /private/x
+Cookie: session=ann
+X-User: root
+
+GET /private/x
+Cookie: session=banned
+
+GET /login
+X-Forwarded-For: 10.5.0.1
+
+GET /login
+X-Forwarded-For: 10.5.0.1
+
+POST /login
+X-Forwarded-For: 10.5.0.1
+body: name=ann
+
+GET /login
+X-Forwarded-For: 10.5.0.1
+
+GET /login
+X-Forwarded-For: 10.5.0.2
+
+GET /legacy/redirect
+
+GET /legacy/redirect-away
+
+GET /legacy/cookie
+
+GET /read-only/x
+
+HEAD /read-only/x
+
+POST /read-only/x
+body: a
+
+GET /images/a
+
+GET /images/a
+Referer: http://shop.test/page
+
+GET /images/a
+Referer: https://m.shop.test/
+
+GET /images/a
+Referer: http://thief.test/shop.test
+
+GET /pages/status/404
+
+GET /pages/status/500
+
+GET /pages/status/403
+
+GET /pages/fine
+
+GET /errors/404
+
+GET /status/404
+
+GET /status/500
+
+GET /status/204
+
+GET /status/304
+
+GET /big.json
+Accept-Encoding: gzip
+
+GET /big.json
+Accept-Encoding: gzip;q=0
+
+GET /big.json
+
+GET /big.css
+Accept-Encoding: gzip, br
+
+GET /plain/big.json
+Accept-Encoding: gzip
+
+GET /small.json
+Accept-Encoding: gzip
+
+GET /cached.json
+Accept-Encoding: gzip
+
+GET /range.bin
+Range: bytes=2-5
+
+GET /cached.json
+If-None-Match: "v1"
+
+GET /../etc/passwd
+
+GET /a%00b
+
+GET /x
+Connection: X-Secret
+X-Secret: 1
+
+GET /chat
+Connection: Upgrade
+Upgrade: websocket
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==

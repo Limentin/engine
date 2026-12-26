@@ -1,0 +1,413 @@
+//! What would become of a request, step by step, without sending it anywhere.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use http::request::Parts;
+use http::uri::Uri;
+use http::{HeaderMap, Method, Request, header};
+use limentin_client::resolve;
+use limentin_config::{
+  Action, AnswerBody, Condition, Field, HeaderChange, HostPattern, Moment, Rule, Template,
+  VirtualServer,
+};
+use limentin_expression::{Facts, Found};
+use limentin_request::{clean_path, merge_slashes};
+
+use crate::facts::Known;
+use crate::forward::{Ends, TlsFacts};
+use crate::listen::Held;
+use crate::snapshot::Snapshot;
+
+/// A request that somebody thinks of.
+pub struct Question {
+  pub method: Method,
+  pub url: Uri,
+  pub headers: HeaderMap,
+  /// Without it: this computer.
+  pub client: Option<IpAddr>,
+}
+
+/// # Errors
+/// When the question makes no sense, not when the request would fail.
+pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<String>, String> {
+  let is_tls = match question.url.scheme_str() {
+    Some("https") => true,
+    Some("http") => false,
+    _ => return Err("write the whole address, such as https://example.com/path".to_owned()),
+  };
+  let host = question.url.authority().ok_or("the address has no host")?;
+  let port = host.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
+  let mut lines = Vec::new();
+  let listeners = &snapshot.config.listeners;
+  let same_kind = |tls: bool| tls == is_tls;
+  let at_port = listeners
+    .iter()
+    .find(|listener| listener.address.port() == port);
+  let listener = at_port
+    .or_else(|| {
+      listeners
+        .iter()
+        .find(|listener| same_kind(listener.tls.is_some()))
+    })
+    .ok_or("the gateway has no address for this scheme")?;
+  if at_port.is_none() {
+    lines.push(format!(
+      "nothing listens on port {port}, so this is about {}",
+      listener.address
+    ));
+  }
+  let client = question.client.unwrap_or(Ipv4Addr::LOCALHOST.into());
+  let ends = Ends {
+    listen: listener.address,
+    local: listener.address,
+    client: SocketAddr::new(client, 0),
+    private_link: None,
+    tls: listener
+      .tls
+      .as_ref()
+      .map(|_| TlsFacts::imagined(host.host())),
+    outdated: None,
+    held: Arc::new(Held::nothing()),
+  };
+  let parts = parts(&question)?;
+  let client = resolve(client, &parts.headers, &snapshot.config.trusted_proxies);
+  let mut known = Known::new(Arc::clone(snapshot), Arc::new(ends), &parts, &client);
+  known.is_question = true;
+  match limentin_request::read(&parts) {
+    Ok(target) => {
+      known.host = target.host;
+      known.sent_path.clone_from(&target.path);
+      known.path = target.path;
+    }
+    Err(refusal) => {
+      lines.push(format!("status 400: {refusal}"));
+      return Ok(lines);
+    }
+  }
+  if known.path != question.url.path() {
+    lines.push(format!("the rules see the path {}", known.path));
+  }
+  let servers = &snapshot.config.virtual_servers;
+  let server = limentin_rules::select_virtual_server(servers, listener.address, &known.host);
+  let Some(server) = server else {
+    let text = format!(
+      "no virtual server on {} has the host {}",
+      listener.address, known.host
+    );
+    lines.extend([text, "status 404".to_owned()]);
+    return Ok(lines);
+  };
+  lines.push(format!(
+    "virtual server {} takes it, {}",
+    server.name,
+    why(server, &known.host)
+  ));
+  known.virtual_server = Some(server.name.clone());
+  let mut story = Story {
+    known,
+    lines,
+    pool: None,
+    is_rewritten: false,
+  };
+  story.tell(server);
+  Ok(story.lines)
+}
+
+fn parts(question: &Question) -> Result<Parts, String> {
+  let host = question.url.authority().map_or("", |host| host.as_str());
+  let path = question
+    .url
+    .path_and_query()
+    .map_or("/", |path| path.as_str());
+  let request = Request::builder().method(&question.method).uri(path);
+  let request = request.body(()).map_err(|error| error.to_string())?;
+  let (mut parts, ()) = request.into_parts();
+  parts.headers.clone_from(&question.headers);
+  if !parts.headers.contains_key(header::HOST) {
+    let host = host.parse().map_err(|_| "the host can't be in a header")?;
+    parts.headers.insert(header::HOST, host);
+  }
+  Ok(parts)
+}
+
+fn why(server: &VirtualServer, host: &str) -> String {
+  if server.hosts.is_empty() {
+    return "because it takes every host that no other one names".to_owned();
+  }
+  let is_exact =
+    |pattern: &HostPattern| matches!(pattern, HostPattern::Exact(name) if name == host);
+  if server.hosts.iter().any(is_exact) {
+    return format!("because it names {host}");
+  }
+  let mut below: Vec<&String> = server
+    .hosts
+    .iter()
+    .filter_map(|pattern| match pattern {
+      HostPattern::Below(end) if host.ends_with(end.as_str()) => Some(end),
+      _ => None,
+    })
+    .collect();
+  below.sort_by_key(|end| end.len());
+  format!(
+    "because of *{}",
+    below.last().map_or("", |end| end.as_str())
+  )
+}
+
+struct Story {
+  known: Known,
+  lines: Vec<String>,
+  pool: Option<String>,
+  is_rewritten: bool,
+}
+
+enum After {
+  MoreRules,
+  Backend,
+  Answered,
+}
+
+impl Story {
+  fn say(&mut self, line: impl Into<String>) {
+    self.lines.push(line.into());
+  }
+
+  fn tell(&mut self, server: &VirtualServer) {
+    let after = self.run(&server.rules);
+    let route = match after {
+      After::Answered => None,
+      After::MoreRules | After::Backend => {
+        let route = limentin_rules::select_route(server, &self.known.path);
+        if let Some(route) = route {
+          self.say(format!(
+            "route {} takes the path {}",
+            route.path, self.known.path
+          ));
+          self.known.route = Some(route.path.clone());
+          let was_rewritten = std::mem::take(&mut self.is_rewritten);
+          let after = match after {
+            After::MoreRules => self.run(&route.rules),
+            _ => After::Backend,
+          };
+          if !matches!(after, After::Answered) {
+            self.send(route, was_rewritten);
+          }
+        } else {
+          self.say(format!(
+            "no route takes the path {}: status 404",
+            self.known.path
+          ));
+        }
+        route
+      }
+    };
+    let rules = server
+      .rules
+      .iter()
+      .chain(route.into_iter().flat_map(|route| &route.rules));
+    let later = rules.filter(|rule| rule.moment == Moment::Answer);
+    for rule in later {
+      let when = rule.when.as_ref().map_or("always", Condition::text);
+      let actions: Vec<String> = rule
+        .actions
+        .iter()
+        .map(|action| self.name(action))
+        .collect();
+      self.say(format!(
+        "once there is an answer, {} may {}: {when}",
+        rule.place,
+        actions.join(", ")
+      ));
+    }
+  }
+
+  fn send(&mut self, route: &limentin_config::Route, was_rewritten: bool) {
+    let known = &self.known;
+    let path = if route.strip_prefix && !self.is_rewritten {
+      let path = limentin_rules::path_for_backend(route, &known.path, known.query.as_deref());
+      path.map_or_else(|| "?".to_owned(), |path| path.to_string())
+    } else {
+      match &known.query {
+        Some(query) => format!("{}?{query}", known.path),
+        None => known.path.clone(),
+      }
+    };
+    let how = match (route.strip_prefix && !self.is_rewritten, was_rewritten) {
+      (true, _) => format!(" (without {} in front)", route.path),
+      _ => String::new(),
+    };
+    let pool = self.pool.clone();
+    let pool = pool.or_else(|| route.pool.as_ref().map(ToString::to_string));
+    self.say(match pool {
+      Some(pool) => format!("pool {pool} gets {} {path}{how}", self.known.method),
+      None => "nothing is left to do: status 404".to_owned(),
+    });
+  }
+
+  fn run(&mut self, rules: &[Rule]) -> After {
+    for rule in rules.iter().filter(|rule| rule.moment != Moment::Answer) {
+      let mut found = Found::default();
+      match &rule.when {
+        None => self.say(format!("{}: always", rule.place)),
+        Some(when) => {
+          let is_known = when.holds_without_body(&self.known).is_some();
+          let holds = when.holds(&self.known, &mut found);
+          let answer = match (is_known, holds) {
+            (false, _) => "it depends on the body",
+            (true, true) => "yes",
+            (true, false) => "no",
+          };
+          self.say(format!("{}: {answer}: {}", rule.place, when.text()));
+          self.say_values(when);
+          if !is_known || !holds {
+            continue;
+          }
+        }
+      }
+      for action in &rule.actions {
+        let text = self.name(action);
+        self.say(format!("    {text}"));
+        if self.act(action, &found) {
+          return After::Answered;
+        }
+      }
+      if rule.last {
+        self.say("    no other rule");
+        return After::Backend;
+      }
+    }
+    After::MoreRules
+  }
+
+  /// What the condition looked at.
+  fn say_values(&mut self, when: &Condition) {
+    let mut said: Vec<String> = Vec::new();
+    for field in when
+      .fields()
+      .filter(|field| field.moment() == Moment::Request)
+    {
+      let value = self.known.get(field);
+      let value = value.map_or_else(|| "nothing".to_owned(), |value| format!("{value:?}"));
+      let line = format!("    {} is {value}", field.name());
+      if !said.contains(&line) {
+        said.push(line);
+      }
+    }
+    self.lines.extend(said);
+  }
+
+  /// Does what only changes the story. Returns whether the request is over.
+  fn act(&mut self, action: &Action, found: &Found) -> bool {
+    match action {
+      Action::Rewrite(to) => {
+        let filled = to.fill(&self.known, found).into_owned();
+        let (path, query) = match filled.split_once('?') {
+          Some((path, query)) => (path, Some(query)),
+          None => (filled.as_str(), None),
+        };
+        let Ok(path) = clean_path(path) else {
+          self.say(format!("    {filled:?} is not a valid path: status 400"));
+          return true;
+        };
+        self.known.path = merge_slashes(&path);
+        if let Some(query) = query {
+          self.known.query = Some(query.to_owned()).filter(|query| !query.is_empty());
+        }
+        self.is_rewritten = true;
+        self.say(format!("    the path is now {}", self.known.path));
+        false
+      }
+      Action::Pool(pool) => {
+        self.pool = Some(pool.to_string());
+        false
+      }
+      Action::Redirect(to, status) => {
+        let to = to.fill(&self.known, found).into_owned();
+        self.say(format!(
+          "the gateway answers with status {} to {to}",
+          status.as_u16()
+        ));
+        true
+      }
+      Action::Answer(answer) => {
+        self.say(format!(
+          "the gateway answers with status {}",
+          answer.status.as_u16()
+        ));
+        true
+      }
+      Action::Fetch(fetch) => {
+        let path = fetch.path.fill(&self.known, found).into_owned();
+        self.say(format!(
+          "the answer comes from pool {}: GET {path}",
+          fetch.pool
+        ));
+        true
+      }
+      _ => false,
+    }
+  }
+
+  fn name(&self, action: &Action) -> String {
+    let change = |change: &HeaderChange, of: &str| match change {
+      HeaderChange::Set(name, value) => {
+        format!("set the {of} header {name} to {}", self.show(value))
+      }
+      HeaderChange::Add(name, value) => format!("add the {of} header {name}: {}", self.show(value)),
+      HeaderChange::Remove(name) => format!("remove the {of} header {name}"),
+    };
+    match action {
+      Action::Limit(name) => format!("count it for limiter {name}, which may refuse it"),
+      Action::Password(password) => {
+        format!(
+          "ask for a name and a password of {}",
+          password.file.display()
+        )
+      }
+      Action::Ask(ask) => {
+        format!(
+          "ask pool {} at {} whether it may pass",
+          ask.pool,
+          ask.path.text()
+        )
+      }
+      Action::Count(name) => format!("count it in counter {name}"),
+      Action::Header(one) => change(one, "request"),
+      Action::AnswerHeader(one) => change(one, "answer"),
+      Action::Rewrite(to) => format!("rewrite the path to {}", to.text()),
+      Action::Pool(pool) => format!("choose pool {pool}"),
+      Action::CopyTo(copy) => {
+        let percent = f64::from(copy.share.0) / 100.0;
+        format!("send a copy to pool {} ({percent} %)", copy.pool)
+      }
+      Action::Fault(fault) => {
+        let percent = f64::from(fault.share.0) / 100.0;
+        format!("cause a fault on purpose ({percent} %)")
+      }
+      Action::FixRedirects => "fix redirects of the backend".to_owned(),
+      Action::Cookies(_) => "change the cookies of the backend".to_owned(),
+      Action::Redirect(to, status) => format!("redirect ({}) to {}", status.as_u16(), to.text()),
+      Action::Answer(answer) => match &answer.body {
+        AnswerBody::Text(_) => format!("answer with status {}", answer.status.as_u16()),
+        AnswerBody::File(file) => {
+          format!(
+            "answer with status {} and {}",
+            answer.status.as_u16(),
+            file.display()
+          )
+        }
+      },
+      Action::Fetch(fetch) => format!("fetch {} from pool {}", fetch.path.text(), fetch.pool),
+    }
+  }
+
+  /// A template with its value, if that is known already.
+  fn show(&self, template: &Template) -> String {
+    let mut fields = template.fields();
+    if fields.any(|field: &Field| field.moment() != Moment::Request) || template.uses_found() {
+      return template.text().to_owned();
+    }
+    format!("{:?}", template.fill(&self.known, &Found::default()))
+  }
+}

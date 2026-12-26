@@ -7,6 +7,7 @@ mod dial;
 mod member;
 mod pool;
 mod pools;
+mod protect;
 mod send;
 mod sticky;
 mod vitals;
