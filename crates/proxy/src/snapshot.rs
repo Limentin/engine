@@ -9,6 +9,7 @@ use limentin_access::{Access, Passwords};
 use limentin_base::Name;
 use limentin_calls::Doors;
 use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream, WebRtc};
+use limentin_devices::Devices;
 use limentin_files::Folder;
 use limentin_limits::Limiters;
 use limentin_plugin_host::Plugins;
@@ -41,6 +42,7 @@ pub struct Snapshot {
   files: Arc<Files>,
   pub plugins: Arc<Plugins>,
   pub proxies: ForwardProxies,
+  pub devices: Devices,
   pub access: Arc<Access>,
   pub waf: Arc<Waf>,
   /// Long requests that filters may look at, at the same time.
@@ -111,7 +113,10 @@ impl Files {
       }
     }
     let proxies = || config.forward_proxies.iter();
-    for file in proxies().filter_map(|proxy| proxy.sign_in.passwords.as_ref()) {
+    let of_devices = config.mqtt.iter();
+    let of_devices = of_devices.filter_map(|one| one.passwords.as_ref());
+    let of_proxies = proxies().filter_map(|proxy| proxy.sign_in.passwords.as_ref());
+    for file in of_proxies.chain(of_devices) {
       if !files.passwords.contains_key(file) {
         files.passwords.insert(file.clone(), Passwords::load(file)?);
       }
@@ -119,7 +124,9 @@ impl Files {
     let next = proxies().filter_map(|proxy| proxy.next.as_ref()?.sign_in.as_ref());
     let relays = config.webrtc.iter().filter_map(|one| one.relay.as_ref());
     let relays = relays.filter_map(|relay| relay.secret_file.as_ref());
-    for file in relays.chain(next.map(|(_, file)| file)) {
+    let brokers = config.mqtt.iter();
+    let brokers = brokers.filter_map(|one| one.broker_login.as_ref()?.password.as_ref());
+    for file in relays.chain(next.map(|(_, file)| file)).chain(brokers) {
       let stamp = stamp(file);
       let secret = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
       if secret.trim_ascii().is_empty() {
@@ -241,6 +248,7 @@ impl Snapshot {
     let proxies = ForwardProxies::new(&config, &tls, file, known)?;
     let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
+      devices: Devices::new(&config, before.map(|before| &before.devices)),
       proxies,
       caches,
       doors: before

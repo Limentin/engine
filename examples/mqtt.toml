@@ -1,0 +1,82 @@
+# Connected devices that speak MQTT 3.1.1 or 5, and two brokers behind the gateway. A device always
+# comes to the same broker, and can only publish and listen where its group may.
+
+[admin]
+socket = "/run/limentin/admin.sock"
+
+[[listeners]]
+address = "0.0.0.0:8883"
+tls = { certificates = ["devices"], client_certificates = { authorities = "/etc/limentin/devices-ca.pem" } }
+
+[[certificates]]
+name = "devices"
+certificate = "/etc/limentin/devices.pem"
+key = "/etc/limentin/devices.key"
+
+[[mqtt]]
+name = "plant"
+listen = "0.0.0.0:8883"
+pool = "brokers"
+# What leads a device to its broker: its client name, or its user.
+same_broker_by = "client"
+# A device can't use the name of another. Here its certificate says who it is.
+client_is = "${tls.client_name}"
+passwords = "/etc/limentin/device-users" # as htpasswd -B writes it
+# tokens = "machines"                    # one of [[tokens]], sent as the password
+# The brokers hear this instead of the name and the password of the device.
+broker_login = { user = "gateway-${mqtt.client}", password_file = "/etc/limentin/broker-password" }
+connections = 20000
+connections_per_second = 500
+# For a device that doesn't promise to say something in time.
+silence_seconds = 3600
+# When a broker has to go, its devices leave it one after the other in this time.
+drain_seconds = 60
+largest_message_bytes = 262144
+# They run once, when a device has said who it is.
+rules = [
+  { when = "mqtt.client starts_with 'test-'", pool = "test-brokers" },
+]
+
+# The first group that fits counts. A device that fits none is refused.
+[[mqtt.groups]]
+name = "dashboards"
+when = "user == 'dashboard'"
+publish = []
+subscribe = ["plant/#"]
+
+[[mqtt.groups]]
+name = "sensors"
+when = 'mqtt.client ~ "^sensor-"'
+publish = ["plant/${mqtt.client}/#"]
+subscribe = ["plant/${mqtt.client}/commands", "plant/all/+"]
+messages_per_second = 10
+largest_message_bytes = 16384
+# A message on a foreign topic is dropped by itself. This ends the connection too.
+refused_messages = "disconnect"
+
+# The same for browsers, over a WebSocket.
+[[virtual_servers]]
+name = "web"
+hosts = ["plant.example.com"]
+listen = "127.0.0.1:18473"
+routes = [{ path = "/mqtt", mqtt = "browsers" }]
+
+[[mqtt]]
+name = "browsers"
+pool = "brokers"
+passwords = "/etc/limentin/people"
+
+[[mqtt.groups]]
+name = "people"
+publish = []
+subscribe = ["plant/#"]
+
+[[pools]]
+name = "brokers"
+# Asks as a device would, and hangs up again.
+health = { mqtt = true, interval_seconds = 5 }
+servers = ["10.0.0.11:1883", { address = "10.0.0.12:1883", state = "enabled" }] # "drain" empties one
+
+[[pools]]
+name = "test-brokers"
+servers = ["10.0.0.20:1883"]

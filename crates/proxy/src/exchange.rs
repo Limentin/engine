@@ -166,6 +166,7 @@ impl<'a> Exchange<'a> {
       headers: &self.parts.headers,
       tried,
       only: self.way.only,
+      key: None,
     };
     self.pool.take(&ask).await.ok()
   }

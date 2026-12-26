@@ -81,12 +81,15 @@ limentin-base = { path = "crates/base" }
 limentin-cache = { path = "crates/cache" }
 limentin-calls = { path = "crates/calls" }
 limentin-client = { path = "crates/client" }
+limentin-config-file = { path = "crates/config-file" }
 limentin-config = { path = "crates/config" }
+limentin-devices = { path = "crates/devices" }
 limentin-expression = { path = "crates/expression" }
 limentin-forward = { path = "crates/forward" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }
+limentin-mqtt = { path = "crates/mqtt" }
 limentin-observe = { path = "crates/observe" }
 limentin-plugin-host = { path = "crates/plugin-host" }
 limentin-proxy = { path = "crates/proxy" }

@@ -54,6 +54,8 @@ pub struct Names {
   pub only_http: HashSet<(&'static str, Name)>,
   /// The same for what goes through a forward proxy, which has a host and a user.
   pub not_for_forward_proxies: HashSet<(&'static str, Name)>,
+  /// And for a device, which has a name.
+  pub not_for_mqtt: HashSet<(&'static str, Name)>,
 }
 
 impl Names {
@@ -506,6 +508,55 @@ fn ends(action: &Action) -> bool {
     action,
     Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_)
   )
+}
+
+/// A rule for something that isn't about requests, and that can only limit, count, refuse and
+/// maybe choose a pool. `lacking` has the names of what needs more than `has`.
+pub fn check_own_rule(
+  rule: &Rule,
+  what: &str,
+  lacking: &HashSet<(&'static str, Name)>,
+  has: impl Fn(&Field) -> bool,
+  has_pools: bool,
+) -> Result<()> {
+  let place = &rule.place;
+  if rule.moment != Moment::Request {
+    return wrong(format!(
+      "{place}: a rule for {what} runs before anything was sent"
+    ));
+  }
+  let check = |kind: &'static str, name: &Name| {
+    if lacking.contains(&(kind, name.clone())) {
+      return wrong(format!(
+        "{place}: {kind} {name} looks at something that {what} doesn't have"
+      ));
+    }
+    Ok(())
+  };
+  for field in rule.when.iter().flat_map(|when| when.fields()) {
+    match field {
+      Field::Table(name) => check("table", name)?,
+      Field::Split(name) => check("split", name)?,
+      Field::Counter(name) => check("counter", name)?,
+      field if has(field) => {}
+      field => return wrong(format!("{place}: {what} has no {}", field.name())),
+    }
+  }
+  for action in &rule.actions {
+    match action {
+      Action::Limit(name) => check("limiter", name)?,
+      Action::Count(name) => check("counter", name)?,
+      Action::Refuse => {}
+      Action::Pool(_) if has_pools => {}
+      _ => {
+        let pool = if has_pools { ", pool" } else { "" };
+        return wrong(format!(
+          "{place}: {what} only knows limit, count{pool} and refuse"
+        ));
+      }
+    }
+  }
+  Ok(())
 }
 
 pub fn known(place: &str, what: &str, name: &str, names: &HashSet<Name>) -> Result<Name> {

@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::file::{OneOrMany, TextOr};
-use crate::file_access::{Cors, Csrf, SecurityHeaders, SignedLink, UseSignIn};
-use crate::file_filter::UseFilter;
+use crate::access::{Cors, Csrf, SecurityHeaders, SignedLink, UseSignIn};
+use crate::filter::UseFilter;
+use crate::{OneOrMany, TextOr};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

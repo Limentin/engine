@@ -25,6 +25,7 @@ use crate::check_webrtc::check_webrtc;
 use crate::files::check_files;
 use crate::filter::{check_bots, check_filter};
 use crate::forward::{check_forward_proxy, check_places};
+use crate::mqtt::{check_mqtt, check_mqtt_places};
 use crate::{
   Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
   Coding, Compression, Config, Counter, Credentials, Failing, Filter, HostPattern, Http3, Key,
@@ -62,9 +63,13 @@ pub fn wrong<T>(message: String) -> Result<T> {
 }
 
 pub fn check(file: file::File) -> Result<Config> {
-  if file.virtual_servers.is_empty() && file.streams.is_empty() && file.forward_proxies.is_empty() {
+  let has_nothing = file.virtual_servers.is_empty()
+    && file.streams.is_empty()
+    && file.forward_proxies.is_empty()
+    && file.mqtt.is_empty();
+  if has_nothing {
     return wrong(
-      "the config needs at least one virtual server, stream or forward proxy".to_owned(),
+      "the config needs at least one virtual server, stream, forward proxy or mqtt".to_owned(),
     );
   }
 
@@ -184,6 +189,12 @@ pub fn check(file: file::File) -> Result<Config> {
     }
     forward_proxies.push(proxy);
   }
+  let mqtt = check_mqtt(file.mqtt, &known)?;
+  for one in &mqtt {
+    if !names.insert(one.name.clone()) {
+      return wrong(format!("mqtt {}: something else has this name", one.name));
+    }
+  }
 
   let mut trusted_proxies = Vec::new();
   for text in &file.trusted_proxies {
@@ -199,6 +210,9 @@ pub fn check(file: file::File) -> Result<Config> {
   let mut used = others.clone();
   let enabled = forward_proxies.iter().filter(|proxy| proxy.enabled);
   used.extend(enabled.flat_map(|proxy| &proxy.listen));
+  check_mqtt_places(&mqtt, &used, &virtual_servers, &pools)?;
+  let enabled = mqtt.iter().filter(|one| one.enabled);
+  used.extend(enabled.flat_map(|one| &one.listen));
   let of_streams = |protocol: Protocol| {
     let streams = streams.iter().filter(move |one| one.protocol == protocol);
     streams.flat_map(|stream| stream.listen.iter().copied())
@@ -212,6 +226,7 @@ pub fn check(file: file::File) -> Result<Config> {
         .iter()
         .flat_map(|proxy| proxy.listen.iter().copied()),
     )
+    .chain(mqtt.iter().flat_map(|one| one.listen.iter().copied()))
     .collect();
   let udp_written = of_streams(Protocol::Udp).collect();
   let acme = file.acme.map(check_acme).transpose()?;
@@ -299,6 +314,7 @@ pub fn check(file: file::File) -> Result<Config> {
     quic: check_quic(file.quic)?,
     streams,
     forward_proxies,
+    mqtt,
     certificates,
     acme,
     virtual_servers,
@@ -537,6 +553,7 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
   };
   let mut only_http = lacking(Field::is_for_streams);
   names.not_for_forward_proxies = lacking(Field::is_for_forward_proxies);
+  names.not_for_mqtt = lacking(Field::is_for_mqtt);
   // A service is asked about requests and answers, never about bytes.
   let services = plugins.iter();
   let services = services.filter(|one| matches!(one.kind, PluginKind::Service(_)));
@@ -1345,7 +1362,8 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     };
     let files = route.files.map(|files| check_files(&place, files));
     let files = files.transpose()?;
-    if pool.is_none() && files.is_none() && !rules.iter().any(answers) {
+    let has_way = pool.is_some() || files.is_some() || route.mqtt.is_some();
+    if !has_way && !rules.iter().any(answers) {
       return wrong(format!(
         "{place}: it needs a pool, files, or a rule without a condition that gives the answer"
       ));
@@ -1372,6 +1390,10 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       webrtc: match &route.webrtc {
         None => None,
         Some(name) => Some(check_name("webrtc", name)?),
+      },
+      mqtt: match &route.mqtt {
+        None => None,
+        Some(name) => Some(check_name("mqtt", name)?),
       },
     });
   }

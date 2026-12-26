@@ -5,10 +5,11 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use hyper::ext::Protocol;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::watch;
@@ -81,6 +82,33 @@ pub fn accept_websocket(asked: Asked, headers: &mut HeaderMap) -> Option<StatusC
       Some(StatusCode::OK)
     }
   }
+}
+
+/// The yes to a client whose WebSocket ends here (RFC 6455, section 4.2.2). `None` if it doesn't
+/// want to speak `protocol`, or its request is broken.
+pub fn open_websocket(
+  asked: Asked,
+  headers: &HeaderMap,
+  protocol: &'static str,
+) -> Option<Response<()>> {
+  let protocols = headers.get_all(header::SEC_WEBSOCKET_PROTOCOL).iter();
+  let mut protocols = protocols.filter_map(|value| value.to_str().ok());
+  if !protocols.any(|value| value.split(',').any(|one| one.trim() == protocol)) {
+    return None;
+  }
+  let mut response = Response::new(());
+  let answer = response.headers_mut();
+  let protocol = HeaderValue::from_static(protocol);
+  answer.insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
+  if asked == Asked::Http1 {
+    let mut key = headers.get(header::SEC_WEBSOCKET_KEY)?.as_bytes().to_vec();
+    key.extend(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let key = BASE64_STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, &key));
+    answer.insert(header::SEC_WEBSOCKET_ACCEPT, key.parse().ok()?);
+    ask_for_websocket(answer);
+    *response.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+  }
+  Some(response)
 }
 
 /// Carries frames both ways until one side ends, nothing moves for `idle`, or `stop` turns true.
@@ -322,5 +350,21 @@ mod tests {
     let (_sender, stop) = watch::channel(false);
     let carrying = carry_websocket(inner, other, Duration::from_millis(20), stop);
     assert!(carrying.await.is_err());
+  }
+
+  #[test]
+  fn says_yes_with_the_key_of_the_standard() {
+    let mut headers = HeaderMap::new();
+    let key = HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ==");
+    headers.insert(header::SEC_WEBSOCKET_KEY, key);
+    assert!(open_websocket(Asked::Http1, &headers, "mqtt").is_none());
+    let protocols = HeaderValue::from_static("mqttv3.1, mqtt");
+    headers.insert(header::SEC_WEBSOCKET_PROTOCOL, protocols);
+    let yes = open_websocket(Asked::Http1, &headers, "mqtt").expect("a yes");
+    let accept = yes.headers().get(header::SEC_WEBSOCKET_ACCEPT);
+    let wanted = HeaderValue::from_static("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert_eq!(accept, Some(&wanted));
+    let other = open_websocket(Asked::Http2, &headers, "mqtt").expect("a yes");
+    assert_eq!(other.status(), StatusCode::OK);
   }
 }

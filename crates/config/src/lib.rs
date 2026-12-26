@@ -11,14 +11,10 @@ mod check_quic;
 mod check_rule;
 mod check_stream;
 mod check_webrtc;
-mod file;
-mod file_access;
-mod file_filter;
-mod file_forward;
-mod file_rule;
 mod files;
 mod filter;
 mod forward;
+mod mqtt;
 mod observe;
 mod plugin;
 mod rule;
@@ -34,6 +30,12 @@ use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
+pub use limentin_config_file::SECRETS;
+use limentin_config_file::{
+  self as file, access as file_access, filter as file_filter, forward as file_forward,
+  mqtt as file_mqtt, rule as file_rule,
+};
+
 pub use access::{
   Algorithm, ApiKeys, Cors, CredentialKind, Credentials, Issuer, Origin, Period, Quota,
   SecurityHeaders, SignIn, SignedLink, TokenKeys, Tokens,
@@ -47,6 +49,7 @@ pub use filter::{
 };
 pub use forward::{Allow, ForwardProxy, NextProxy, ProxySignIn, Transparent};
 pub use limentin_expression::{Condition, Field, Moment, Network, Template, is_public};
+pub use mqtt::{BrokerLogin, Mqtt, MqttGroup, SameBrokerBy};
 pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
 pub use rule::{
@@ -57,40 +60,13 @@ pub use rule::{
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 pub use webrtc::{Relay, WebRtc};
 
-/// Names of headers and values under which secrets usually travel.
-pub const SECRETS: [&str; 23] = [
-  "access_token",
-  "api_key",
-  "apikey",
-  "authorization",
-  "client_secret",
-  "code",
-  "cookie",
-  "id_token",
-  "key",
-  // Leads to the call of somebody.
-  "limentin-call",
-  "passwd",
-  "password",
-  "proxy-authorization",
-  "refresh_token",
-  "secret",
-  "session",
-  "set-cookie",
-  "sig",
-  "signature",
-  "token",
-  "x-amz-security-token",
-  "x-amz-signature",
-  "x-api-key",
-];
-
 /// A whole config, checked.
 #[derive(Clone, Debug)]
 pub struct Config {
   pub virtual_servers: Vec<VirtualServer>,
   pub streams: Vec<Stream>,
   pub forward_proxies: Vec<ForwardProxy>,
+  pub mqtt: Vec<Mqtt>,
   pub pools: Vec<Pool>,
   /// One for every TCP address that an enabled virtual server, stream or forward proxy listens on.
   pub listeners: Vec<Listener>,
@@ -324,6 +300,8 @@ pub struct Route {
   pub webtransport: Option<WebTransport>,
   /// Which of the [`WebRtc`] addresses takes the calls that clients and servers agree on here.
   pub webrtc: Option<Name>,
+  /// Which [`Mqtt`] takes the devices that come here over a WebSocket.
+  pub mqtt: Option<Name>,
 }
 
 /// The limits of one session.
@@ -511,6 +489,8 @@ pub enum Check {
     protocol: Protocol,
     name: String,
   },
+  /// It is a broker that answers a device. A no to somebody without a password is an answer too.
+  Mqtt,
   /// A program on this computer says so. It runs as `command <address> <port>`.
   Command(PathBuf),
 }

@@ -1907,10 +1907,40 @@ version = "0.1.0"
 dependencies = [
  "http",
  "limentin-base",
+ "limentin-config-file",
  "limentin-expression",
  "serde",
  "serde_json",
  "toml",
+]
+
+[[package]]
+name = "limentin-config-file"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+]
+
+[[package]]
+name = "limentin-devices"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "http",
+ "limentin-access",
+ "limentin-base",
+ "limentin-client",
+ "limentin-config",
+ "limentin-expression",
+ "limentin-limits",
+ "limentin-mqtt",
+ "limentin-observe",
+ "limentin-upstream",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -1956,6 +1986,7 @@ dependencies = [
 name = "limentin-http"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "brotli",
  "bytes",
@@ -1979,6 +2010,14 @@ dependencies = [
  "limentin-base",
  "limentin-config",
  "limentin-expression",
+ "tokio",
+]
+
+[[package]]
+name = "limentin-mqtt"
+version = "0.1.0"
+dependencies = [
+ "bytes",
  "tokio",
 ]
 
@@ -2040,10 +2079,12 @@ dependencies = [
  "limentin-calls",
  "limentin-client",
  "limentin-config",
+ "limentin-devices",
  "limentin-expression",
  "limentin-files",
  "limentin-http",
  "limentin-limits",
+ "limentin-mqtt",
  "limentin-observe",
  "limentin-plugin-host",
  "limentin-quic",
@@ -2060,7 +2101,6 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
- "socket2",
  "tokio",
  "tokio-io-timeout",
  "tokio-rustls",
@@ -2115,6 +2155,7 @@ dependencies = [
  "nix",
  "quinn-udp 0.6.3",
  "rustix",
+ "socket2",
  "tokio",
 ]
 

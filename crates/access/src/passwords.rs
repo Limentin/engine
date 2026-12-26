@@ -89,29 +89,40 @@ impl Passwords {
     }
     let value = String::from_utf8(BASE64_STANDARD.decode(value.trim()).ok()?).ok()?;
     let (name, password) = value.split_once(':')?;
-    if password.len() > LONGEST || password.contains('\0') {
-      return None;
+    let is_right = self.check_pair(name, password).await;
+    is_right.then(|| name.to_owned())
+  }
+
+  /// Whether this is the password for a name, for clients that don't speak HTTP.
+  pub async fn check_pair(&self, name: &str, password: &str) -> bool {
+    // A file can't have a name with a colon, and two pairs would look the same.
+    if password.len() > LONGEST || password.contains('\0') || name.contains(':') {
+      return false;
     }
-    let fingerprint = self.fingerprint(&value)?;
+    let Some(fingerprint) = self.fingerprint(&format!("{name}:{password}")) else {
+      return false;
+    };
     if self.known().contains(&fingerprint) {
-      return Some(name.to_owned());
+      return true;
     }
     let hash = self.users.get(name);
     let exists = hash.is_some();
     let hash = hash.unwrap_or(&self.stand_in).clone();
     let password = password.to_owned();
-    let place = self.checks.acquire().await.ok()?;
+    let Ok(place) = self.checks.acquire().await else {
+      return false;
+    };
     let right = spawn_blocking(move || is_right(&password, &hash)).await;
     drop(place);
     if !exists || !right.unwrap_or(false) {
-      return None;
+      return false;
     }
     let mut known = self.known();
     if known.len() >= REMEMBERED {
       known.clear();
     }
     known.insert(fingerprint);
-    Some(name.to_owned())
+    true
   }
 
   fn known(&self) -> std::sync::MutexGuard<'_, HashSet<[u8; 32]>> {

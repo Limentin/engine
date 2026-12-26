@@ -341,6 +341,11 @@ impl<'a> Trip<'a> {
     {
       return Ok(reply);
     }
+    if let Some(name) = &route.mqtt
+      && (self.websocket.is_some() || route.pool.is_none())
+    {
+      return crate::devices::open(visit, name, self.websocket.take());
+    }
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
     if let Some(name) = &route.webrtc {
       self.door = Some(snapshot.doors.get(name).ok_or_else(nothing)?);
@@ -464,7 +469,7 @@ impl<'a> Trip<'a> {
 }
 
 /// Where the frames of a client come from and go to.
-enum ClientOfWebSocket {
+pub enum ClientOfWebSocket {
   /// The rest of its connection or of its HTTP/2 stream.
   Upgrade(OnUpgrade),
   /// The body of its HTTP/3 request, and the one of the answer.

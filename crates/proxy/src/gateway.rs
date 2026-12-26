@@ -12,7 +12,9 @@ use limentin_calls::{Gate, Source, WebRtcStatus};
 use limentin_config::{
   Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
 };
+use limentin_devices::MqttStatus;
 use limentin_quic::Endpoint;
+use limentin_stream::{open_quic, open_tcp, open_udp};
 use limentin_tunnels::ForwardProxyStatus;
 use limentin_upstream::PoolStatus;
 use limentin_waf::Suggestion;
@@ -25,7 +27,6 @@ use tokio::time::{sleep, timeout};
 
 use crate::explain::{Question, explain};
 use crate::listen::Running;
-use crate::open::{open_quic, open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
 use crate::{quic, udp};
@@ -76,6 +77,8 @@ pub struct Status {
   /// Addresses for calls.
   pub webrtc: Vec<WebRtcStatus>,
   pub forward_proxies: Vec<ForwardProxyStatus>,
+  /// Connected devices.
+  pub mqtt: Vec<MqttStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -743,6 +746,7 @@ impl Gateway {
       caches: snapshot.caches().map(|cache| cache.status()).collect(),
       webrtc: snapshot.doors.status(),
       forward_proxies: snapshot.proxies.status(),
+      mqtt: snapshot.devices.status(),
       certificates: certificates.collect(),
       tls: tls.collect(),
       virtual_servers,

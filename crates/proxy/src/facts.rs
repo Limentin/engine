@@ -245,7 +245,7 @@ impl Facts for Known {
       Field::SessionDatagrams => number(&self.session.as_ref()?.numbers.datagrams),
       Field::SessionLost => number(&self.session.as_ref()?.numbers.lost_datagrams),
       Field::SessionEnd => Cow::Borrowed(self.session.as_ref()?.reason()),
-      // They come with the end of a call, or are about forward proxies.
+      // They come with the end of a call, or are about forward proxies and devices.
       Field::CallId
       | Field::CallPackets
       | Field::CallLost
@@ -255,7 +255,11 @@ impl Facts for Known {
       | Field::CallServerTime
       | Field::CallEnd
       | Field::DestinationPort
-      | Field::Refusal => return None,
+      | Field::Refusal
+      | Field::MqttClient
+      | Field::MqttVersion
+      | Field::MqttGroup
+      | Field::MqttEnd => return None,
       Field::Version => Cow::Borrowed(match self.version {
         Version::HTTP_3 => "3",
         Version::HTTP_2 => "2",
@@ -275,6 +279,7 @@ impl Facts for Known {
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
+      Field::TlsClientName => Cow::Borrowed(identity?.name.as_deref()?),
       Field::Random => Cow::Owned(self.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
         look_up(&self.snapshot, field, self)?

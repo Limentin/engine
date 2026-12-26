@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::file::OneOrMany;
+use crate::OneOrMany;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

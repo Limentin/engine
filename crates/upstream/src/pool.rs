@@ -49,6 +49,8 @@ pub struct Ask<'a> {
   /// The server that has what the request is about, such as its call. No other will do, but this one
   /// may be leaving.
   pub only: Option<SocketAddr>,
+  /// What always leads to the same server, whatever the balancing of the pool is.
+  pub key: Option<&'a str>,
 }
 
 /// A place on a server. Dropping it frees the place.
@@ -237,7 +239,8 @@ impl Pool {
     }
     let mut set_cookie = None;
     let mut key = None;
-    if let Some(sticky) = &self.config.sticky {
+    let sticky = self.config.sticky.as_ref().filter(|_| ask.key.is_none());
+    if let Some(sticky) = sticky {
       let mine = match &sticky.by {
         StickyBy::OwnCookie(name) => sticky::cookie(ask.headers, name)
           .and_then(|token| members.iter().find(|member| member.token == token)),
@@ -267,12 +270,7 @@ impl Pool {
     }
 
     let member = self.choose(&members, ask, now)?;
-    match self
-      .config
-      .sticky
-      .as_ref()
-      .map(|sticky| (sticky, &sticky.by))
-    {
+    match sticky.map(|sticky| (sticky, &sticky.by)) {
       Some((sticky, StickyBy::OwnCookie(name))) => {
         set_cookie = sticky::set_cookie(name, &member.token, sticky.lifetime);
       }
@@ -387,6 +385,9 @@ impl Pool {
         seed: member.seed,
       })
       .collect();
+    if let Some(key) = ask.key {
+      return balance::hash(&candidates, key.as_bytes());
+    }
     match &self.config.balance {
       Balance::RoundRobin => {
         let credit = |member: &&Arc<Member>| member.state.credit.load(Ordering::Relaxed);
@@ -443,6 +444,16 @@ impl Pool {
     {
       lock(&self.shared.table).keep(value, taken.member.address, Instant::now());
     }
+  }
+
+  /// Whether nothing new may go to a server, so that long connections should look for another one.
+  #[must_use]
+  pub fn is_leaving(&self, server: SocketAddr) -> bool {
+    let members = self.members();
+    let member = members.iter().find(|member| member.address == server);
+    member.is_none_or(|member| {
+      member.server.state != ServerState::Enabled || member.state.report().is_leaving()
+    })
   }
 
   #[must_use]
@@ -643,6 +654,7 @@ mod tests {
       headers,
       tried,
       only: None,
+      key: None,
     };
     pool(pools).take(&ask).await
   }
@@ -802,6 +814,7 @@ mod tests {
         headers: &HeaderMap::new(),
         tried: &[],
         only: Some(only.parse().expect("an address")),
+        key: None,
       };
       pool(all).take(&ask).await
     };

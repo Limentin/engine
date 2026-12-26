@@ -96,6 +96,7 @@ pub async fn check(
           status => Err(format!("DNS status {}", status.unwrap_or_default())),
         }
       }
+      Check::Mqtt => ask_broker(connect(Purpose::Stream(None)).await?).await,
       Check::Command(command) => run(command, address).await,
     }
   };
@@ -141,6 +142,32 @@ async fn talk_udp(
     Ok(answer)
   } else {
     Err("it answered something else".to_owned())
+  }
+}
+
+/// Comes as a device with a name of its own, and leaves again.
+/// <https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html#_Toc398718028>
+async fn ask_broker(mut wire: Wire) -> Result<(), String> {
+  let name = format!("check-{:016x}", fastrand::u64(..));
+  let length = u8::try_from(name.len()).unwrap_or(0);
+  let mut question = BytesMut::new();
+  question.put_slice(&[0x10, 12 + length, 0, 4]);
+  question.put_slice(b"MQTT");
+  // Version 3.1.1, nothing to keep, and ten seconds without a word.
+  question.put_slice(&[4, 2, 0, 10, 0, length]);
+  question.put_slice(name.as_bytes());
+  wire.stream.write_all(&question).await.map_err(broken)?;
+  let mut answer = [0; 4];
+  wire.stream.read_exact(&mut answer).await.map_err(broken)?;
+  match answer {
+    [0x20, 2, _, 0] => {
+      let _ = wire.stream.write_all(&[0xe0, 0]).await;
+      Ok(())
+    }
+    // It wants to know who asks, and that is enough to know about it.
+    [0x20, 2, _, 4 | 5] => Ok(()),
+    [0x20, 2, _, code] => Err(format!("the broker says no with code {code}")),
+    _ => Err("it doesn't speak MQTT".to_owned()),
   }
 }
 
@@ -400,6 +427,18 @@ mod tests {
     };
     let error = result(closed, false).await.expect_err("nobody is there");
     assert!(error.starts_with("can't connect"), "{error}");
+  }
+
+  #[tokio::test]
+  async fn a_broker_that_wants_a_password_is_up_and_a_full_one_is_not() {
+    for good in ["\x20\x02\0\0", "\x20\x02\0\x05"] {
+      let checked = result_of(server(good).await, Check::Mqtt).await;
+      assert_eq!(checked, Ok(()), "{good:?}");
+    }
+    for bad in ["\x20\x02\0\x03", "HTTP/1.1 400", "\x20\x02", ""] {
+      let checked = result_of(server(bad).await, Check::Mqtt).await;
+      assert!(checked.is_err(), "{bad:?}");
+    }
   }
 
   fn say(protocol: Protocol, expect: &str) -> Check {

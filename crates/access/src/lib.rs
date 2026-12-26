@@ -20,7 +20,7 @@ pub use all::{Access, Counts, Part};
 pub use api_keys::{ApiKeys, Holder, Left, new_api_key};
 pub use browser::{CorsAnswer, cors, is_from_here};
 pub use credentials::Credentials;
-pub use jwt::Refusal;
+pub use jwt::{Refusal, name_in};
 pub use links::{BadLink, check_link, sign_link};
 pub use passwords::Passwords;
 pub use proof::Shown;

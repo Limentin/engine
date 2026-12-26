@@ -254,6 +254,7 @@ impl Facts for Seen<'_> {
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
+      Field::TlsClientName => Cow::Borrowed(identity?.name.as_deref()?),
       Field::Random => Cow::Owned(visit.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
         self.rooms.look_up(field, self)?

@@ -138,7 +138,12 @@ async fn early_data_is_for_safe_requests() {
   let mut open = client.open(address).await.expect("a connection");
   let first = open.get("/").await.expect("an answer").text();
   assert!(!first.contains("early-data"), "{first}");
-  for (request, is_early) in [(get("/"), true), (post("/"), false)] {
+  let mut seen = 0;
+  // The gateway may be done with the handshake before it looks at the request, and then nothing is
+  // early any more. That is right too, but not every time.
+  for number in 0..9 {
+    let is_safe = number < 8 && seen == 0;
+    let request = if is_safe { get("/") } else { post("/") };
     // The ticket comes after the handshake.
     sleep(Duration::from_millis(100)).await;
     let connecting = client.endpoint.connect(address, "shop.test");
@@ -148,9 +153,12 @@ async fn early_data_is_for_safe_requests() {
     let answer = early.send(request, &[], None).await.expect("an answer");
     let text = answer.text();
     assert!(accepted.await, "the gateway refused early data");
-    assert_eq!(text.contains("early-data: 1"), is_early, "{text}");
+    let is_early = text.contains("early-data: 1");
+    assert!(is_safe || !is_early, "{text}");
+    seen += usize::from(is_early);
     assert!(text.contains("x-saw: 3 h3 yes shop.test"), "{text}");
   }
+  assert_eq!(seen, 1, "a safe request can be early");
   wait_for(&gateway, "http3_early_requests_total 1").await;
 
   let (_gateway, address) = files.gateway("", "", "").await;
@@ -516,12 +524,21 @@ async fn a_debug_folder_gets_a_file_for_each_connection() {
   assert!(text.contains("qlog_version") && text.contains("packet_sent"));
 }
 
+/// A port that nobody has, neither with TCP nor with UDP.
+async fn free_for_both() -> SocketAddr {
+  loop {
+    let free = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let address = free.local_addr().expect("an address");
+    if std::net::UdpSocket::bind(address).is_ok() {
+      return address;
+    }
+  }
+}
+
 #[tokio::test]
 async fn calls_share_the_port_over_udp_and_over_tls() {
   let files = Files::new("calls");
-  let free = TcpListener::bind("127.0.0.1:0").await.expect("a port");
-  let address = free.local_addr().expect("an address");
-  drop(free);
+  let address = free_for_both().await;
   let more = format!(
     "[[webrtc]]\nname = \"calls\"\nlisten = \"{address}\"\n\
      relay = {{ listen = \"{address}\", urls = \"turns:shop.test?transport=tcp\" }}"

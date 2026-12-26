@@ -51,6 +51,8 @@ pub enum Field {
   /// Of the certificate of the client.
   TlsClientSubject,
   TlsClientSerial,
+  /// The common name of its certificate, such as `ann`.
+  TlsClientName,
   /// In UTC.
   Time(TimePart),
   /// What a table of the config says about this request.
@@ -104,6 +106,12 @@ pub enum Field {
   /// not.
   DestinationPort,
   Refusal,
+  /// Of a device that speaks MQTT: its own name, the version, the group of the config whose rights
+  /// it has, and why it left.
+  MqttClient,
+  MqttVersion,
+  MqttGroup,
+  MqttEnd,
   /// Of a `WebRTC` call: which one it was, the media packets that came, didn't come, or came after
   /// a later one, the most uneven stream, the way there and back to the client and to the server,
   /// and why it ended.
@@ -144,7 +152,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 56] = [
+const PLAIN: [(&str, Field); 61] = [
   ("bot", Field::Bot),
   ("filter.result", Field::FilterResult),
   ("filter.score", Field::FilterScore),
@@ -172,6 +180,10 @@ const PLAIN: [(&str, Field); 56] = [
   ("session.end", Field::SessionEnd),
   ("destination.port", Field::DestinationPort),
   ("refusal", Field::Refusal),
+  ("mqtt.client", Field::MqttClient),
+  ("mqtt.version", Field::MqttVersion),
+  ("mqtt.group", Field::MqttGroup),
+  ("mqtt.end", Field::MqttEnd),
   ("call.id", Field::CallId),
   ("call.packets", Field::CallPackets),
   ("call.lost", Field::CallLost),
@@ -196,6 +208,7 @@ const PLAIN: [(&str, Field); 56] = [
   ("tls.post_quantum", Field::TlsPostQuantum),
   ("tls.client_subject", Field::TlsClientSubject),
   ("tls.client_serial", Field::TlsClientSerial),
+  ("tls.client_name", Field::TlsClientName),
   ("time.hour", Field::Time(TimePart::Hour)),
   ("time.minute", Field::Time(TimePart::Minute)),
   ("time.weekday", Field::Time(TimePart::Weekday)),
@@ -204,8 +217,8 @@ const PLAIN: [(&str, Field); 56] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
-tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
+tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, tls.client_name, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
 impl Field {
@@ -301,6 +314,7 @@ impl Field {
         | Self::TlsPostQuantum
         | Self::TlsClientSubject
         | Self::TlsClientSerial
+        | Self::TlsClientName
         | Self::Time(_)
         | Self::Table(_)
         | Self::Split(_)
@@ -325,6 +339,22 @@ impl Field {
       )
   }
 
+  /// The same for a device that speaks MQTT.
+  #[must_use]
+  pub fn is_for_mqtt(&self) -> bool {
+    self.is_for_streams()
+      || matches!(
+        self,
+        Self::User
+          | Self::Token(_)
+          | Self::Refusal
+          | Self::MqttClient
+          | Self::MqttVersion
+          | Self::MqttGroup
+          | Self::MqttEnd
+      )
+  }
+
   /// When its value is known. Tables, splits and counters have a key of their own, which the config
   /// keeps to what is known from the start.
   #[must_use]
@@ -343,6 +373,7 @@ impl Field {
       | Self::BytesSent
       | Self::BytesReceived
       | Self::Finished
+      | Self::MqttEnd
       | Self::SessionStreams
       | Self::SessionDatagrams
       | Self::SessionLost

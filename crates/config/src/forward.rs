@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use http::uri::Authority;
 use limentin_base::Name;
-use limentin_expression::{Field, Moment, Network};
+use limentin_expression::{Field, Network};
 
 use crate::check::{
   Result, above_zero, check_host, check_listen, check_name, check_pool_tls, check_source, count,
   seconds, wrong,
 };
-use crate::check_rule::{Names, known};
+use crate::check_rule::{Names, check_own_rule, known};
 use crate::file_forward as file;
-use crate::{Action, HostPattern, Listener, PoolTls, Rule, Source, read_range};
+use crate::{HostPattern, Listener, PoolTls, Rule, Source, read_range};
 
 /// Addresses where clients ask for a way to somewhere else. Nothing is allowed that isn't listed.
 #[derive(Clone, Debug)]
@@ -190,7 +190,9 @@ pub fn check_forward_proxy(proxy: file::ForwardProxy, names: &Names) -> Result<F
   }
   let rules = names.rules(&what, &proxy.policies, proxy.rules)?;
   for rule in &rules {
-    check_rule(rule, names)?;
+    let has = Field::is_for_forward_proxies;
+    let lacking = &names.not_for_forward_proxies;
+    check_own_rule(rule, "a forward proxy", lacking, has, false)?;
   }
   let source = check_source(&what, proxy.source)?;
   if source == Source::Client {
@@ -319,50 +321,6 @@ fn check_next(what: &str, next: file::NextProxy) -> Result<NextProxy> {
     tls: tls.transpose()?,
     sign_in,
   })
-}
-
-fn check_rule(rule: &Rule, names: &Names) -> Result<()> {
-  let place = &rule.place;
-  if rule.moment != Moment::Request {
-    return wrong(format!(
-      "{place}: a rule for a forward proxy runs before anything was sent"
-    ));
-  }
-  let only_http = |what: &'static str, name: &Name| {
-    if names
-      .not_for_forward_proxies
-      .contains(&(what, name.clone()))
-    {
-      return wrong(format!(
-        "{place}: {what} {name} looks at something that a forward proxy doesn't have"
-      ));
-    }
-    Ok(())
-  };
-  for field in rule.when.iter().flat_map(|when| when.fields()) {
-    match field {
-      Field::Table(name) => only_http("table", name)?,
-      Field::Split(name) => only_http("split", name)?,
-      Field::Counter(name) => only_http("counter", name)?,
-      field if field.is_for_forward_proxies() => {}
-      field => {
-        return wrong(format!("{place}: a forward proxy has no {}", field.name()));
-      }
-    }
-  }
-  for action in &rule.actions {
-    match action {
-      Action::Limit(name) => only_http("limiter", name)?,
-      Action::Count(name) => only_http("counter", name)?,
-      Action::Refuse => {}
-      _ => {
-        return wrong(format!(
-          "{place}: a forward proxy only knows limit, count and refuse"
-        ));
-      }
-    }
-  }
-  Ok(())
 }
 
 /// Whether the addresses of forward proxies can do what they need. `others` are those of virtual

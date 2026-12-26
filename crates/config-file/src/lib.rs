@@ -1,4 +1,10 @@
-//! The file as it is written, before any check.
+//! The config file as it is written, before any check. `config` checks it and makes a `Config`.
+
+pub mod access;
+pub mod filter;
+pub mod forward;
+pub mod mqtt;
+pub mod rule;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -8,11 +14,37 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::SECRETS;
-use crate::file_access;
-use crate::file_filter;
-use crate::file_forward::ForwardProxy;
-use crate::file_rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
+use crate::forward::ForwardProxy;
+use crate::mqtt::Mqtt;
+use crate::rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
+
+/// Names of headers and values under which secrets usually travel.
+pub const SECRETS: [&str; 23] = [
+  "access_token",
+  "api_key",
+  "apikey",
+  "authorization",
+  "client_secret",
+  "code",
+  "cookie",
+  "id_token",
+  "key",
+  // Leads to the call of somebody.
+  "limentin-call",
+  "passwd",
+  "password",
+  "proxy-authorization",
+  "refresh_token",
+  "secret",
+  "session",
+  "set-cookie",
+  "sig",
+  "signature",
+  "token",
+  "x-amz-security-token",
+  "x-amz-signature",
+  "x-api-key",
+];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +55,8 @@ pub struct File {
   pub streams: Vec<Stream>,
   #[serde(default)]
   pub forward_proxies: Vec<ForwardProxy>,
+  #[serde(default)]
+  pub mqtt: Vec<Mqtt>,
   #[serde(default)]
   pub pools: Vec<Pool>,
   #[serde(default)]
@@ -56,17 +90,17 @@ pub struct File {
   #[serde(default)]
   pub caches: Vec<Cache>,
   #[serde(default)]
-  pub tokens: Vec<file_access::Tokens>,
+  pub tokens: Vec<access::Tokens>,
   #[serde(default)]
-  pub sign_ins: Vec<file_access::SignIn>,
+  pub sign_ins: Vec<access::SignIn>,
   #[serde(default)]
-  pub api_keys: Vec<file_access::ApiKeys>,
+  pub api_keys: Vec<access::ApiKeys>,
   #[serde(default)]
-  pub credentials: Vec<file_access::Credentials>,
+  pub credentials: Vec<access::Credentials>,
   #[serde(default)]
-  pub filters: Vec<file_filter::Filter>,
+  pub filters: Vec<filter::Filter>,
   #[serde(default)]
-  pub bots: Vec<file_filter::Bots>,
+  pub bots: Vec<filter::Bots>,
   /// Public keys. With them, every plugin needs a signature.
   #[serde(default)]
   pub plugin_signers: Vec<String>,
@@ -314,6 +348,7 @@ pub struct Route {
   #[serde(default)]
   pub webtransport: WebTransport,
   pub webrtc: Option<String>,
+  pub mqtt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -594,6 +629,8 @@ pub struct Health {
   pub send: Option<String>,
   pub expect: Option<String>,
   pub dns: Option<String>,
+  #[serde(default)]
+  pub mqtt: bool,
   pub command: Option<String>,
   #[serde(default = "five")]
   pub interval_seconds: u32,

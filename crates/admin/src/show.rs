@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use limentin_proxy::{CacheStatus, ForwardProxyStatus, Status, Sum, WebRtcStatus};
+use limentin_proxy::{CacheStatus, ForwardProxyStatus, MqttStatus, Status, Sum, WebRtcStatus};
 
 pub fn text(status: &Status, version: u64) -> String {
   let mut out = format!("config {version}\n");
@@ -118,6 +118,7 @@ pub fn text(status: &Status, version: u64) -> String {
   }
 
   proxies(&mut out, &status.forward_proxies);
+  devices(&mut out, &status.mqtt);
 
   let mut rows = vec![
     [
@@ -163,6 +164,39 @@ fn proxies(out: &mut String, all: &[ForwardProxyStatus]) {
     for (why, count) in proxy.refused.iter().filter(|(_, count)| *count > 0) {
       let mut row = vec![proxy.name.clone(), format!("refused: {why}")];
       row.extend([count.to_string(), String::new(), String::new()]);
+      rows.push(row);
+    }
+  }
+  out.push('\n');
+  table(out, &rows);
+}
+
+/// Connected devices by their groups, with what goes through.
+fn devices(out: &mut String, all: &[MqttStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = [
+    "MQTT",
+    "GROUP",
+    "DEVICES",
+    "PUBLISHED",
+    "DELIVERED",
+    "REFUSED",
+  ];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  for mqtt in all {
+    for group in &mqtt.groups {
+      let refused = group.refused_messages + group.refused_filters;
+      let numbers = [group.active, group.published, group.delivered, refused];
+      let mut row = vec![mqtt.name.clone(), group.name.clone()];
+      row.extend(numbers.map(|one| one.to_string()));
+      rows.push(row);
+    }
+    for (why, count) in &mqtt.refused {
+      let mut row = vec![mqtt.name.clone(), format!("refused: {why}")];
+      row.extend([count.to_string()]);
+      row.extend(vec![String::new(); 3]);
       rows.push(row);
     }
   }

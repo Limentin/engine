@@ -77,12 +77,19 @@ impl Tls {
       let loaded = Arc::new(Certificate::load(certificate)?);
       certificates.insert(certificate.name.clone(), loaded);
     }
+    let for_devices = |address: &SocketAddr| {
+      let mut mqtt = config.mqtt.iter().filter(|one| one.enabled);
+      mqtt.any(|one| one.listen.contains(address))
+    };
     let mut all: HashMap<SocketAddr, Arc<Listener>> = HashMap::new();
     for listener in &config.listeners {
       let Some(tls) = &listener.tls else { continue };
       let before = before.and_then(|before| before.all.get(&listener.address));
-      let loaded = Listener::load(listener, tls, &certificates, before)
+      let mut loaded = Listener::load(listener, tls, &certificates, before)
         .map_err(|error| format!("{}: {error}", listener.address))?;
+      if for_devices(&listener.address) {
+        Arc::make_mut(&mut loaded.config).alpn_protocols = vec![b"mqtt".to_vec()];
+      }
       all.insert(listener.address, Arc::new(loaded));
     }
     let mut streams = HashMap::new();

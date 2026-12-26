@@ -30,7 +30,7 @@ use tokio_rustls::server::TlsStream;
 use crate::forward::{Ends, Guard, answer};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
-use crate::{tcp, tunnels};
+use crate::{devices, tcp, tunnels};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -256,6 +256,9 @@ async fn serve(
       }
       _ => Ok(()),
     };
+  }
+  if let Some(service) = snapshot.devices.at(address).cloned() {
+    return Box::pin(devices::let_in(stream, snapshot, service, ends)).await;
   }
   if let Some(proxy) = snapshot
     .proxies

@@ -58,6 +58,8 @@ pub struct Identity {
   pub subject: String,
   /// In hexadecimal, lowercase and without colons.
   pub serial: String,
+  /// The common name in the subject, such as `ann`. `None` with more than one.
+  pub name: Option<String>,
 }
 
 impl Identity {
@@ -65,7 +67,11 @@ impl Identity {
   #[must_use]
   pub fn of(certificate: &[u8]) -> Option<Self> {
     let (_, parsed) = X509Certificate::from_der(certificate).ok()?;
+    let mut names = parsed.subject().iter_common_name();
+    let name = names.next().filter(|_| names.next().is_none());
+    let name = name.and_then(|name| name.as_str().ok()).map(str::to_owned);
     Some(Self {
+      name,
       subject: parsed.subject().to_string(),
       serial: format!("{:x}", parsed.tbs_certificate.serial),
     })

@@ -42,10 +42,11 @@ fn check_kind(what: &str, health: file::Health) -> Result<Check> {
     health.send.is_some() || health.expect.is_some(),
     health.dns.is_some(),
     health.command.is_some(),
+    health.mqtt,
   ];
   if kinds.into_iter().filter(|is_there| *is_there).count() > 1 {
     return wrong(format!(
-      "{what}: write only one of path, grpc, send with expect, dns and command"
+      "{what}: write only one of path, grpc, send with expect, dns, mqtt and command"
     ));
   }
   if health.path.is_none() && (health.host.is_some() || health.statuses.is_some()) {
@@ -78,6 +79,9 @@ fn check_kind(what: &str, health: file::Health) -> Result<Check> {
       protocol: protocol.unwrap_or(Protocol::Udp),
       name,
     });
+  }
+  if health.mqtt {
+    return Ok(Check::Mqtt);
   }
   if let Some(command) = health.command {
     // It runs in whatever folder the gateway was started from.

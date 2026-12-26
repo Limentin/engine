@@ -3,15 +3,34 @@
 use std::io;
 use std::net::SocketAddr;
 
-use limentin_config::{Listener, UdpListener};
+use limentin_config::{Http3, Listener, UdpListener};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
+/// Ports to try, when one has to be free for TCP and UDP.
+const TRIES: usize = 20;
 /// What the system keeps for us while we are busy, in bytes. Many clients send at the same moment,
 /// and a datagram without room is lost.
 const UDP_BUFFER: usize = 2 * 1024 * 1024;
 
+/// # Errors
+/// When the system doesn't let us have it, with the address in the text.
 pub fn open_tcp(options: &Listener) -> io::Result<TcpListener> {
+  let mut listener = open_tcp_once(options)?;
+  if options.address.port() == 0 && options.http3 != Http3::Off {
+    // The system chooses the port, and HTTP/3 needs the same one for UDP. Somebody may have that.
+    for _ in 0..TRIES {
+      let twin = SocketAddr::new(options.address.ip(), listener.local_addr()?.port());
+      if std::net::UdpSocket::bind(twin).is_ok() {
+        break;
+      }
+      listener = open_tcp_once(options)?;
+    }
+  }
+  Ok(listener)
+}
+
+fn open_tcp_once(options: &Listener) -> io::Result<TcpListener> {
   let address = options.address;
   let open = || {
     let socket = socket(address, Type::STREAM, options.interface.as_deref())?;
@@ -29,7 +48,9 @@ pub fn open_tcp(options: &Listener) -> io::Result<TcpListener> {
   open().map_err(|error| at(address, "", &error))
 }
 
-pub fn open_udp(options: &UdpListener) -> io::Result<limentin_stream::Socket> {
+/// # Errors
+/// When the system doesn't let us have it, with the address in the text.
+pub fn open_udp(options: &UdpListener) -> io::Result<crate::Socket> {
   let address = options.address;
   let open = || {
     let socket = socket(address, Type::DGRAM, options.interface.as_deref())?;
@@ -38,12 +59,15 @@ pub fn open_udp(options: &UdpListener) -> io::Result<limentin_stream::Socket> {
     let _ = socket.set_send_buffer_size(UDP_BUFFER);
     set_buffers(&socket, options.receive_buffer, options.send_buffer)?;
     socket.bind(&address.into())?;
-    limentin_stream::Socket::new(UdpSocket::from_std(socket.into())?)
+    crate::Socket::new(UdpSocket::from_std(socket.into())?)
   };
   open().map_err(|error| at(address, " (UDP)", &error))
 }
 
 /// For HTTP/3 on the address of a TCP listener. `port` is the one that TCP has.
+///
+/// # Errors
+/// When the system doesn't let us have it, with the address in the text.
 pub fn open_quic(options: &Listener, port: u16) -> io::Result<std::net::UdpSocket> {
   let address = SocketAddr::new(options.address.ip(), port);
   let open = || {

@@ -28,10 +28,17 @@ allowed_internal_dependencies = []
 allowed_external_dependencies = []
 
 [[packages]]
+name = "limentin-config-file"
+path = "crates/config-file"
+layer = "foundation"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["serde", "toml"]
+
+[[packages]]
 name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
-allowed_internal_dependencies = ["limentin-base", "limentin-expression"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config-file", "limentin-expression"]
 allowed_external_dependencies = ["http", "serde", "serde_json", "toml"]
 
 [[packages]]
@@ -68,6 +75,7 @@ path = "crates/http"
 layer = "part"
 allowed_internal_dependencies = ["limentin-config"]
 allowed_external_dependencies = [
+  "aws-lc-rs",
   "base64",
   "brotli",
   "bytes",
@@ -217,6 +225,13 @@ allowed_external_dependencies = [
 ]
 
 [[packages]]
+name = "limentin-mqtt"
+path = "crates/mqtt"
+layer = "part"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["bytes", "tokio"]
+
+[[packages]]
 name = "limentin-observe"
 path = "crates/observe"
 layer = "part"
@@ -291,6 +306,13 @@ allowed_internal_dependencies = [
 allowed_external_dependencies = ["bytes", "serde", "tokio"]
 
 [[packages]]
+name = "limentin-devices"
+path = "crates/devices"
+layer = "assembly"
+allowed_internal_dependencies = ["limentin-access", "limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-limits", "limentin-mqtt", "limentin-observe", "limentin-upstream"]
+allowed_external_dependencies = ["bytes", "fastrand", "http", "serde", "serde_json", "tokio"]
+
+[[packages]]
 name = "limentin-tunnels"
 path = "crates/tunnels"
 layer = "assembly"
@@ -337,10 +359,12 @@ allowed_internal_dependencies = [
   "limentin-calls",
   "limentin-client",
   "limentin-config",
+  "limentin-devices",
   "limentin-expression",
   "limentin-files",
   "limentin-http",
   "limentin-limits",
+  "limentin-mqtt",
   "limentin-observe",
   "limentin-plugin-host",
   "limentin-quic",
@@ -372,7 +396,6 @@ allowed_external_dependencies = [
   "rustls",
   "serde",
   "serde_json",
-  "socket2",
   "tokio",
   "tokio-io-timeout",
   "tokio-rustls",

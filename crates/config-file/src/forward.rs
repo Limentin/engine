@@ -2,8 +2,8 @@
 
 use serde::Deserialize;
 
-use crate::file::{OneOrMany, PoolTls};
-use crate::file_rule::Rule;
+use crate::rule::Rule;
+use crate::{OneOrMany, PoolTls};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

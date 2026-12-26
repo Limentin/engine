@@ -23,5 +23,5 @@ pub use headers::{Forwarded, join_cookies, remove_connection_headers, set_forwar
 pub use messages::{Direction, Kind, carry_messages};
 pub use tunnel::tunnel;
 pub use websocket::{
-  Asked, accept_websocket, ask_for_websocket, asks_for_websocket, carry_websocket,
+  Asked, accept_websocket, ask_for_websocket, asks_for_websocket, carry_websocket, open_websocket,
 };

@@ -93,6 +93,7 @@ pub async fn open_session(
       headers: &visit.parts.headers,
       tried: &tried,
       only: None,
+      key: None,
     };
     let Ok(taken) = pool.take(&ask).await else {
       return Err(last);

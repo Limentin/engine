@@ -97,6 +97,7 @@ impl Facts for Seen<'_> {
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
+      Field::TlsClientName => Cow::Borrowed(identity?.name.as_deref()?),
       Field::Random => Cow::Owned(talk.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
         look_up(self.snapshot, field, self)?
@@ -241,6 +242,7 @@ impl Talk {
       headers: &HeaderMap::new(),
       tried,
       only: None,
+      key: None,
     };
     match pool.take(&ask).await {
       Ok(taken) => {
