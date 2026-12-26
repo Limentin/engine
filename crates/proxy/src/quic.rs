@@ -13,7 +13,8 @@ use limentin_calls::Gate;
 use limentin_client::is_trusted;
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
 use limentin_quic::{
-  Clients, Connection, Endpoint, Facts, Knock, Numbers, Terms, Verdict, WantsWebSocket, judge,
+  Attempt, Clients, Connection, Endpoint, Facts, Knock, Numbers, Recent, Terms, Verdict,
+  WantsWebSocket, judge,
 };
 use limentin_tls::Identity;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
@@ -132,7 +133,7 @@ async fn run(
   mut stopped: oneshot::Receiver<()>,
 ) {
   let (stop, stopping) = watch::channel(false);
-  let door = Door {
+  let mut door = Door {
     address,
     port,
     gateway,
@@ -140,6 +141,8 @@ async fn run(
     clients: Arc::default(),
     handshakes: Arc::default(),
     quiet: Arc::default(),
+    checked: Recent::default(),
+    refused: Recent::default(),
   };
   loop {
     tokio::select! {
@@ -166,6 +169,9 @@ struct Door {
   clients: Arc<Clients>,
   handshakes: Arc<AtomicUsize>,
   quiet: Arc<QuietLog>,
+  /// Attempts whose address was checked, and those that were turned away.
+  checked: Recent<Attempt>,
+  refused: Recent<Attempt>,
 }
 
 /// A handshake that is not over yet.
@@ -178,7 +184,7 @@ impl Drop for Handshake {
 }
 
 impl Door {
-  fn answer(&self, knock: Knock) {
+  fn answer(&mut self, knock: Knock) {
     let (gateway, client) = (&self.gateway, knock.client().ip());
     let snapshot = gateway.snapshot();
     let quic = &snapshot.config.quic;
@@ -191,21 +197,22 @@ impl Door {
       has_too_many,
     );
     let place = match verdict {
-      Verdict::Welcome => {
-        let place = gateway.places.try_take();
-        if place.is_none() {
-          gateway.places.refuse();
-        }
-        place
-      }
+      Verdict::Welcome => gateway.places.try_take(),
       Verdict::CheckAddress => {
-        count(&gateway.quic.checked);
+        if self.checked.is_new(knock.attempt()) {
+          count(&gateway.quic.checked);
+        }
         return knock.check_address();
       }
       Verdict::Refuse => None,
     };
     let Some(place) = place else {
-      count(&gateway.quic.refused);
+      if self.refused.is_new(knock.attempt()) {
+        count(&gateway.quic.refused);
+        if verdict == Verdict::Welcome {
+          gateway.places.refuse();
+        }
+      }
       return knock.refuse();
     };
     self.let_in(knock, place);

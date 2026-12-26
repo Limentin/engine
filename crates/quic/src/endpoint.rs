@@ -156,6 +156,10 @@ fn transport_config(webtransport: bool) -> TransportConfig {
   transport
 }
 
+/// What all packets of one attempt have in common.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct Attempt(SocketAddr, quinn::ConnectionId);
+
 /// A client that wants a connection. Nothing was calculated for it yet.
 pub struct Knock {
   endpoint: Arc<Endpoint>,
@@ -166,6 +170,11 @@ impl Knock {
   #[must_use]
   pub fn client(&self) -> SocketAddr {
     self.incoming.remote_address()
+  }
+
+  #[must_use]
+  pub fn attempt(&self) -> Attempt {
+    Attempt(self.client(), self.incoming.orig_dst_cid())
   }
 
   /// Which of our addresses it wants to reach, where the system says it.

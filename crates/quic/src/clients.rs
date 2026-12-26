@@ -1,12 +1,15 @@
 //! Who may open a connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// With so many open handshakes, every new client has to show its address first. An attacker who
 /// invents addresses doesn't get further than that.
 const MANY_HANDSHAKES: usize = 100;
+
+/// How many attempts are remembered, to count each one only once.
+const REMEMBERED: usize = 64;
 
 /// How many connections each client has.
 #[derive(Default)]
@@ -90,6 +93,30 @@ pub fn judge(
   }
 }
 
+/// The last attempts that weren't let in. With post-quantum keys, the first message of a client takes
+/// two packets, and each of them looks like an attempt of its own.
+pub struct Recent<T>(VecDeque<T>);
+
+impl<T> Default for Recent<T> {
+  fn default() -> Self {
+    Self(VecDeque::with_capacity(REMEMBERED))
+  }
+}
+
+impl<T: PartialEq> Recent<T> {
+  /// Whether this one wasn't seen lately. From now on it was.
+  pub fn is_new(&mut self, attempt: T) -> bool {
+    if self.0.contains(&attempt) {
+      return false;
+    }
+    if self.0.len() == REMEMBERED {
+      self.0.pop_front();
+    }
+    self.0.push_back(attempt);
+    true
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -104,6 +131,19 @@ mod tests {
     assert_eq!(judge(false, false, 0, true), Verdict::CheckAddress);
     assert_eq!(judge(true, true, many, false), Verdict::Welcome);
     assert_eq!(judge(true, false, 0, true), Verdict::Refuse);
+  }
+
+  #[test]
+  fn an_attempt_in_two_packets_counts_once() {
+    let mut recent = Recent::default();
+    let news = [1, 1, 2, 1, 2].map(|attempt| recent.is_new(attempt));
+    assert_eq!(news, [true, false, true, false, false]);
+    // It forgets the oldest, so nobody can fill it.
+    for attempt in 0..1000 {
+      recent.is_new(attempt);
+    }
+    assert_eq!(recent.0.len(), REMEMBERED);
+    assert!(recent.is_new(1));
   }
 
   #[test]
