@@ -376,6 +376,7 @@ impl<'a> Visit<'a> {
     }
     parts.headers.extend(headers);
     let way = Way {
+      only: None,
       websocket: false,
       ..self.way
     };
@@ -507,9 +508,13 @@ impl<'a> Visit<'a> {
       _ => reply,
     };
     let headers = reply.response.headers_mut();
+    let mut is_fixed = false;
     for (action, found) in &changes {
       match action {
+        // The second time would put the prefix in front again.
+        Action::FixRedirects if is_fixed => {}
         Action::FixRedirects => {
+          is_fixed = true;
           let asked = self.parts.headers.get(header::HOST);
           let asked = asked.and_then(|host| host.to_str().ok());
           let Some(from) = &reply.from else { continue };
@@ -535,6 +540,12 @@ impl<'a> Visit<'a> {
       }
     }
     reply
+  }
+
+  /// Makes sure that `Location` leads to the gateway, also when no rule asks for it.
+  pub fn fix_location(&mut self) {
+    static FIX: Action = Action::FixRedirects;
+    self.for_answer.push((&FIX, Found::default()));
   }
 
   /// Another answer instead of the one that is there.

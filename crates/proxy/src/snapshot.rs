@@ -18,6 +18,7 @@ use tokio::task::spawn_blocking;
 use crate::backend::{Backend, Quic};
 use crate::caps::Counters;
 use crate::record::Observer;
+use crate::webrtc::Doors;
 
 /// Copies of requests that may be on their way at the same time. They are never worth a request that
 /// somebody waits for.
@@ -41,6 +42,8 @@ pub struct Snapshot {
   /// For each address with TLS: turns true once other clients are let in than before, such as after
   /// a certificate was revoked. Then the connections from before have to end.
   outdated: HashMap<SocketAddr, watch::Sender<bool>>,
+  /// For calls. They stay when the config changes.
+  pub doors: Arc<Doors>,
 }
 
 /// What rules need from files.
@@ -82,6 +85,15 @@ impl Files {
         }
         _ => {}
       }
+    }
+    let relays = config.webrtc.iter().filter_map(|one| one.relay.as_ref());
+    for file in relays.filter_map(|relay| relay.secret_file.as_ref()) {
+      let stamp = stamp(file);
+      let secret = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
+      if secret.trim_ascii().is_empty() {
+        return Err(format!("{}: there is no secret in it", file.display()));
+      }
+      files.answers.insert(file.clone(), (stamp, secret.into()));
     }
     Ok(files)
   }
@@ -167,6 +179,9 @@ impl Snapshot {
     }
     let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
+      doors: before
+        .map(|before| Arc::clone(&before.doors))
+        .unwrap_or_default(),
       observer,
       counts: limentin_limits::Counters::new(&config.counters, before.map(|before| &before.counts)),
       limiters: Limiters::new(&config.limiters, before.map(|before| &before.limiters)),

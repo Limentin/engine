@@ -20,7 +20,7 @@ pub enum Field {
   Scheme,
   /// `1.1` or `2`.
   Version,
-  /// `http`, `tcp` or `udp`.
+  /// `http`, `tcp`, `udp`, or `webrtc` for the end of a call.
   Protocol,
   /// The address of the client, behind trusted proxies the one that they name.
   Client,
@@ -75,7 +75,7 @@ pub enum Field {
   Duration,
   /// Of the body that the client got.
   BytesSent,
-  /// What the client sent, for streams and `WebTransport` sessions only.
+  /// What the client sent, for streams, `WebTransport` sessions and calls only.
   BytesReceived,
   /// `yes`, or `no` if the answer broke off.
   Finished,
@@ -85,6 +85,17 @@ pub enum Field {
   SessionDatagrams,
   SessionLost,
   SessionEnd,
+  /// Of a `WebRTC` call: which one it was, the media packets that came, didn't come, or came after
+  /// a later one, the most uneven stream, the way there and back to the client and to the server,
+  /// and why it ended.
+  CallId,
+  CallPackets,
+  CallLost,
+  CallLate,
+  CallJitter,
+  CallClientTime,
+  CallServerTime,
+  CallEnd,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -114,7 +125,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 39] = [
+const PLAIN: [(&str, Field); 47] = [
   ("method", Field::Method),
   ("host", Field::Host),
   ("path", Field::Path),
@@ -133,6 +144,14 @@ const PLAIN: [(&str, Field); 39] = [
   ("session.datagrams", Field::SessionDatagrams),
   ("session.lost", Field::SessionLost),
   ("session.end", Field::SessionEnd),
+  ("call.id", Field::CallId),
+  ("call.packets", Field::CallPackets),
+  ("call.lost", Field::CallLost),
+  ("call.late", Field::CallLate),
+  ("call.jitter_ms", Field::CallJitter),
+  ("call.client_ms", Field::CallClientTime),
+  ("call.server_ms", Field::CallServerTime),
+  ("call.end", Field::CallEnd),
   ("query", Field::Query),
   ("scheme", Field::Scheme),
   ("version", Field::Version),
@@ -157,7 +176,7 @@ const PLAIN: [(&str, Field); 39] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -220,6 +239,12 @@ impl Field {
         | Self::SessionStreams
         | Self::SessionDatagrams
         | Self::SessionLost
+        | Self::CallPackets
+        | Self::CallLost
+        | Self::CallLate
+        | Self::CallJitter
+        | Self::CallClientTime
+        | Self::CallServerTime
         | Self::Counter(_)
     )
   }
@@ -269,7 +294,15 @@ impl Field {
       | Self::SessionStreams
       | Self::SessionDatagrams
       | Self::SessionLost
-      | Self::SessionEnd => Moment::End,
+      | Self::SessionEnd
+      | Self::CallId
+      | Self::CallPackets
+      | Self::CallLost
+      | Self::CallLate
+      | Self::CallJitter
+      | Self::CallClientTime
+      | Self::CallServerTime
+      | Self::CallEnd => Moment::End,
       Self::Json(_) => Moment::Body,
       _ => Moment::Request,
     }

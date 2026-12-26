@@ -42,6 +42,8 @@ pub struct Way {
   pub local: SocketAddr,
   /// How long a server may stay silent.
   pub idle: Duration,
+  /// The only server that can answer, because it has the call that the request is about.
+  pub only: Option<SocketAddr>,
   /// Whether the request opens a WebSocket or a `WebTransport` session.
   pub websocket: bool,
   /// The step in a trace that asks the backend. Without traces there is none.
@@ -95,6 +97,7 @@ impl<'a> Exchange<'a> {
         path: self.path.path(),
         headers: &self.parts.headers,
         tried: &tried,
+        only: self.way.only,
       };
       let Ok(taken) = self.pool.take(&ask).await else {
         return last;

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -20,15 +20,17 @@ use limentin_client::resolve;
 use limentin_config::{Route, VirtualServer};
 use limentin_http::{
   Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
-  carry_websocket, end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies, limit_idle,
-  remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
+  carry_messages, carry_websocket, end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies,
+  limit_idle, remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
 };
 use limentin_quic::Offer;
 use limentin_tls::{Certificate, Identity};
 use limentin_upstream::Taken;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout_at;
 
+use crate::calls::{self, Announcer};
 use crate::caps;
 use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
@@ -39,6 +41,7 @@ use crate::reply::{Failure, From, Reply, without_body};
 use crate::session::open_session;
 use crate::snapshot::Snapshot;
 use crate::visit::{Next, Visit, address_of_client, join};
+use crate::webrtc::Door;
 
 const CLIENT_CERT: HeaderName = HeaderName::from_static("client-cert");
 const CLIENT_CERT_CHAIN: HeaderName = HeaderName::from_static("client-cert-chain");
@@ -133,6 +136,7 @@ pub async fn answer(
         sent_path,
         websocket,
         session,
+        door: None,
         deadline: None,
         grpc,
       };
@@ -231,6 +235,8 @@ struct Trip<'a> {
   sent_path: String,
   websocket: Option<(Asked, ClientOfWebSocket)>,
   session: Option<Offer>,
+  /// Where the calls go that clients and servers agree on here.
+  door: Option<Arc<Door>>,
   /// Until when a gRPC client waits.
   deadline: Option<tokio::time::Instant>,
   grpc: bool,
@@ -261,6 +267,7 @@ impl<'a> Trip<'a> {
       client: address_of_client(known.client, known.ends.client),
       local: known.ends.local,
       idle: snapshot.config.limits.idle_timeout,
+      only: None,
       websocket: self.websocket.is_some() || self.session.is_some(),
       trace: traces.map(|_| known.trace().0),
     };
@@ -358,6 +365,11 @@ impl<'a> Trip<'a> {
       join(&self.sent_path, query)?
     };
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
+    if let Some(name) = &route.webrtc {
+      self.door = Some(snapshot.doors.get(name).ok_or_else(nothing)?);
+      // The gateway has to read the messages.
+      visit.parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
+    }
     visit.wait_for(route.buffer.request).await?;
     visit.send_copies(&path).await?;
     if !snapshot.observer.captures.is_empty() {
@@ -375,6 +387,10 @@ impl<'a> Trip<'a> {
       let unavailable = &self.server.unavailable;
       let nobody = Failure::new(unavailable.status, unavailable.text.clone());
       Box::pin(open_session(visit, pool, &path, &offer, options, nobody)).await
+    } else if let Some(door) = self.door.clone().filter(|_| self.websocket.is_none()) {
+      let unavailable = &self.server.unavailable;
+      let nobody = Failure::new(unavailable.status, unavailable.text.clone());
+      Box::pin(calls::send(visit, pool, &path, door, nobody)).await
     } else {
       self.send(visit, pool, &path).await
     };
@@ -404,7 +420,10 @@ impl<'a> Trip<'a> {
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
       && let Some((asked, client)) = self.websocket.take()
     {
-      return open_websocket(visit, asked, client, response, taken);
+      let taken = Arc::new(taken);
+      let door = self.door.take();
+      let calls = door.and_then(|door| Announcer::new(visit, pool, door, Arc::clone(&taken)));
+      return open_websocket(visit, asked, client, response, taken, calls);
     }
     let from = From::of(&taken);
     let set_cookie = taken.set_cookie.clone();
@@ -450,7 +469,8 @@ fn open_websocket(
   asked: Asked,
   client: ClientOfWebSocket,
   mut response: FromBackend,
-  taken: Taken,
+  taken: Arc<Taken>,
+  calls: Option<Announcer>,
 ) -> Result<Reply, Failure> {
   let backend = hyper::upgrade::on(&mut response);
   let mut response = response.map(|_| full(""));
@@ -491,11 +511,11 @@ fn open_websocket(
         return;
       };
       if let Some(client) = bodies {
-        let _ = carry_websocket(client, backend, idle, stopping).await;
+        carry_frames(client, backend, idle, stopping, calls).await;
       } else if let Some(upgrade) = upgrade
         && let Ok(client) = upgrade.await
       {
-        let _ = carry_websocket(TokioIo::new(client), backend, idle, stopping).await;
+        carry_frames(TokioIo::new(client), backend, idle, stopping, calls).await;
       }
     };
     tokio::select! {
@@ -509,6 +529,22 @@ fn open_websocket(
     lives: Some(until),
     ..Reply::own(response)
   })
+}
+
+async fn carry_frames(
+  client: impl AsyncRead + AsyncWrite,
+  backend: impl AsyncRead + AsyncWrite,
+  idle: Duration,
+  stopping: watch::Receiver<bool>,
+  calls: Option<Announcer>,
+) {
+  let _ = match calls {
+    None => carry_websocket(client, backend, idle, stopping).await,
+    Some(calls) => {
+      let change = |direction, text: &str| calls.change(direction, text);
+      Box::pin(carry_messages(client, backend, idle, stopping, change)).await
+    }
+  };
 }
 
 fn visitor_cookie(server: &VirtualServer, known: &Known) -> Option<HeaderValue> {

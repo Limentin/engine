@@ -46,10 +46,24 @@ impl Sessions {
   }
 
   /// Forgets a session that is over, unless another one took its place.
-  pub fn close(&mut self, key: &Key, number: u64) {
-    if self.open.get(key).is_some_and(|(open, _)| *open == number) {
+  pub fn close(&mut self, key: &Key, number: u64) -> bool {
+    let is_there = self.open.get(key).is_some_and(|(open, _)| *open == number);
+    if is_there {
       self.open.remove(key);
     }
+    is_there
+  }
+
+  /// The session goes on under another key.
+  pub fn rename(&mut self, old: &Key, new: Key) {
+    if let Some(session) = self.open.remove(old) {
+      self.open.insert(new, session);
+    }
+  }
+
+  /// Ends the session of this key, so that the next datagram starts another one.
+  pub fn forget(&mut self, key: &Key) {
+    self.open.remove(key);
   }
 
   #[must_use]

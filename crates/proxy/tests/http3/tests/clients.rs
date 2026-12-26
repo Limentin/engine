@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use limentin_authority::revoke;
-use tokio::net::UdpSocket;
+use limentin_config::Config;
+use limentin_proxy::Gateway;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsConnector;
 
 use super::tools::*;
 
@@ -510,4 +514,65 @@ async fn a_debug_folder_gets_a_file_for_each_connection() {
   assert_eq!(all.len(), 1);
   let text = fs::read_to_string(all[0].as_ref().expect("a file").path()).expect("text");
   assert!(text.contains("qlog_version") && text.contains("packet_sent"));
+}
+
+#[tokio::test]
+async fn calls_share_the_port_over_udp_and_over_tls() {
+  let files = Files::new("calls");
+  let free = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+  let address = free.local_addr().expect("an address");
+  drop(free);
+  let more = format!(
+    "[[webrtc]]\nname = \"calls\"\nlisten = \"{address}\"\n\
+     relay = {{ listen = \"{address}\", urls = \"turns:shop.test?transport=tcp\" }}"
+  );
+  let pool = format!("servers = [\"{}\"]", backend().await);
+  let text = files.config(address, &pool, &more, "", "");
+  let gateway = Gateway::start(Config::parse(&text).expect("a config"));
+  let gateway = gateway.await.expect("a gateway");
+  assert_eq!(gateway.webrtc_addresses().await, [address]);
+
+  // A question that nobody announced, among the packets of HTTP/3.
+  let mut question = vec![0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42];
+  question.resize(20, 7);
+  let caller = UdpSocket::bind("127.0.0.1:0").await.expect("a port");
+  let mut open = files.client().open(address).await.expect("a connection");
+  for _ in 0..3 {
+    caller.send_to(&question, address).await.expect("sent");
+    assert_eq!(open.get("/").await.expect("an answer").status, 200);
+  }
+  let dropped = || {
+    let status = gateway.status().webrtc.remove(0);
+    status.dropped.iter().map(|(_, count)| count).sum::<u64>()
+  };
+  let all = async {
+    while dropped() < 3 {
+      sleep(Duration::from_millis(10)).await;
+    }
+  };
+  timeout(SOON, all).await.expect("the gateway saw them");
+
+  // The first bytes in TLS tell a relay from HTTP.
+  let mut tls = files.tls(false);
+  tls.alpn_protocols.clear();
+  let tls = TlsConnector::from(Arc::new(tls));
+  let connect = async || {
+    let stream = TcpStream::connect(address).await.expect("a connection");
+    let host = "shop.test".try_into().expect("a host");
+    tls.connect(host, stream).await.expect("TLS")
+  };
+  let mut relay = connect().await;
+  question[1] = 3;
+  relay.write_all(&question).await.expect("sent");
+  let mut answer = [0; 2];
+  let read = timeout(SOON, relay.read_exact(&mut answer)).await;
+  read.expect("in time").expect("an answer");
+  assert_eq!(answer, [1, 0x13], "it wants a password");
+  let mut web = connect().await;
+  let request = b"GET / HTTP/1.1\r\nhost: shop.test\r\n\r\n";
+  web.write_all(request).await.expect("sent");
+  let mut answer = [0; 12];
+  let read = timeout(SOON, web.read_exact(&mut answer)).await;
+  read.expect("in time").expect("an answer");
+  assert_eq!(&answer, b"HTTP/1.1 200");
 }

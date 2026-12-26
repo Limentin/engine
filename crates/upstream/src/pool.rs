@@ -46,6 +46,9 @@ pub struct Ask<'a> {
   pub headers: &'a HeaderMap,
   /// The servers that already failed this request.
   pub tried: &'a [SocketAddr],
+  /// The server that has what the request is about, such as its call. No other will do, but this one
+  /// may be leaving.
+  pub only: Option<SocketAddr>,
 }
 
 /// A place on a server. Dropping it frees the place.
@@ -229,6 +232,9 @@ impl Pool {
   fn try_take(&self, ask: &Ask<'_>) -> Result<Taken, NoServer> {
     let members = self.members();
     let now = Instant::now();
+    if let Some(only) = ask.only {
+      return self.take_only(&members, only, ask, now);
+    }
     let mut set_cookie = None;
     let mut key = None;
     if let Some(sticky) = &self.config.sticky {
@@ -278,6 +284,28 @@ impl Pool {
       None => {}
     }
     Ok(self.taken(&member, now, set_cookie))
+  }
+
+  fn take_only(
+    &self,
+    members: &[Arc<Member>],
+    only: SocketAddr,
+    ask: &Ask<'_>,
+    now: Instant,
+  ) -> Result<Taken, NoServer> {
+    let member = members.iter().find(|member| {
+      member.address == only
+        && member.server.state != ServerState::Offline
+        && !ask.tried.contains(&member.address)
+        && self.readiness(member, now) < Readiness::Down
+    });
+    let member = member.ok_or(NoServer::Down)?;
+    // What it has already may go on, however busy it is.
+    if member.state.enter(None) {
+      Ok(self.taken(member, now, None))
+    } else {
+      Err(NoServer::Busy)
+    }
   }
 
   /// Picks by the balancing of the pool and takes a place.
@@ -614,6 +642,7 @@ mod tests {
       path: "/",
       headers,
       tried,
+      only: None,
     };
     pool(pools).take(&ask).await
   }
@@ -760,6 +789,41 @@ mod tests {
     let moved = take(&all, &headers).await.expect("a server");
     assert_eq!(moved.server().address.port(), 2);
     assert!(moved.set_cookie.is_some());
+  }
+
+  #[tokio::test]
+  async fn what_belongs_to_one_server_goes_nowhere_else() {
+    let lines = "servers = [\"10.0.0.1:1\", { address = \"10.0.0.2:2\", connections = 1 }]";
+    let all = pools(lines, None).await;
+    let only = async |all: &Pools, only: &str| {
+      let ask = Ask {
+        client: [1, 1, 1, 1].into(),
+        path: "/",
+        headers: &HeaderMap::new(),
+        tried: &[],
+        only: Some(only.parse().expect("an address")),
+      };
+      pool(all).take(&ask).await
+    };
+    let (one, two) = ("10.0.0.1:1", "10.0.0.2:2");
+    for _ in 0..3 {
+      let taken = only(&all, two).await.expect("a server");
+      assert_eq!(taken.server().address.port(), 2);
+    }
+    let _busy = only(&all, two).await.expect("a server");
+    assert!(only(&all, two).await.is_ok(), "however busy it is");
+    assert!(
+      only(&all, "10.0.0.3:3").await.is_err(),
+      "it isn't in the pool"
+    );
+    let one_as = |state: &str| {
+      let server = format!("{{ address = \"{one}\", state = \"{state}\" }}");
+      lines.replace(&format!("\"{one}\""), &server)
+    };
+    let all = pools(&one_as("drain"), Some(&all)).await;
+    assert!(only(&all, one).await.is_ok(), "it keeps what it has");
+    let all = pools(&one_as("offline"), Some(&all)).await;
+    assert!(only(&all, one).await.is_err());
   }
 
   #[tokio::test]

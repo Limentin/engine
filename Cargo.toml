@@ -36,6 +36,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-
 hmac = "0.13"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+md-5 = "0.11"
 nix = { version = "0.32", features = ["net", "socket"] }
 quinn = { version = "0.11", default-features = false, features = ["qlog", "runtime-tokio", "rustls-aws-lc-rs"] }
 # Only this feature says which key exchange a connection has. `quinn` has it too, but there it also
@@ -75,6 +76,7 @@ limentin-rules = { path = "crates/rules" }
 limentin-stream = { path = "crates/stream" }
 limentin-tls = { path = "crates/tls" }
 limentin-upstream = { path = "crates/upstream" }
+limentin-webrtc = { path = "crates/webrtc" }
 
 # A gateway reads bytes sent by strangers: none of them may end a thread. Every crate takes these
 # lints with `[lints] workspace = true`, and `scripts/check_crates.py` fails if one doesn't.

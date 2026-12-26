@@ -7,13 +7,16 @@ use std::time::Duration;
 use aws_lc_rs::hmac;
 use limentin_config::ServerId;
 use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{EndpointConfig, IdleTimeout, Incoming, ServerConfig, TokioRuntime, TransportConfig};
+use quinn::{
+  EndpointConfig, IdleTimeout, Incoming, Runtime, ServerConfig, TokioRuntime, TransportConfig,
+};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::connection::Connection;
 use crate::id::Ids;
 use crate::session::allow_sessions;
+use crate::shared::{SharedSocket, Strangers};
 use crate::trace::Traces;
 use crate::transport::var_int;
 
@@ -59,7 +62,7 @@ pub struct Terms {
 
 impl Endpoint {
   /// With the same `secret`, a restarted gateway can tell clients of the old one that their
-  /// connection is gone. Otherwise they find out by waiting.
+  /// connection is gone. Otherwise they find out by waiting. `strangers` gets what isn't QUIC.
   ///
   /// # Errors
   /// When the socket or the TLS settings can't be used.
@@ -69,6 +72,7 @@ impl Endpoint {
     server_id: Option<&ServerId>,
     secret: Option<&[u8]>,
     traces: Traces,
+    strangers: Strangers,
   ) -> io::Result<Self> {
     let mut config = secret.map_or_else(EndpointConfig::default, |secret| {
       let secret = hmac::Key::new(hmac::HMAC_SHA256, secret);
@@ -81,13 +85,19 @@ impl Endpoint {
       let ids = Ids::new(id).ok_or_else(wrong)?;
       config.cid_generator(move || Box::new(ids.clone()));
     }
+    // Otherwise some packets would look like those of a call.
+    config.grease_quic_bit(false);
     let transport = Arc::new(transport_config(false));
     let mut template = ServerConfig::with_crypto(crypto(tls)?);
     template
       .transport_config(Arc::clone(&transport))
       .max_incoming(MOST_WAITING)
       .incoming_buffer_size(KEPT_OF_WAITING);
-    let quic = quinn::Endpoint::new(
+    let socket = Arc::new(SharedSocket {
+      socket: TokioRuntime.wrap_udp_socket(socket)?,
+      strangers,
+    });
+    let quic = quinn::Endpoint::new_with_abstract_socket(
       config,
       Some(template.clone()),
       socket,

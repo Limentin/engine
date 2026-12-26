@@ -30,7 +30,7 @@ use tokio_rustls::server::TlsStream;
 use crate::forward::{Ends, Guard, TlsFacts, answer, certificate_header};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
-use crate::tcp;
+use crate::{relay, tcp, webrtc};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -310,10 +310,15 @@ async fn serve(
       _ => Ok(()),
     };
   }
+  let relay = snapshot.doors.with_relay(address);
   // The connection may live long. It must not keep an old config alive.
   drop(snapshot);
 
   let Some(tls) = tls else {
+    if let Some(door) = relay {
+      let stream = with_write_limit(stream, limits.idle_timeout);
+      return speak_http_or_relay(stream, http2, &limits, gateway, ends, door).await;
+    }
     // Without TLS, only the first bytes of a client say which version it speaks.
     let http2 = http2
       && timeout(limits.header_timeout, starts_http2(&stream))
@@ -339,8 +344,44 @@ where
   let stream = with_write_limit(stream, limits.idle_timeout);
   let (stream, facts) = end_tls(stream, Arc::clone(&tls.config), tls, limits).await?;
   let http2 = facts.alpn.as_deref() == Some("h2");
+  let speaks_http = facts.alpn.is_some();
   ends.tls = Some(facts);
+  let relay = gateway.snapshot().doors.with_relay(ends.listen);
+  if let Some(door) = relay.filter(|_| !speaks_http) {
+    return speak_http_or_relay(stream, false, limits, gateway, ends, door).await;
+  }
   speak_http(stream, http2, limits, gateway, ends).await;
+  Ok(())
+}
+
+/// On an address that also takes the calls of clients without UDP.
+async fn speak_http_or_relay<S>(
+  stream: S,
+  http2: bool,
+  limits: &Limits,
+  gateway: Arc<Gateway>,
+  ends: Ends,
+  door: Arc<webrtc::Door>,
+) -> Result<(), String>
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  let (is_relay, first, stream) = relay::knock(stream, limits.header_timeout).await?;
+  if !is_relay {
+    // No request starts like HTTP/2 does.
+    let http2 = http2 && first == *b"PRI";
+    speak_http(stream, http2, limits, gateway, ends).await;
+    return Ok(());
+  }
+  let have_to_leave = ends.have_to_leave();
+  let grace = limits.shutdown_timeout / 3;
+  let leave = async {
+    have_to_leave.await;
+    sleep(grace).await;
+  };
+  let carry = relay::carry(stream, ends.client, door, limits.header_timeout, leave);
+  // A client that is gone is no trouble.
+  let _ = Box::pin(carry).await;
   Ok(())
 }
 

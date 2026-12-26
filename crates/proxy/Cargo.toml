@@ -29,6 +29,7 @@ limentin-rules.workspace = true
 limentin-stream.workspace = true
 limentin-tls.workspace = true
 limentin-upstream.workspace = true
+limentin-webrtc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
@@ -37,6 +38,7 @@ tokio-io-timeout.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
 futures-core.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true

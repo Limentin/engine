@@ -101,6 +101,7 @@ impl Room {
 }
 
 /// Datagrams that came the same way, to keep.
+#[derive(Clone, Debug)]
 pub struct Gathered {
   pub from: SocketAddr,
   pub to: Option<IpAddr>,
@@ -159,6 +160,20 @@ impl Datagram {
     }
   }
 
+  /// Several with the same length, except for the last.
+  #[must_use]
+  pub fn together(bytes: Bytes, length: usize) -> Self {
+    Self {
+      length: length.max(1),
+      bytes,
+      congestion: None,
+    }
+  }
+
+  pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+    self.bytes.chunks(self.length)
+  }
+
   #[must_use]
   pub fn count(&self) -> u64 {
     count(&self.bytes, self.length)
@@ -200,6 +215,20 @@ impl Socket {
       socket,
       state,
       peer,
+    })
+  }
+
+  /// Another handle for a socket that QUIC has, only for sending. Its options stay as they are.
+  ///
+  /// # Errors
+  /// Like [`Self::new`].
+  pub fn beside_quic(socket: std::net::UdpSocket) -> io::Result<Self> {
+    let socket = UdpSocket::from_std(socket)?;
+    let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
+    Ok(Self {
+      socket,
+      state,
+      peer: None,
     })
   }
 

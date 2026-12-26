@@ -20,6 +20,7 @@ use tokio::time::interval;
 use crate::forward::{Ends, TlsFacts, certificate_header};
 use crate::gateway::Gateway;
 use crate::listen::{Held, respond};
+use crate::webrtc::Gate;
 
 /// With so many open handshakes, every new client has to show its address first. An attacker who
 /// invents addresses doesn't get further than that.
@@ -27,16 +28,29 @@ const MANY_HANDSHAKES: usize = 100;
 /// How often the numbers of an open connection reach the metrics.
 const TELL_EVERY: Duration = Duration::from_secs(10);
 
+/// What isn't QUIC on a UDP address, and a way to answer it.
+pub struct Beside {
+  pub gate: Arc<Gate>,
+  pub socket: std::net::UdpSocket,
+}
+
 /// An open UDP address with the task that accepts its connections.
 pub struct Running {
   pub local: SocketAddr,
   pub server_id: Option<ServerId>,
+  /// For calls on the same port.
+  pub beside: Beside,
   stop: oneshot::Sender<()>,
   task: JoinHandle<()>,
 }
 
 impl Running {
-  pub fn start(address: SocketAddr, endpoint: Endpoint, gateway: Arc<Gateway>) -> io::Result<Self> {
+  pub fn start(
+    address: SocketAddr,
+    endpoint: Endpoint,
+    beside: Beside,
+    gateway: Arc<Gateway>,
+  ) -> io::Result<Self> {
     let local = endpoint.local_addr()?;
     let server_id = gateway.snapshot().config.quic.server_id.clone();
     let (stop, stopped) = oneshot::channel();
@@ -45,6 +59,7 @@ impl Running {
     Ok(Self {
       local,
       server_id,
+      beside,
       stop,
       task,
     })

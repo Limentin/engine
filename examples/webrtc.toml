@@ -1,0 +1,48 @@
+# WebRTC: calls between browsers and media servers that agree on a call with WHIP, WHEP or JSON. The
+# gateway spreads them over the servers, keeps each one on its server and never decrypts its media.
+
+[[certificates]]
+name = "calls"
+certificate = "/etc/limentin/calls.pem"
+key = "/etc/limentin/calls.key"
+
+[[listeners]]
+address = "0.0.0.0:8443"
+tls = { certificates = ["calls"] }
+
+[[virtual_servers]]
+name = "calls"
+listen = "0.0.0.0:8443"
+routes = [
+  { path = "/", pool = "web" },
+  # What the servers answer here announces calls. No other packets get in.
+  { path = "/live", pool = "media", webrtc = "calls" },
+]
+
+[[webrtc]]
+name = "calls"
+listen = "0.0.0.0:8443"         # UDP. HTTP/3 may have the same address
+public = "203.0.113.7"          # where clients find it, also "203.0.113.7:443" or a list
+calls = 10000                   # at the same time
+calls_per_client = 100          # by the address of the client
+paths_per_call = 8              # addresses that a client may use for one call
+silence_seconds = 60            # a call without a packet of its client is over
+# For networks without UDP: the packets come over TLS, on the same address as HTTPS. WHIP and WHEP
+# clients hear about it by themselves.
+relay = { listen = "0.0.0.0:8443", urls = "turns:calls.example.com:8443?transport=tcp" }
+
+[[pools]]
+name = "web"
+servers = ["10.0.0.1:8080"]
+
+# To replace a media server, give it `state = "drain"`: its calls go on, and new ones go elsewhere.
+[[pools]]
+name = "media"
+servers = ["10.0.0.3:8080", "10.0.0.4:8080"]
+balance = "least-connections"
+
+# One line at the end of each call.
+[[access_logs]]
+file = "/var/log/limentin/calls.log"
+when = "protocol == 'webrtc'"
+fields = { call = "${call.id}", client = "${client}", server = "${server}", ms = "${duration_ms}", packets = "${call.packets}", lost = "${call.lost}", late = "${call.late}", jitter_ms = "${call.jitter_ms}", client_ms = "${call.client_ms}", server_ms = "${call.server_ms}", end = "${call.end}" }

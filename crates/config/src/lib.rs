@@ -7,11 +7,13 @@ mod check_observe;
 mod check_quic;
 mod check_rule;
 mod check_stream;
+mod check_webrtc;
 mod file;
 mod file_rule;
 mod observe;
 mod rule;
 mod stream;
+mod webrtc;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -30,9 +32,10 @@ pub use rule::{
   read_range,
 };
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
+pub use webrtc::{Relay, WebRtc};
 
 /// Names of headers and values under which secrets usually travel.
-pub const SECRETS: [&str; 22] = [
+pub const SECRETS: [&str; 23] = [
   "access_token",
   "api_key",
   "apikey",
@@ -42,6 +45,8 @@ pub const SECRETS: [&str; 22] = [
   "cookie",
   "id_token",
   "key",
+  // Leads to the call of somebody.
+  "limentin-call",
   "passwd",
   "password",
   "proxy-authorization",
@@ -67,6 +72,8 @@ pub struct Config {
   pub listeners: Vec<Listener>,
   /// The same for UDP.
   pub udp_listeners: Vec<UdpListener>,
+  /// One for every UDP address that takes calls.
+  pub webrtc: Vec<WebRtc>,
   pub quic: Quic,
   /// Those that a listener uses.
   pub certificates: Vec<Certificate>,
@@ -272,6 +279,8 @@ pub struct Route {
   pub buffer: Buffering,
   /// Whether clients can open `WebTransport` sessions here.
   pub webtransport: Option<WebTransport>,
+  /// Which of the [`WebRtc`] addresses takes the calls that clients and servers agree on here.
+  pub webrtc: Option<Name>,
 }
 
 /// The limits of one session.

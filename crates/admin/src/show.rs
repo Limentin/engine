@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use limentin_proxy::Status;
+use limentin_proxy::{Status, Sum, WebRtcStatus};
 
 pub fn text(status: &Status, version: u64) -> String {
   let mut out = format!("config {version}\n");
@@ -88,6 +88,8 @@ pub fn text(status: &Status, version: u64) -> String {
     table(&mut out, &rows);
   }
 
+  calls(&mut out, &status.webrtc);
+
   let mut rows = vec![
     [
       "POOL", "SERVER", "STATE", "GROUP", "WEIGHT", "ACTIVE", "REQUESTS", "FAILED", "MS", "WHY",
@@ -114,6 +116,40 @@ pub fn text(status: &Status, version: u64) -> String {
   out.push('\n');
   table(&mut out, &rows);
   out
+}
+
+fn calls(out: &mut String, all: &[WebRtcStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = [
+    "WEBRTC",
+    "LISTENS ON",
+    "CALLS",
+    "SO FAR",
+    "DROPPED",
+    "LOST FROM CLIENTS",
+    "LOST TO THEM",
+  ];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  let share = |sum: &Sum| {
+    let thousandths = sum.lost * 1000 / (sum.lost + sum.packets).max(1);
+    format!("{}.{}%", thousandths / 10, thousandths % 10)
+  };
+  for one in all {
+    let dropped: u64 = one.dropped.iter().map(|(_, number)| number).sum();
+    rows.push(vec![
+      one.name.clone(),
+      one.address.to_string(),
+      one.calls.len().to_string(),
+      one.announced.to_string(),
+      dropped.to_string(),
+      share(&one.from_client),
+      share(&one.to_client),
+    ]);
+  }
+  out.push('\n');
+  table(out, &rows);
 }
 
 fn table(out: &mut String, rows: &[Vec<String>]) {

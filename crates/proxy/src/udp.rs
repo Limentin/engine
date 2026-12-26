@@ -78,7 +78,7 @@ async fn run(
   loop {
     tokio::select! {
       _ = &mut stopped => break,
-      Some((key, number)) = ended.recv() => sessions.close(&key, number),
+      Some((key, number)) = ended.recv() => drop(sessions.close(&key, number)),
       received = socket.receive(&mut room) => {
         if let Err(error) = received {
           // Some systems say here that a client who got an answer is gone. That is no trouble.

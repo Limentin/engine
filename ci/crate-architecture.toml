@@ -114,6 +114,13 @@ allowed_internal_dependencies = ["limentin-config"]
 allowed_external_dependencies = ["bytes", "nix", "quinn-udp", "rustix", "socket2", "tokio"]
 
 [[packages]]
+name = "limentin-webrtc"
+path = "crates/webrtc"
+layer = "part"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["aws-lc-rs", "base64", "bytes", "md-5", "serde_json", "tokio"]
+
+[[packages]]
 name = "limentin-quic"
 path = "crates/quic"
 layer = "part"
@@ -196,8 +203,10 @@ allowed_internal_dependencies = [
   "limentin-stream",
   "limentin-tls",
   "limentin-upstream",
+  "limentin-webrtc",
 ]
 allowed_external_dependencies = [
+  "aws-lc-rs",
   "base64",
   "bytes",
   "fastrand",

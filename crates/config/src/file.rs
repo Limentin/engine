@@ -31,6 +31,8 @@ pub struct File {
   #[serde(default)]
   pub limits: Limits,
   #[serde(default)]
+  pub webrtc: Vec<WebRtc>,
+  #[serde(default)]
   pub quic: Quic,
   #[serde(default)]
   pub admin: Admin,
@@ -279,6 +281,54 @@ pub struct Route {
   pub buffer: Buffering,
   #[serde(default)]
   pub webtransport: WebTransport,
+  pub webrtc: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebRtc {
+  pub name: String,
+  pub listen: String,
+  pub public: Option<OneOrMany>,
+  #[serde(default = "calls")]
+  pub calls: u32,
+  #[serde(default = "calls_per_client")]
+  pub calls_per_client: u32,
+  #[serde(default = "paths_per_call")]
+  pub paths_per_call: u32,
+  #[serde(default = "a_minute")]
+  pub silence_seconds: u32,
+  pub relay: Option<Relay>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+  pub listen: OneOrMany,
+  pub urls: OneOrMany,
+  pub secret_file: Option<String>,
+  #[serde(default = "a_day")]
+  pub lifetime_seconds: u32,
+}
+
+fn calls() -> u32 {
+  10_000
+}
+
+fn calls_per_client() -> u32 {
+  100
+}
+
+fn paths_per_call() -> u32 {
+  8
+}
+
+fn a_minute() -> u32 {
+  60
+}
+
+fn a_day() -> u32 {
+  24 * 60 * 60
 }
 
 /// `true`, `false` or a table with limits.

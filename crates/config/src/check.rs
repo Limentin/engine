@@ -18,6 +18,7 @@ use crate::check_rule::{Names, check_counter, check_split, check_table};
 use crate::check_stream::{
   check_interfaces, check_neighbours, check_pools, check_start, check_stream,
 };
+use crate::check_webrtc::check_webrtc;
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
   Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
@@ -213,6 +214,7 @@ pub fn check(file: file::File) -> Result<Config> {
   let traces = file.traces.map(|traces| check_traces(traces, &known));
   let traces = traces.transpose()?;
   check_sessions(&virtual_servers, &listeners, &pools)?;
+  let webrtc = check_webrtc(file.webrtc, &virtual_servers, &listeners, &udp_listeners)?;
   check_pools(&streams, &virtual_servers, traces.as_ref(), &pools)?;
   let metrics = file
     .metrics
@@ -230,6 +232,7 @@ pub fn check(file: file::File) -> Result<Config> {
     traces,
     listeners,
     udp_listeners,
+    webrtc,
     quic: check_quic(file.quic)?,
     streams,
     certificates,
@@ -1117,6 +1120,10 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
         answer_on_disk: route.buffer.answer_disk_bytes,
       },
       webtransport: check_webtransport(&place, &route.webtransport)?,
+      webrtc: match &route.webrtc {
+        None => None,
+        Some(name) => Some(check_name("webrtc", name)?),
+      },
     });
   }
   Ok(routes)

@@ -15,10 +15,12 @@ use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 const BUFFER: usize = 16 * 1024;
-/// "Going away", the code for a server that stops.
-const GOING_AWAY: [u8; 2] = 1001_u16.to_be_bytes();
+/// "Going away", the code for a server that stops. What a client sends has to be masked, and a mask
+/// of zeros is one.
+pub const GOODBYE_TO_BACKEND: [u8; 8] = [0x88, 0x82, 0, 0, 0, 0, 0x03, 0xe9];
+pub const GOODBYE_TO_CLIENT: [u8; 4] = [0x88, 2, 0x03, 0xe9];
 /// For the other end to say goodbye too.
-const GOODBYE: Duration = Duration::from_secs(2);
+pub const GOODBYE: Duration = Duration::from_secs(2);
 
 /// How a client asked for a WebSocket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,23 +101,19 @@ where
   let (from_client, to_client) = split(client);
   let (from_backend, to_backend) = split(backend);
   let moved = AtomicBool::new(false);
-  let [high, low] = GOING_AWAY;
-  // What a client sends has to be masked, and a mask of zeros is one.
-  let to_the_backend = [0x88, 0x82, 0, 0, 0, 0, high, low];
-  let to_the_client = [0x88, 2, high, low];
   let both = async {
     tokio::try_join!(
       carry(
         from_client,
         to_backend,
-        &to_the_backend,
+        &GOODBYE_TO_BACKEND,
         stop.clone(),
         &moved
       ),
       carry(
         from_backend,
         to_client,
-        &to_the_client,
+        &GOODBYE_TO_CLIENT,
         stop.clone(),
         &moved
       ),

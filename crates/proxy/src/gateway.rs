@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_config::{Condition, Config, Http3, Listener, UdpListener, is_behind};
+use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::Endpoint;
 use limentin_upstream::PoolStatus;
 use serde::Serialize;
@@ -21,7 +21,8 @@ use crate::listen::{Places, Running};
 use crate::open::{open_quic, open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
-use crate::{quic, udp};
+use crate::webrtc::{Gate, Source, WebRtcStatus};
+use crate::{quic, udp, webrtc};
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -49,6 +50,7 @@ struct Addresses {
   open: HashMap<SocketAddr, Running>,
   open_udp: HashMap<SocketAddr, udp::Running>,
   open_quic: HashMap<SocketAddr, quic::Running>,
+  open_webrtc: HashMap<SocketAddr, webrtc::Running>,
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
   metrics: Option<Metrics>,
@@ -61,6 +63,8 @@ pub struct Status {
   pub tls: Vec<TlsStatus>,
   pub virtual_servers: Vec<VirtualServerStatus>,
   pub pools: Vec<PoolStatus>,
+  /// Addresses for calls.
+  pub webrtc: Vec<WebRtcStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -117,6 +121,7 @@ impl Gateway {
       quic_traces: limentin_quic::Traces::default(),
       alt_svc: RwLock::default(),
     });
+    gateway.snapshot().doors.belong_to(Arc::downgrade(&gateway));
     gateway.apply(config).await?;
     tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
     tokio::spawn(look_after_files(Arc::downgrade(&gateway)));
@@ -224,7 +229,7 @@ impl Gateway {
       }
       let port = port_of(&addresses.open, &opened, address);
       match self.open_quic(&options, port, &new).await {
-        Ok(endpoint) => opened_quic.push((address, endpoint)),
+        Ok((endpoint, beside)) => opened_quic.push((address, endpoint, beside)),
         Err(error) if options.http3 == Http3::On => return Err(error),
         Err(error) => {
           let note = format!("{error}, so its clients get no HTTP/3");
@@ -232,6 +237,18 @@ impl Gateway {
           notes.push(note);
         }
       }
+    }
+
+    let quic = |address: &SocketAddr| {
+      let mut opened = opened_quic.iter();
+      let new = opened.find(|(opened, ..)| opened == address);
+      let open = || addresses.open_quic.get(address).map(|open| &open.beside);
+      new.map(|(_, _, beside)| beside).or_else(open)
+    };
+    let mut opened_webrtc = Vec::new();
+    for options in &new.config.webrtc {
+      let source = open_webrtc(options, quic(&options.listen), &addresses.open_webrtc)?;
+      opened_webrtc.extend(source.map(|source| (options.clone(), source)));
     }
 
     // The old one stays open if the address is the same.
@@ -278,8 +295,8 @@ impl Gateway {
         Err(error) => notes.push(format!("{address} (UDP): {error}")),
       }
     }
-    for (address, endpoint) in opened_quic {
-      match quic::Running::start(address, endpoint, Arc::clone(self)) {
+    for (address, endpoint, beside) in opened_quic {
+      match quic::Running::start(address, endpoint, beside, Arc::clone(self)) {
         Ok(running) => {
           log(&format!("listening on {} (HTTP/3)", running.local));
           addresses.open_quic.insert(address, running);
@@ -287,6 +304,7 @@ impl Gateway {
         Err(error) => notes.push(format!("{address} (HTTP/3): {error}")),
       }
     }
+    notes.extend(self.change_webrtc(addresses, opened_webrtc, &new));
     let stays = quic::to_open(&new.config);
     let is_gone = |address: &&SocketAddr| stays.iter().all(|one| one.address != **address);
     let gone = addresses.open_quic.keys().filter(is_gone).copied();
@@ -342,7 +360,7 @@ impl Gateway {
     options: &Listener,
     port: u16,
     new: &Snapshot,
-  ) -> Result<Endpoint, String> {
+  ) -> Result<(Endpoint, quic::Beside), String> {
     let listener = new.tls.get(options.address);
     let tls = listener.and_then(|listener| listener.http3.clone());
     let tls = tls.ok_or("no TLS for HTTP/3")?;
@@ -356,8 +374,63 @@ impl Gateway {
     let id = new.config.quic.server_id.as_ref();
     let traces = self.quic_traces.clone();
     let socket = open_quic(options, port).map_err(|error| error.to_string())?;
-    Endpoint::open(socket, tls, id, secret.as_deref(), traces)
-      .map_err(|error| format!("{} (HTTP/3): {error}", options.address))
+    let gate = Arc::new(Gate::default());
+    let strangers = gate.as_strangers();
+    let wrong = |error| format!("{} (HTTP/3): {error}", options.address);
+    let beside = quic::Beside {
+      gate,
+      socket: socket.try_clone().map_err(wrong)?,
+    };
+    let endpoint = Endpoint::open(socket, tls, id, secret.as_deref(), traces, strangers);
+    Ok((endpoint.map_err(wrong)?, beside))
+  }
+
+  /// Opens and closes addresses for calls, and tells the others what is new.
+  fn change_webrtc(
+    self: &Arc<Self>,
+    addresses: &mut Addresses,
+    opened: Vec<(WebRtc, Source)>,
+    new: &Snapshot,
+  ) -> Vec<String> {
+    let mut notes = Vec::new();
+    for (options, source) in opened {
+      let address = options.listen;
+      match webrtc::Running::start(&options, source, self) {
+        Ok(running) => {
+          log(&format!("listening on {} (WebRTC)", running.local()));
+          addresses.open_webrtc.insert(address, running);
+        }
+        Err(error) => notes.push(format!("{address} (WebRTC): {error}")),
+      }
+    }
+    let all = &new.config.webrtc;
+    let is_gone = |address: &&SocketAddr| all.iter().all(|one| one.listen != **address);
+    let gone = addresses.open_webrtc.keys().filter(is_gone).copied();
+    for address in gone.collect::<Vec<_>>() {
+      if let Some(running) = addresses.open_webrtc.remove(&address) {
+        log(&format!(
+          "no longer listening on {} (WebRTC)",
+          running.local()
+        ));
+        addresses.closing.push(running.stop());
+      }
+    }
+    let doors = all.iter().filter_map(|options| {
+      let door = &addresses.open_webrtc.get(&options.listen)?.door;
+      door.change(options, new);
+      Some((options.name.clone(), Arc::clone(door)))
+    });
+    new.doors.set(doors.collect());
+    notes
+  }
+
+  /// The addresses for calls.
+  pub async fn webrtc_addresses(&self) -> Vec<SocketAddr> {
+    let addresses = self.addresses.lock().await;
+    let open = addresses.open_webrtc.values();
+    let mut all: Vec<_> = open.map(webrtc::Running::local).collect();
+    all.sort_unstable();
+    all
   }
 
   /// The same for UDP.
@@ -426,6 +499,8 @@ impl Gateway {
     tasks.extend(addresses.open.drain().map(|(_, running)| running.stop()));
     let quic = addresses.open_quic.drain();
     tasks.extend(quic.map(|(_, running)| running.stop()));
+    let webrtc = addresses.open_webrtc.drain();
+    tasks.extend(webrtc.map(|(_, running)| running.stop()));
     tasks.extend(
       addresses
         .open_udp
@@ -534,6 +609,7 @@ impl Gateway {
       .chain(streams)
       .collect();
     Status {
+      webrtc: snapshot.doors.status(),
       certificates: certificates.collect(),
       tls: tls.collect(),
       virtual_servers,
@@ -642,6 +718,40 @@ fn to_open(config: &Config) -> Vec<Listener> {
   let addresses = || all.iter().map(|one| one.address);
   let needs_one = |one: &&Listener| !is_behind(one.address, addresses());
   all.iter().filter(needs_one).cloned().collect()
+}
+
+/// `None`: it is open already.
+fn open_webrtc(
+  options: &WebRtc,
+  quic: Option<&quic::Beside>,
+  open: &HashMap<SocketAddr, webrtc::Running>,
+) -> Result<Option<Source>, String> {
+  let address = options.listen;
+  if let Some(running) = open.get(&address) {
+    if running.is_shared != quic.is_some() {
+      return Err(format!(
+        "{address} (WebRTC): with calls on it, HTTP/3 can only come or go with the next start of \
+         the gateway"
+      ));
+    }
+    return Ok(None);
+  }
+  let source = match quic {
+    Some(beside) => {
+      let socket = beside.socket.try_clone();
+      let socket = socket.and_then(limentin_stream::Socket::beside_quic);
+      socket.map(|socket| Source::Shared(Arc::clone(&beside.gate), socket))
+    }
+    None => open_udp(&UdpListener {
+      address,
+      interface: None,
+      receive_buffer: None,
+      send_buffer: None,
+    })
+    .map(Source::Own),
+  };
+  let source = source.map_err(|error| format!("{address} (WebRTC): {error}"))?;
+  Ok(Some(source))
 }
 
 fn udp_to_open(config: &Config) -> Vec<UdpListener> {
