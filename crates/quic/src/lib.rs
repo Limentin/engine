@@ -1,16 +1,26 @@
 //! HTTP/3 over QUIC. The libraries for both stay in here: nobody outside sees their types.
 
 mod body;
+mod carry;
+mod client;
 mod connection;
 mod endpoint;
 mod id;
+mod peek;
+mod peers;
 mod reply;
 mod serve;
+mod session;
 mod trace;
 mod transport;
+mod varint;
 
 pub use body::{Body, BoxError};
+pub use carry::{Meter, SessionEnd, SessionLimits, SessionNumbers, carry};
+pub use client::{CallError, Opened, Peer, Way};
 pub use connection::{Connection, Facts, Numbers};
 pub use endpoint::{Endpoint, Knock, Terms};
-pub use serve::{Early, Limits};
+pub use peers::{Lease, PeerNumbers, Peers};
+pub use serve::{Early, Limits, WantsWebSocket};
+pub use session::{Offer, Session};
 pub use trace::Traces;

@@ -321,8 +321,11 @@ fn shape_http1<B>(request: &mut Request<B>, path: &PathAndQuery) -> Result<(), S
   Ok(())
 }
 
-/// HTTP/2 names the host in the address of the request.
-fn shape_http2<B>(
+/// HTTP/2 and 3 name the host in the address of the request.
+///
+/// # Errors
+/// When the host can't be a part of an address.
+pub fn shape_http2<B>(
   request: &mut Request<B>,
   path: &PathAndQuery,
   tls: bool,

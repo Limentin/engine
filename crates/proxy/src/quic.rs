@@ -11,7 +11,7 @@ use http::{HeaderValue, Request};
 use limentin_base::QuietLog;
 use limentin_client::is_trusted;
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
-use limentin_quic::{Connection, Endpoint, Facts, Knock, Numbers, Terms};
+use limentin_quic::{Connection, Endpoint, Facts, Knock, Numbers, Terms, WantsWebSocket};
 use limentin_tls::Identity;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -287,6 +287,16 @@ impl Door {
   }
 }
 
+fn takes_sessions(config: &Config, address: SocketAddr) -> bool {
+  let mut servers = config.virtual_servers.iter();
+  servers.any(|server| {
+    let mut routes = server.routes.iter();
+    server.enabled
+      && server.listen.contains(&address)
+      && routes.any(|route| route.webtransport.is_some())
+  })
+}
+
 async fn serve(
   knock: Knock,
   handshake: Handshake,
@@ -310,6 +320,7 @@ async fn serve(
     tls: config,
     early_data,
     handshake: limits.header_timeout,
+    webtransport: takes_sessions(&snapshot.config, address),
     trace_folder: snapshot.config.quic.debug_folder.clone(),
   };
   let outdated = snapshot.outdated(address);
@@ -350,6 +361,11 @@ async fn serve(
         .is_some()
       {
         count(&gateway.quic.early_requests);
+      }
+      let wants_websocket = request.extensions_mut().remove::<WantsWebSocket>();
+      if wants_websocket.is_some() {
+        let websocket = hyper::ext::Protocol::from_static("websocket");
+        request.extensions_mut().insert(websocket);
       }
       // The connection knows itself what is still open.
       Box::pin(async move { respond(&gateway, ends, request, Arc::new(())).await })

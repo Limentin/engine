@@ -48,6 +48,14 @@ pub fn read(request: &Parts) -> Result<Target, Refusal> {
   if request.method == Method::CONNECT {
     return Err(Refusal::Method);
   }
+  read_opening(request)
+}
+
+/// The same for a `CONNECT` that names a protocol. It has a host and a path like other requests.
+///
+/// # Errors
+/// Refuses every request that another server could read differently.
+pub fn read_opening(request: &Parts) -> Result<Target, Refusal> {
   // The start of most request smuggling. `hyper` already settles it for HTTP/1, so this only acts
   // if that ever changes.
   if request.headers.contains_key(header::TRANSFER_ENCODING)

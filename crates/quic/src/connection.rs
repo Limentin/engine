@@ -12,6 +12,8 @@ pub struct Connection {
   pub(crate) quic: quinn::Connection,
   /// Turns true at the end of the handshake.
   confirmed: watch::Receiver<bool>,
+  /// Whether it may have `WebTransport` sessions.
+  pub(crate) webtransport: bool,
 }
 
 /// What the handshake said about a client.
@@ -33,8 +35,16 @@ pub struct Numbers {
 }
 
 impl Connection {
-  pub(crate) fn new(quic: quinn::Connection, confirmed: watch::Receiver<bool>) -> Self {
-    Self { quic, confirmed }
+  pub(crate) fn new(
+    quic: quinn::Connection,
+    confirmed: watch::Receiver<bool>,
+    webtransport: bool,
+  ) -> Self {
+    Self {
+      quic,
+      confirmed,
+      webtransport,
+    }
   }
 
   /// Where the client is now. It changes when a phone leaves its Wi-Fi.

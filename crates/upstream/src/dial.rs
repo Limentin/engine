@@ -7,6 +7,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::{HeaderMap, Request};
 use limentin_config::{Source, StartTls};
 use limentin_tls::BackendTls;
 use socket2::SockRef;
@@ -25,6 +27,36 @@ pub struct Dial {
   pub http2: bool,
   pub timeout: Duration,
   pub source: Source,
+  /// For health checks. The rest of HTTP/3 happens elsewhere.
+  pub http3: Option<Http3>,
+}
+
+/// What asks a server over HTTP/3, because this crate can't do it.
+#[derive(Clone)]
+pub struct Http3 {
+  pub asker: Arc<dyn AskHttp3>,
+  /// Whether a server is of no use without it.
+  pub is_only_way: bool,
+}
+
+pub trait AskHttp3: Send + Sync {
+  /// Sends a request with a whole address to the server with this address and name, over a
+  /// connection of its own.
+  fn ask<'a>(&'a self, address: SocketAddr, host: &'a str, request: Request<Bytes>) -> Asking<'a>;
+}
+
+pub type Asking<'a> = Pin<Box<dyn Future<Output = Result<Asked, NoAnswer>> + Send + 'a>>;
+
+/// A whole answer.
+pub struct Asked {
+  pub head: http::response::Parts,
+  pub body: Bytes,
+  pub trailers: Option<HeaderMap>,
+}
+
+pub enum NoAnswer {
+  NoConnection(String),
+  Broken(String),
 }
 
 /// Where a connection goes.
@@ -130,6 +162,13 @@ impl Dial {
       && self.http2 == other.http2
       && self.timeout == other.timeout
       && self.source == other.source
+      && match (&self.http3, &other.http3) {
+        (None, None) => true,
+        (Some(one), Some(other)) => {
+          one.is_only_way == other.is_only_way && Arc::ptr_eq(&one.asker, &other.asker)
+        }
+        _ => false,
+      }
   }
 }
 

@@ -15,6 +15,7 @@ use crate::{believing_only_post_quantum, provider, versions, wrong};
 pub struct BackendTls {
   offers_http2: Arc<ClientConfig>,
   http1: Arc<ClientConfig>,
+  http3: Arc<ClientConfig>,
   streams: Arc<ClientConfig>,
   name: Option<ServerName<'static>>,
   pub counts: Arc<Counts>,
@@ -47,9 +48,12 @@ impl BackendTls {
     };
     let mut offers_http2 = http1.clone();
     offers_http2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut http3 = http1.clone();
+    http3.alpn_protocols = vec![b"h3".to_vec()];
     let mut streams = http1.clone();
     streams.alpn_protocols = in_bytes(&tls.alpn);
     Ok(Self {
+      http3: Arc::new(http3),
       streams: Arc::new(streams),
       http1: Arc::new(http1),
       offers_http2: Arc::new(offers_http2),
@@ -68,6 +72,12 @@ impl BackendTls {
     } else {
       &self.http1
     }
+  }
+
+  /// For QUIC, which always has TLS 1.3.
+  #[must_use]
+  pub fn http3(&self) -> &Arc<ClientConfig> {
+    &self.http3
   }
 
   /// For connections that aren't about HTTP.

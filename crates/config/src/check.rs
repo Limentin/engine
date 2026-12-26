@@ -11,7 +11,9 @@ use limentin_expression::{Field, Template};
 
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
-use crate::check_quic::{check_http3, check_quic};
+use crate::check_quic::{
+  check_http3, check_pool_http3, check_quic, check_sessions, check_webtransport,
+};
 use crate::check_rule::{Names, check_counter, check_split, check_table};
 use crate::check_stream::{
   check_interfaces, check_neighbours, check_pools, check_start, check_stream,
@@ -19,9 +21,9 @@ use crate::check_stream::{
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
   Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
-  Pool, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server,
-  ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener, Unavailable,
-  VirtualServer, file, file_rule,
+  Pool, PoolHttp3, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule,
+  Server, ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener,
+  Unavailable, VirtualServer, file, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -210,6 +212,7 @@ pub fn check(file: file::File) -> Result<Config> {
   }
   let traces = file.traces.map(|traces| check_traces(traces, &known));
   let traces = traces.transpose()?;
+  check_sessions(&virtual_servers, &listeners, &pools)?;
   check_pools(&streams, &virtual_servers, traces.as_ref(), &pools)?;
   let metrics = file
     .metrics
@@ -755,11 +758,25 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
   }
   let tls = pool.tls.map(|tls| check_pool_tls(&what, tls)).transpose()?;
   let http2 = pool.http2.unwrap_or(tls.is_some());
+  let http3 = check_pool_http3(&what, &pool.http3)?;
+  if http3 != PoolHttp3::Off {
+    if tls.is_none() {
+      return wrong(format!(
+        "{what}: http3 needs a [pools.tls] table, because HTTP/3 is always encrypted"
+      ));
+    }
+    if pool.send_proxy_protocol.is_some() {
+      return wrong(format!(
+        "{what}: the PROXY protocol doesn't exist for http3"
+      ));
+    }
+  }
   if pool
     .health
     .as_ref()
     .is_some_and(|health| health.grpc.is_some())
     && !http2
+    && http3 != PoolHttp3::Only
   {
     return wrong(format!(
       "{what}: a health check with grpc needs http2 = true"
@@ -772,6 +789,7 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       .map(|agent| check_agent(&what, &agent))
       .transpose()?,
     http2,
+    http3,
     tls,
     servers,
     balance,
@@ -1098,6 +1116,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
         answer: usize::try_from(route.buffer.answer_bytes).unwrap_or(usize::MAX),
         answer_on_disk: route.buffer.answer_disk_bytes,
       },
+      webtransport: check_webtransport(&place, &route.webtransport)?,
     });
   }
   Ok(routes)

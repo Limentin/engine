@@ -5,19 +5,25 @@ use std::time::{Duration, Instant, SystemTime};
 use http::request::Parts;
 use http::uri::PathAndQuery;
 use http::{Request, Response, StatusCode};
+use http_body_util::Either;
 use limentin_base::{Name, log};
 use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
-use limentin_upstream::{Ask, Backends, Pool, Purpose, SendError, Taken};
+use limentin_quic::CallError;
+use limentin_upstream::{Ask, Pool, Purpose, Server, Taken, shape_http2};
 use tokio::time::timeout;
 
+use crate::backend::{Backend, NoReply, Quic};
 use crate::record::{Spans, before_now};
 use crate::reply::Failure;
 use crate::snapshot::Snapshot;
 
+/// HTTP/3 connections to try for one request.
+const MOST_CONNECTIONS: usize = 3;
+
 /// One request on its way to the servers of a pool, until one of them answers.
 pub struct Exchange<'a> {
-  backends: &'a Backends<Body>,
+  backend: &'a Backend,
   pool: &'a Pool,
   parts: &'a Parts,
   path: &'a PathAndQuery,
@@ -36,16 +42,17 @@ pub struct Way {
   pub local: SocketAddr,
   /// How long a server may stay silent.
   pub idle: Duration,
+  /// Whether the request opens a WebSocket or a `WebTransport` session.
   pub websocket: bool,
   /// The step in a trace that asks the backend. Without traces there is none.
   pub trace: Option<TraceContext>,
 }
 
-pub type FromBackend = Response<limentin_upstream::Answer<Body>>;
+pub type FromBackend = Response<Either<limentin_upstream::Answer<Body>, Body>>;
 pub type Answer = (FromBackend, Taken);
 
 enum Trouble {
-  Send(SendError),
+  Send(NoReply),
   Silent,
   /// It answered with a switch to another protocol, which we never asked for.
   Switched,
@@ -63,7 +70,7 @@ impl<'a> Exchange<'a> {
   ) -> Option<Self> {
     let (body, progress) = track(body);
     Some(Self {
-      backends: snapshot.backends(pool)?,
+      backend: snapshot.backend(pool)?,
       pool: snapshot.pools.get(pool)?,
       parts,
       path,
@@ -192,6 +199,71 @@ impl<'a> Exchange<'a> {
 
   async fn send_once(&self, request: Request<Body>, taken: &Taken) -> Result<FromBackend, Trouble> {
     let server = taken.server();
+    if let Some(quic) = &self.backend.quic
+      && !self.way.websocket
+    {
+      let mut request = Some(request);
+      let answer = {
+        let mut send = Box::pin(self.send_http3(quic, &mut request, server));
+        self.in_time(send.as_mut(), self.way.idle).await?
+      };
+      if let Some(answer) = answer {
+        return Ok(answer);
+      }
+      let Some(request) = request else {
+        return Err(Trouble::Silent);
+      };
+      return self.send_over_tcp(request, server).await;
+    }
+    self.send_over_tcp(request, server).await
+  }
+
+  /// `None`: it has to go over TCP. Then the request is still there.
+  async fn send_http3(
+    &self,
+    quic: &Quic,
+    request: &mut Option<Request<Body>>,
+    server: Server<'_>,
+  ) -> Result<Option<FromBackend>, NoReply> {
+    for _ in 0..MOST_CONNECTIONS {
+      let lease = match quic.peers.take(server.address, server.host).await {
+        Ok(lease) => lease,
+        Err(reason) if quic.is_only_way => return Err(NoReply::Unreachable(reason)),
+        Err(_) => return Ok(None),
+      };
+      let is_new = lease.is_new();
+      let Some(mut now) = request.take() else {
+        break;
+      };
+      shape_http2(&mut now, self.path, true).map_err(NoReply::Tcp)?;
+      let (parts, body) = now.into_parts();
+      let again = parts.clone();
+      let error = match lease.send(Request::from_parts(parts, body)).await {
+        Ok(answer) => return Ok(Some(answer.map(Either::Right))),
+        Err(error) => error,
+      };
+      // An old connection can turn out to be dead only when it is used.
+      let is_lost = matches!(error, CallError::Connection(_));
+      let is_safe = matches!(error, CallError::Unsent(_))
+        || is_lost && !is_new && self.parts.method.is_idempotent();
+      let body = self.body.body().filter(|_| self.body.is_untouched());
+      let Some(body) = body.filter(|_| is_safe) else {
+        return Err(NoReply::Quic(error));
+      };
+      *request = Some(Request::from_parts(again, body));
+    }
+    if quic.is_only_way {
+      let text = "no connection takes the request".to_owned();
+      return Err(NoReply::Unreachable(text));
+    }
+    Ok(None)
+  }
+
+  async fn send_over_tcp(
+    &self,
+    request: Request<Body>,
+    server: Server<'_>,
+  ) -> Result<FromBackend, Trouble> {
     let send = async {
       let first = self
         .pool
@@ -203,15 +275,18 @@ impl<'a> Exchange<'a> {
         Purpose::Requests
       };
       if first.is_none() && !self.way.websocket {
-        return self.backends.send(request, self.path, server).await;
+        let answer = self.backend.tcp.send(request, self.path, server).await;
+        return answer.map_err(NoReply::Tcp);
       }
       let first = first.unwrap_or_default();
       let alone = self
-        .backends
+        .backend
+        .tcp
         .send_alone(&first, request, self.path, server, purpose);
-      Box::pin(alone).await
+      Box::pin(alone).await.map_err(NoReply::Tcp)
     };
     let response = self.in_time(pin!(send), self.way.idle).await?;
+    let response = response.map(Either::Left);
     if response.status() == StatusCode::SWITCHING_PROTOCOLS && !self.way.websocket {
       return Err(Trouble::Switched);
     }
@@ -219,11 +294,11 @@ impl<'a> Exchange<'a> {
   }
 
   /// A long upload may take its time, as long as it moves.
-  async fn in_time(
+  async fn in_time<T>(
     &self,
-    mut send: Pin<&mut impl Future<Output = Result<FromBackend, SendError>>>,
+    mut send: Pin<&mut impl Future<Output = Result<T, NoReply>>>,
     idle: Duration,
-  ) -> Result<FromBackend, Trouble> {
+  ) -> Result<T, Trouble> {
     loop {
       match timeout(idle, &mut send).await {
         Ok(answer) => return answer.map_err(Trouble::Send),

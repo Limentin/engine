@@ -277,6 +277,42 @@ pub struct Route {
   pub compression: bool,
   #[serde(default)]
   pub buffer: Buffering,
+  #[serde(default)]
+  pub webtransport: WebTransport,
+}
+
+/// `true`, `false` or a table with limits.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum WebTransport {
+  Switch(bool),
+  Limits(SessionLimits),
+}
+
+impl Default for WebTransport {
+  fn default() -> Self {
+    Self::Switch(false)
+  }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionLimits {
+  pub streams: u32,
+  pub datagrams_per_second: Option<u32>,
+  pub idle_seconds: u32,
+  pub lifetime_seconds: Option<u32>,
+}
+
+impl Default for SessionLimits {
+  fn default() -> Self {
+    Self {
+      streams: 100,
+      datagrams_per_second: None,
+      idle_seconds: 600,
+      lifetime_seconds: None,
+    }
+  }
 }
 
 #[derive(Default, Deserialize)]
@@ -345,11 +381,27 @@ pub struct Pool {
   pub min_available: u32,
   pub send_proxy_protocol: Option<String>,
   pub http2: Option<bool>,
+  #[serde(default)]
+  pub http3: PoolHttp3,
   pub tls: Option<PoolTls>,
   #[serde(default = "ten")]
   pub resolve_seconds: u32,
   pub source: Option<OneOrMany>,
   pub agent: Option<Agent>,
+}
+
+/// `true`, `false` or `"only"`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum PoolHttp3 {
+  Switch(bool),
+  Word(String),
+}
+
+impl Default for PoolHttp3 {
+  fn default() -> Self {
+    Self::Switch(false)
+  }
 }
 
 #[derive(Deserialize)]

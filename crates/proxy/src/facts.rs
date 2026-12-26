@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ use serde_json::Value;
 
 use crate::forward::Ends;
 use crate::record::request_is_over;
+use crate::session::Over;
 use crate::snapshot::Snapshot;
 
 /// What rules and logs can know about a request: what the client sent, and later what the answer
@@ -48,6 +50,8 @@ pub struct Known {
   pub answer: Option<Answered>,
   pub server_time: Option<Duration>,
   pub end: Option<End>,
+  /// Of a `WebTransport` session.
+  pub session: Option<Over>,
   /// Only for captures: a short body, and what the backend got.
   pub body_start: Option<Bytes>,
   pub to_backend: Option<(String, HeaderMap)>,
@@ -108,6 +112,7 @@ impl Known {
       answer: None,
       server_time: None,
       end: None,
+      session: None,
       body_start: None,
       to_backend: None,
       is_question: false,
@@ -188,6 +193,7 @@ impl Facts for Known {
     let tls = self.ends.tls.as_ref();
     let identity = tls.and_then(|tls| tls.identity.as_ref());
     let yes = |is: bool| Cow::Borrowed(if is { "yes" } else { "no" });
+    let number = |number: &AtomicU64| Cow::Owned(number.load(Ordering::Relaxed).to_string());
     let value = match field {
       Field::Method => Cow::Borrowed(self.method.as_str()),
       Field::Host => Cow::Borrowed(self.host.as_str()),
@@ -206,7 +212,11 @@ impl Facts for Known {
       Field::Scheme => Cow::Borrowed(self.scheme),
       Field::Protocol => Cow::Borrowed("http"),
       // Nobody counts the body of a request.
-      Field::BytesReceived => return None,
+      Field::BytesReceived => number(&self.session.as_ref()?.numbers.bytes_from_client),
+      Field::SessionStreams => number(&self.session.as_ref()?.numbers.streams),
+      Field::SessionDatagrams => number(&self.session.as_ref()?.numbers.datagrams),
+      Field::SessionLost => number(&self.session.as_ref()?.numbers.lost_datagrams),
+      Field::SessionEnd => Cow::Borrowed(self.session.as_ref()?.reason()),
       Field::Version => Cow::Borrowed(match self.version {
         Version::HTTP_3 => "3",
         Version::HTTP_2 => "2",

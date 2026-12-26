@@ -8,11 +8,13 @@ publish.workspace = true
 [dependencies]
 aws-lc-rs.workspace = true
 bytes.workspace = true
+futures-core.workspace = true
 h3.workspace = true
 http.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 httpdate.workspace = true
+limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-tls.workspace = true
 quinn.workspace = true

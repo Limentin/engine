@@ -70,7 +70,7 @@ PAGE = """<!doctype html><title>shop</title><script>
 const say = (what) => fetch("/result", {method: "POST", body: JSON.stringify(what)});
 const who = async () => (await fetch("/who", {cache: "no-store"})).json();
 (async () => {
-  const versions = [];
+  const versions = ["FIRST"];
   for (let i = 0; i < 40 && versions.at(-1) !== "3"; i++) {
     versions.push((await who()).version);
     await new Promise((next) => setTimeout(next, 100));
@@ -191,7 +191,8 @@ class Backend(BaseHTTPRequestHandler):
             said["early"] = self.headers["early-data"]
             self.answer(json.dumps(said).encode())
         else:
-            self.answer(PAGE.encode(), "text/html")
+            # A quick browser moves before its first question, so the page itself says how it came.
+            self.answer(PAGE.replace("FIRST", self.headers["x-version"]).encode(), "text/html")
 
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers.get("content-length") or 0))

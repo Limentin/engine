@@ -15,6 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::{QuietLog, log};
 use limentin_http::{Body, full};
 use limentin_observe::{Page, export};
+use limentin_quic::PeerNumbers;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -98,6 +99,107 @@ fn answer(gateway: Option<&Gateway>, request: &Request<Incoming>) -> Response<Bo
 }
 
 #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn http3_to_backends(page: &mut Page, snapshot: &Snapshot) {
+  let pools: Vec<_> = snapshot
+    .config
+    .pools
+    .iter()
+    .filter_map(|pool| {
+      let quic = snapshot.backend(&pool.name)?.quic.as_ref()?;
+      Some((pool.name.as_str(), quic.peers.numbers()))
+    })
+    .collect();
+  type Value = fn(&PeerNumbers) -> u64;
+  let all: [(&str, &str, &str, Value); 3] = [
+    (
+      "pool_http3_connections",
+      "gauge",
+      "HTTP/3 connections to the servers that are open.",
+      |numbers| numbers.connections as u64,
+    ),
+    (
+      "pool_http3_requests_total",
+      "counter",
+      "Requests that went to the servers over HTTP/3.",
+      |numbers| numbers.requests,
+    ),
+    (
+      "pool_http3_fallbacks_total",
+      "counter",
+      "Requests that found no HTTP/3 connection.",
+      |numbers| numbers.fallbacks,
+    ),
+  ];
+  for (name, kind, help, value) in all {
+    for (pool, numbers) in &pools {
+      page.add(name, kind, help, &[("pool", pool)], value(numbers) as f64);
+    }
+  }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn sessions(page: &mut Page, snapshot: &Snapshot) {
+  let (totals, gauge, counter) = (&snapshot.observer.sessions, "gauge", "counter");
+  let numbers = &totals.numbers;
+  let all = [
+    (
+      "sessions_active",
+      gauge,
+      "Sessions that are open.",
+      &totals.active,
+    ),
+    (
+      "sessions_total",
+      counter,
+      "Sessions since the start.",
+      &totals.sessions,
+    ),
+    (
+      "streams_total",
+      counter,
+      "Streams that went through.",
+      &numbers.streams,
+    ),
+    (
+      "streams_refused_total",
+      counter,
+      "Streams over the limit of their session.",
+      &numbers.refused_streams,
+    ),
+    (
+      "datagrams_total",
+      counter,
+      "Datagrams that went through.",
+      &numbers.datagrams,
+    ),
+    (
+      "datagrams_lost_total",
+      counter,
+      "Datagrams that were too many or too large.",
+      &numbers.lost_datagrams,
+    ),
+  ];
+  for (name, kind, help, number) in all {
+    let number = number.load(Ordering::Relaxed) as f64;
+    page.add(&format!("webtransport_{name}"), kind, help, &[], number);
+  }
+  for (way, number) in [
+    ("from_client", &numbers.bytes_from_client),
+    ("to_client", &numbers.bytes_to_client),
+  ] {
+    let help = "Bytes in streams and datagrams.";
+    let number = number.load(Ordering::Relaxed) as f64;
+    page.add(
+      "webtransport_bytes_total",
+      counter,
+      help,
+      &[("way", way)],
+      number,
+    );
+  }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
 fn page(gateway: &Gateway) -> String {
   let (snapshot, status) = (gateway.snapshot(), gateway.status());
   let mut page = Page::default();
@@ -159,6 +261,8 @@ fn page(gateway: &Gateway) -> String {
     let help = "Requests that wait for a server.";
     page.add("pool_waiting", "gauge", help, &labels, pool.waiting as f64);
   }
+  http3_to_backends(&mut page, &snapshot);
+  sessions(&mut page, &snapshot);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];
     let help = "Requests that it refused, or would have refused.";

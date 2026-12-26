@@ -12,7 +12,7 @@ use crate::body::{Body, BoxError};
 use crate::transport::Sender;
 
 /// They are about one connection of HTTP/1, and make an answer invalid here.
-const FOR_HTTP1: [HeaderName; 5] = [
+pub const FOR_HTTP1: [HeaderName; 5] = [
   header::CONNECTION,
   HeaderName::from_static("keep-alive"),
   HeaderName::from_static("proxy-connection"),

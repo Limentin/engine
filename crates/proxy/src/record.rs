@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::facts::{End, Known};
+use crate::session::Totals;
 use crate::snapshot::Snapshot;
 use crate::talk::{Seen, Talk};
 
@@ -39,6 +40,7 @@ pub struct Observer {
   requests: HashMap<Name, Arc<Requests>>,
   /// For requests that no virtual server took.
   others: Arc<Requests>,
+  pub sessions: Arc<Totals>,
   connections: HashMap<Name, Arc<Connections>>,
 }
 
@@ -64,6 +66,9 @@ impl Observer {
         .unwrap_or_default(),
       captures: before
         .map(|before| Arc::clone(&before.captures))
+        .unwrap_or_default(),
+      sessions: before
+        .map(|before| Arc::clone(&before.sessions))
         .unwrap_or_default(),
       requests: servers.map(|server| numbers(&server.name)).collect(),
       others: before

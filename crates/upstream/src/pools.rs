@@ -10,7 +10,7 @@ use limentin_tls::Tls;
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout};
 
-use crate::dial::Dial;
+use crate::dial::{Dial, Http3};
 use crate::member::{Member, State, Task};
 use crate::pool::{Pool, PoolStatus, Shared};
 use crate::sticky::Secret;
@@ -28,11 +28,16 @@ pub struct Pools {
 type Found = HashMap<Authority, Vec<SocketAddr>>;
 
 impl Pools {
-  /// Servers and pools that were there before keep their health, counters and clients.
+  /// `http3` finds what asks a pool over HTTP/3. Servers and pools that were there before keep their health, counters and clients.
   ///
   /// # Errors
   /// When the file with the cookie secret can't be used.
-  pub async fn new(config: &Config, tls: &Tls, before: Option<&Self>) -> Result<Self, String> {
+  pub async fn new(
+    config: &Config,
+    tls: &Tls,
+    before: Option<&Self>,
+    http3: impl Fn(&Name) -> Option<Http3>,
+  ) -> Result<Self, String> {
     let secret = match (&config.cookie_secret_file, before) {
       (None, Some(before)) => before.secret.clone(),
       (file, _) => Secret::load(file.as_deref())?,
@@ -45,6 +50,7 @@ impl Pools {
         http2: pool.http2,
         source: pool.source.clone(),
         timeout: config.limits.connect_timeout,
+        http3: http3(&pool.name),
       };
       let config = pool;
       let old = before.and_then(|before| before.get(&config.name));

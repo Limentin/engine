@@ -15,7 +15,8 @@ mod socket;
 mod sticky;
 mod vitals;
 
-pub use dial::{Dial, Purpose, Stream, To, Wire};
+pub use dial::{AskHttp3, Asked, Asking, Dial, Http3, NoAnswer, Purpose, Stream, To, Wire};
 pub use pool::{Ask, NoServer, Pool, PoolStatus, ServerStatus, Taken, TlsStatus};
 pub use pools::Pools;
-pub use send::{Answer, Backends, SendError, Server};
+pub use send::{Answer, Backends, SendError, Server, shape_http2};
+pub use socket::open_quic;

@@ -1066,11 +1066,13 @@ version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
  "bytes",
+ "futures-core",
  "h3",
  "http",
  "http-body",
  "http-body-util",
  "httpdate",
+ "limentin-base",
  "limentin-config",
  "limentin-tls",
  "quinn",

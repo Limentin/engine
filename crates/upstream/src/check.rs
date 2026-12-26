@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::dial::{Dial, Purpose, To, Wire};
+use crate::dial::{Asked, Dial, NoAnswer, Purpose, To, Wire};
 use crate::dns;
 
 /// Far more than an answer about health needs.
@@ -50,9 +50,30 @@ pub async fn check(
     };
     match &health.check {
       Check::Connect => connect(Purpose::Stream(None)).await.map(drop),
-      Check::Http(request) => ask(dial, connect(Purpose::Requests).await?, host, request).await,
+      Check::Http(wanted) => {
+        let (head, body) = question_to(dial, host, wanted)?.into_parts();
+        let over_http3 = ask_http3(dial, address, host, Request::from_parts(head.clone(), body));
+        let status = match over_http3.await? {
+          Some(answer) => answer.head.status.as_u16(),
+          None => {
+            let request = Request::from_parts(head, Empty::new());
+            ask(connect(Purpose::Requests).await?, request).await?
+          }
+        };
+        let (from, to) = wanted.statuses;
+        if (from..=to).contains(&status) {
+          Ok(())
+        } else {
+          Err(format!("status {status}"))
+        }
+      }
       Check::Grpc(service) => {
-        ask_grpc(dial, connect(Purpose::Requests).await?, host, service).await
+        let request = question_of_grpc(dial, host, service)?;
+        let answer = match ask_http3(dial, address, host, request.clone()).await? {
+          Some(answer) => answer,
+          None => ask_grpc(connect(Purpose::Requests).await?, request).await?,
+        };
+        is_well(&answer)
       }
       Check::Say {
         protocol,
@@ -145,30 +166,52 @@ fn broken(error: impl std::fmt::Display) -> String {
   format!("the check failed: {error}")
 }
 
-async fn ask(
+/// Asks over HTTP/3 if the pool has it. `None`: it has to be asked over TCP.
+async fn ask_http3(
   dial: &Dial,
-  wire: Wire,
+  address: SocketAddr,
+  host: &Authority,
+  request: Request<Bytes>,
+) -> Result<Option<Asked>, String> {
+  let Some(http3) = &dial.http3 else {
+    return Ok(None);
+  };
+  match http3.asker.ask(address, host.host(), request).await {
+    Ok(answer) => Ok(Some(answer)),
+    Err(NoAnswer::NoConnection(_)) if !http3.is_only_way => Ok(None),
+    Err(NoAnswer::NoConnection(reason)) => Err(format!("can't connect: {reason}")),
+    Err(NoAnswer::Broken(reason)) => Err(broken(reason)),
+  }
+}
+
+/// The address is whole, as HTTP/2 and 3 want it.
+fn question_to(
+  dial: &Dial,
   host: &Authority,
   wanted: &HealthRequest,
-) -> Result<(), String> {
+) -> Result<Request<Bytes>, String> {
   let host = match &wanted.host {
-    Some(host) => host.clone(),
-    None => HeaderValue::from_str(host.as_str()).map_err(broken)?,
+    Some(host) => host.to_str().map_err(broken)?,
+    None => host.as_str(),
   };
-  let request = Request::get(wanted.path.as_str())
+  Request::get(format!("{}://{host}{}", scheme(dial), wanted.path))
     .header(header::USER_AGENT, "limentin-health-check")
-    .body(Empty::<Bytes>::new())
-    .map_err(broken)?;
+    .body(Bytes::new())
+    .map_err(broken)
+}
+
+/// Returns the status.
+async fn ask(wire: Wire, mut request: Request<Empty<Bytes>>) -> Result<u16, String> {
   let answer = if wire.http2 {
-    let (mut request, body) = request.into_parts();
-    let host = host.to_str().map_err(broken)?;
-    request.uri = format!("{}://{host}{}", scheme(dial), wanted.path)
-      .parse()
-      .map_err(broken)?;
-    send_http2(wire, Request::from_parts(request, body)).await?
+    send_http2(wire, request).await?
   } else {
-    let mut request = request;
+    let host = request.uri().authority().map_or("", Authority::as_str);
+    let host = HeaderValue::from_str(host).map_err(broken)?;
+    let path = request.uri().path_and_query().cloned();
     request.headers_mut().insert(header::HOST, host);
+    if let Some(path) = path {
+      *request.uri_mut() = path.into();
+    }
     request
       .headers_mut()
       .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -183,13 +226,7 @@ async fn ask(
     };
     answer.map_err(broken)?
   };
-  let status = answer.status().as_u16();
-  let (from, to) = wanted.statuses;
-  if (from..=to).contains(&status) {
-    Ok(())
-  } else {
-    Err(format!("status {status}"))
-  }
+  Ok(answer.status().as_u16())
 }
 
 fn scheme(dial: &Dial) -> &'static str {
@@ -210,35 +247,55 @@ where
 
 /// Calls `grpc.health.v1.Health/Check`.
 /// <https://github.com/grpc/grpc/blob/master/doc/health-checking.md>
-async fn ask_grpc(dial: &Dial, wire: Wire, host: &Authority, service: &str) -> Result<(), String> {
-  if !wire.http2 {
-    return Err("the server has no HTTP/2, which gRPC needs".to_owned());
-  }
-  let request = Request::post(format!(
+fn question_of_grpc(
+  dial: &Dial,
+  host: &Authority,
+  service: &str,
+) -> Result<Request<Bytes>, String> {
+  Request::post(format!(
     "{}://{host}/grpc.health.v1.Health/Check",
     scheme(dial)
   ))
   .header(header::CONTENT_TYPE, "application/grpc")
   .header(header::TE, "trailers")
   .header(header::USER_AGENT, "limentin-health-check")
-  .body(Full::new(question(service)))
-  .map_err(broken)?;
-  let (head, body) = send_http2(wire, request).await?.into_parts();
+  .body(question(service))
+  .map_err(broken)
+}
+
+async fn ask_grpc(wire: Wire, request: Request<Bytes>) -> Result<Asked, String> {
+  if !wire.http2 {
+    return Err("the server has no HTTP/2, which gRPC needs".to_owned());
+  }
+  let (head, body) = send_http2(wire, request.map(Full::new)).await?.into_parts();
   let body = Limited::new(body, LARGEST_ANSWER)
     .collect()
     .await
     .map_err(broken)?;
+  Ok(Asked {
+    trailers: body.trailers().cloned(),
+    body: body.to_bytes(),
+    head,
+  })
+}
+
+fn is_well(answer: &Asked) -> Result<(), String> {
   // An error without a message comes in the head.
-  let status = body
-    .trailers()
+  let trailers = answer.trailers.as_ref();
+  let status = trailers
     .and_then(|trailers| trailers.get("grpc-status"))
-    .or(head.headers.get("grpc-status"));
+    .or(answer.head.headers.get("grpc-status"));
   match status.map(HeaderValue::as_bytes) {
     Some(b"0") => {}
     Some(code) => return Err(format!("gRPC status {}", String::from_utf8_lossy(code))),
-    None => return Err(format!("no gRPC answer, status {}", head.status.as_u16())),
+    None => {
+      return Err(format!(
+        "no gRPC answer, status {}",
+        answer.head.status.as_u16()
+      ));
+    }
   }
-  if is_serving(&body.to_bytes()) {
+  if is_serving(&answer.body) {
     Ok(())
   } else {
     Err("the service says that it is not serving".to_owned())
@@ -311,6 +368,7 @@ mod tests {
       fall: 1,
     };
     let dial = Dial {
+      http3: None,
       tls: None,
       http2: false,
       timeout: Duration::from_secs(1),

@@ -5,6 +5,8 @@ use limentin_http::{Body, full, grpc_refusal, remove_connection_headers};
 use limentin_upstream::Taken;
 use tokio::sync::oneshot;
 
+use crate::session::Over;
+
 /// Why the gateway answers itself.
 #[derive(Debug)]
 pub struct Failure {
@@ -47,10 +49,10 @@ pub struct Reply {
   /// What rules see. gRPC has its own statuses, and then the one of HTTP is always 200.
   pub status: StatusCode,
   pub from: Option<From>,
-  /// It belongs to a WebSocket now, and no rule may touch it.
+  /// It belongs to a WebSocket or a `WebTransport` session now, and no rule may touch it.
   pub switched: bool,
-  /// Ends with the WebSocket.
-  pub lives: Option<oneshot::Receiver<()>>,
+  /// Ends with it. A session says what it was.
+  pub lives: Option<oneshot::Receiver<Over>>,
 }
 
 /// The server that answered.

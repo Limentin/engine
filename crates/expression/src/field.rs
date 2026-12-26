@@ -75,10 +75,16 @@ pub enum Field {
   Duration,
   /// Of the body that the client got.
   BytesSent,
-  /// What the client sent, for streams only.
+  /// What the client sent, for streams and `WebTransport` sessions only.
   BytesReceived,
   /// `yes`, or `no` if the answer broke off.
   Finished,
+  /// Of a `WebTransport` session: streams and datagrams that went through, datagrams that didn't,
+  /// and why it ended.
+  SessionStreams,
+  SessionDatagrams,
+  SessionLost,
+  SessionEnd,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -108,7 +114,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 35] = [
+const PLAIN: [(&str, Field); 39] = [
   ("method", Field::Method),
   ("host", Field::Host),
   ("path", Field::Path),
@@ -123,6 +129,10 @@ const PLAIN: [(&str, Field); 35] = [
   ("bytes_sent", Field::BytesSent),
   ("bytes_received", Field::BytesReceived),
   ("finished", Field::Finished),
+  ("session.streams", Field::SessionStreams),
+  ("session.datagrams", Field::SessionDatagrams),
+  ("session.lost", Field::SessionLost),
+  ("session.end", Field::SessionEnd),
   ("query", Field::Query),
   ("scheme", Field::Scheme),
   ("version", Field::Version),
@@ -147,7 +157,7 @@ const PLAIN: [(&str, Field); 35] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -207,6 +217,9 @@ impl Field {
         | Self::Duration
         | Self::BytesSent
         | Self::BytesReceived
+        | Self::SessionStreams
+        | Self::SessionDatagrams
+        | Self::SessionLost
         | Self::Counter(_)
     )
   }
@@ -249,7 +262,14 @@ impl Field {
   pub fn moment(&self) -> Moment {
     match self {
       Self::Status | Self::AnswerHeader(_) | Self::Server | Self::ServerTime => Moment::Answer,
-      Self::Duration | Self::BytesSent | Self::BytesReceived | Self::Finished => Moment::End,
+      Self::Duration
+      | Self::BytesSent
+      | Self::BytesReceived
+      | Self::Finished
+      | Self::SessionStreams
+      | Self::SessionDatagrams
+      | Self::SessionLost
+      | Self::SessionEnd => Moment::End,
       Self::Json(_) => Moment::Body,
       _ => Moment::Request,
     }

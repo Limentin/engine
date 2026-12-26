@@ -589,7 +589,9 @@ mod tests {
     );
     let config = Config::parse(&text).expect("a good config");
     let tls = limentin_tls::Tls::load(&config, None).expect("no TLS");
-    Pools::new(&config, &tls, before).await.expect("pools")
+    Pools::new(&config, &tls, before, |_| None)
+      .await
+      .expect("pools")
   }
 
   fn pool(pools: &Pools) -> &Pool {

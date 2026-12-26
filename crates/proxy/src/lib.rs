@@ -1,5 +1,6 @@
 //! The request path: from a client connection, through the config, to a backend and back.
 
+mod backend;
 mod caps;
 mod content;
 mod exchange;
@@ -13,6 +14,7 @@ mod open;
 mod quic;
 mod record;
 mod reply;
+mod session;
 mod snapshot;
 mod talk;
 mod tcp;

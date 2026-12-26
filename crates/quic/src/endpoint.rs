@@ -13,6 +13,7 @@ use tokio::time::timeout;
 
 use crate::connection::Connection;
 use crate::id::Ids;
+use crate::session::allow_sessions;
 use crate::trace::Traces;
 use crate::transport::var_int;
 
@@ -40,6 +41,7 @@ pub struct Endpoint {
   quic: quinn::Endpoint,
   template: ServerConfig,
   transport: Arc<TransportConfig>,
+  with_sessions: Arc<TransportConfig>,
   traces: Traces,
 }
 
@@ -48,6 +50,8 @@ pub struct Terms {
   pub tls: Arc<rustls::ServerConfig>,
   /// Takes requests that come with the first packet of a client who was here before.
   pub early_data: bool,
+  /// Takes `WebTransport` sessions.
+  pub webtransport: bool,
   /// How long the handshake may take.
   pub handshake: Duration,
   pub trace_folder: Option<PathBuf>,
@@ -77,7 +81,7 @@ impl Endpoint {
       let ids = Ids::new(id).ok_or_else(wrong)?;
       config.cid_generator(move || Box::new(ids.clone()));
     }
-    let transport = Arc::new(transport());
+    let transport = Arc::new(transport_config(false));
     let mut template = ServerConfig::with_crypto(crypto(tls)?);
     template
       .transport_config(Arc::clone(&transport))
@@ -93,6 +97,7 @@ impl Endpoint {
       quic,
       template,
       transport,
+      with_sessions: Arc::new(transport_config(true)),
       traces,
     })
   }
@@ -123,7 +128,7 @@ fn crypto(tls: Arc<rustls::ServerConfig>) -> io::Result<Arc<QuicServerConfig>> {
   Ok(Arc::new(crypto))
 }
 
-fn transport() -> TransportConfig {
+fn transport_config(webtransport: bool) -> TransportConfig {
   let mut transport = TransportConfig::default();
   transport
     .max_concurrent_bidi_streams(MOST_REQUESTS.into())
@@ -135,6 +140,9 @@ fn transport() -> TransportConfig {
     .keep_alive_interval(Some(PING_EVERY))
     .max_idle_timeout(Some(IdleTimeout::from(quinn::VarInt::from_u32(GONE_AFTER))))
     .datagram_receive_buffer_size(None);
+  if webtransport {
+    allow_sessions(&mut transport);
+  }
   transport
 }
 
@@ -187,11 +195,15 @@ impl Knock {
     config.crypto = crypto(Arc::clone(&terms.tls)).map_err(|error| error.to_string())?;
     if let Some(folder) = &terms.trace_folder {
       let id = self.incoming.orig_dst_cid().to_string();
-      let mut transport = transport();
+      let mut transport = transport_config(terms.webtransport);
       transport.qlog_stream(endpoint.traces.open(folder, &id));
       config.transport_config(Arc::new(transport));
     } else {
-      config.transport_config(Arc::clone(&endpoint.transport));
+      config.transport_config(Arc::clone(if terms.webtransport {
+        &endpoint.with_sessions
+      } else {
+        &endpoint.transport
+      }));
     }
     let connecting = self
       .incoming
@@ -205,7 +217,7 @@ impl Knock {
         .map_err(|_| "no handshake in time".to_owned())?
         .map_err(|error| error.to_string())?;
       let _ = done.send(true);
-      return Ok(Connection::new(connection, confirmed));
+      return Ok(Connection::new(connection, confirmed, terms.webtransport));
     }
     let (connection, handshake) = match connecting.into_0rtt() {
       Ok(both) => both,
@@ -220,6 +232,6 @@ impl Knock {
       }
       drop(until_done);
     });
-    Ok(Connection::new(connection, confirmed))
+    Ok(Connection::new(connection, confirmed, terms.webtransport))
   }
 }

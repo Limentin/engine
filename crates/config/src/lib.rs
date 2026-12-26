@@ -270,6 +270,20 @@ pub struct Route {
   /// Whether the compression of the virtual server is for this route too.
   pub compression: bool,
   pub buffer: Buffering,
+  /// Whether clients can open `WebTransport` sessions here.
+  pub webtransport: Option<WebTransport>,
+}
+
+/// The limits of one session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WebTransport {
+  /// Open at the same time, for each side that opens them.
+  pub streams: usize,
+  /// Of each side. More are dropped.
+  pub datagrams_per_second: Option<u32>,
+  /// How long nothing may move.
+  pub idle: Duration,
+  pub lifetime: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -294,12 +308,23 @@ pub struct Pool {
   pub send_proxy_protocol: Option<ProxyProtocol>,
   /// With TLS the server chooses, without it the server has to understand it.
   pub http2: bool,
+  pub http3: PoolHttp3,
   pub tls: Option<PoolTls>,
   /// How often the names of servers are looked up again.
   pub resolve_every: Duration,
   pub source: Source,
   /// Asks a small program on each server how much it can take.
   pub agent: Option<Agent>,
+}
+
+/// Whether the servers of a pool speak HTTP/3, on the same port number as TCP.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PoolHttp3 {
+  #[default]
+  Off,
+  /// As long as they can be reached over UDP.
+  Preferred,
+  Only,
 }
 
 /// The address that the servers of a pool see.

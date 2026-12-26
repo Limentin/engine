@@ -1,11 +1,14 @@
 //! Sockets that leave from an address that the config chose.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use limentin_config::Source;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpStream, UdpSocket};
+
+/// Packets that arrive while nobody reads, in bytes.
+const QUIC_BUFFER: usize = 1024 * 1024;
 
 /// The address that a connection to `server` comes from. `None`: whatever the system chooses.
 fn choose(
@@ -115,6 +118,25 @@ pub fn open_udp(
   };
   socket.connect(&server.into())?;
   UdpSocket::from_std(socket.into())
+}
+
+/// A socket for one QUIC connection, which finds out by itself when nobody is there.
+///
+/// # Errors
+/// When the system has none left, or the config wants an address that isn't there.
+pub fn open_quic(source: &Source, server: SocketAddr) -> io::Result<std::net::UdpSocket> {
+  let from = choose(source, server, None)?.unwrap_or_else(|| match server {
+    SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+    SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+  });
+  let kind = Domain::for_address(server);
+  let socket = Socket::new(kind, Type::DGRAM, Some(Protocol::UDP))?;
+  socket.set_nonblocking(true)?;
+  // The system may allow less.
+  let _ = socket.set_recv_buffer_size(QUIC_BUFFER);
+  let _ = socket.set_send_buffer_size(QUIC_BUFFER);
+  socket.bind(&SocketAddr::new(from, 0).into())?;
+  Ok(socket.into())
 }
 
 #[cfg(test)]

@@ -1,9 +1,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use crate::check::{Result, count, wrong};
+use crate::check::{Result, above_zero, count, seconds, wrong};
 use crate::check_health::read_hex;
-use crate::{Http3, Listener, Quic, ServerId, UdpListener, VirtualServer, file, is_behind};
+use crate::{
+  Http3, Listener, Pool, PoolHttp3, Quic, ServerId, UdpListener, VirtualServer, WebTransport, file,
+  is_behind,
+};
 
 /// The shortest random part of a connection id, in bytes, and the longest id without its first
 /// byte.
@@ -11,6 +14,8 @@ const SHORTEST_NONCE: usize = 4;
 const LONGEST_ID: usize = 16;
 /// The value 7 is for ids that no load balancer can read.
 const LARGEST_ROTATION: u8 = 6;
+/// Streams that each side of a session may have open.
+const MOST_STREAMS: usize = 128;
 
 pub fn check_quic(quic: file::Quic) -> Result<Quic> {
   let always_check_address = match quic.address_check.as_str() {
@@ -60,6 +65,81 @@ pub fn check_quic(quic: file::Quic) -> Result<Quic> {
     server_id,
     debug_folder: quic.debug_folder.map(PathBuf::from),
   })
+}
+
+pub fn check_pool_http3(what: &str, http3: &file::PoolHttp3) -> Result<PoolHttp3> {
+  match http3 {
+    file::PoolHttp3::Switch(false) => Ok(PoolHttp3::Off),
+    file::PoolHttp3::Switch(true) => Ok(PoolHttp3::Preferred),
+    file::PoolHttp3::Word(word) if word == "only" => Ok(PoolHttp3::Only),
+    file::PoolHttp3::Word(word) => wrong(format!(
+      "{what}: http3 is true, false or \"only\", not {word:?}"
+    )),
+  }
+}
+
+/// The limits of `WebTransport` sessions on one route.
+pub fn check_webtransport(
+  place: &str,
+  written: &file::WebTransport,
+) -> Result<Option<WebTransport>> {
+  let usual = file::SessionLimits::default();
+  let limits = match written {
+    file::WebTransport::Switch(false) => return Ok(None),
+    file::WebTransport::Switch(true) => &usual,
+    file::WebTransport::Limits(limits) => limits,
+  };
+  let what = |name: &str| format!("{place}: webtransport: {name}");
+  let streams = count(&what("streams"), limits.streams)?;
+  if streams > MOST_STREAMS {
+    return wrong(format!("{} is at most {MOST_STREAMS}", what("streams")));
+  }
+  let rate = limits.datagrams_per_second;
+  let rate = rate.map(|most| above_zero(&what("datagrams_per_second"), most));
+  let lifetime = limits.lifetime_seconds;
+  let lifetime = lifetime.map(|time| seconds(&what("lifetime_seconds"), time));
+  Ok(Some(WebTransport {
+    streams,
+    datagrams_per_second: rate.transpose()?,
+    idle: seconds(&what("idle_seconds"), limits.idle_seconds)?,
+    lifetime: lifetime.transpose()?,
+  }))
+}
+
+/// Sessions need HTTP/3 on both sides of the gateway.
+pub fn check_sessions(
+  virtual_servers: &[VirtualServer],
+  listeners: &[Listener],
+  pools: &[Pool],
+) -> Result<()> {
+  for server in virtual_servers {
+    let mut routes = server.routes.iter();
+    let Some(route) = routes.find(|route| route.webtransport.is_some()) else {
+      continue;
+    };
+    let mut listeners = listeners.iter();
+    let has_http3 = listeners
+      .any(|listener| server.listen.contains(&listener.address) && listener.http3 != Http3::Off);
+    if server.enabled && !has_http3 {
+      return wrong(format!(
+        "virtual server {}: route {}: webtransport needs an address with http3",
+        server.name, route.path
+      ));
+    }
+    let routes = server.routes.iter();
+    for route in routes.filter(|route| route.webtransport.is_some()) {
+      // A rule can still choose another one, and then the client hears about it.
+      let mut pools = pools.iter();
+      let pool = pools.find(|pool| Some(&pool.name) == route.pool.as_ref());
+      if let Some(pool) = pool.filter(|pool| pool.http3 == PoolHttp3::Off) {
+        return wrong(format!(
+          "virtual server {}: route {}: webtransport needs http3 in the pool {}",
+          server.name, route.path, pool.name
+        ));
+      }
+    }
+  }
+  Ok(())
 }
 
 /// Turns HTTP/3 off where nobody asked for it and it can't work, and says why where somebody did.
@@ -162,6 +242,33 @@ mod tests {
     let plain = asked.replace("tls = { certificates = [\"a\"] }", "");
     let error = http3(&plain).expect_err("no TLS");
     assert!(error.contains("needs tls"), "{error}");
+  }
+
+  #[test]
+  fn sessions_need_http3_on_both_sides() {
+    let config = |text: &str| Config::parse(text).map_err(|error| error.to_string());
+    let route = "pool = \"p\", webtransport = true }";
+    let text = TLS.replace("pool = \"p\" }", route);
+    let error = config(&text).expect_err("no HTTP/3 to the servers");
+    assert!(error.contains("needs http3 in the pool p"), "{error}");
+    let text = format!("{text}http3 = true\ntls = {{ authorities = \"a.pem\" }}");
+    let known = config(&text).expect("a config");
+    let route = known.virtual_servers[0].routes[0].webtransport;
+    let route = route.expect("sessions");
+    assert_eq!((route.streams, route.idle.as_secs()), (100, 600));
+    let error = config(&text.replace("tls = { cert", "http3 = false\ntls = { cert"));
+    let error = error.expect_err("no HTTP/3 to the clients");
+    assert!(error.contains("needs an address with http3"), "{error}");
+    for (limits, words) in [
+      ("{ streams = 0 }", "streams must be above 0"),
+      ("{ streams = 129 }", "at most 128"),
+      ("{ datagrams_per_second = 0 }", "above 0"),
+      ("{ idle_seconds = 0 }", "above 0"),
+    ] {
+      let text = text.replace("webtransport = true", &format!("webtransport = {limits}"));
+      let error = config(&text).expect_err(limits);
+      assert!(error.contains(words), "{error}");
+    }
   }
 
   #[test]

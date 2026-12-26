@@ -1,0 +1,46 @@
+# WebTransport: sessions with streams and datagrams between a page and a server. They need HTTP/3 on
+# both sides of the gateway.
+
+[[certificates]]
+name = "shop"
+certificate = "/etc/limentin/shop.pem"
+key = "/etc/limentin/shop.key"
+
+[[listeners]]
+address = "0.0.0.0:8443"
+tls = { certificates = ["shop"] }
+
+[[virtual_servers]]
+name = "shop"
+listen = "0.0.0.0:8443"
+rules = [
+  # Any page can ask for a session, so say whose pages may.
+  { when = "path starts_with '/live' && header.origin != 'https://shop.example'", answer = { status = 403, text = "not from there" } },
+]
+routes = [
+  { path = "/", pool = "shop" },
+  # `webtransport = true` is enough. These are the limits of one session.
+  { path = "/live", pool = "live", webtransport = { streams = 50, datagrams_per_second = 500, idle_seconds = 300, lifetime_seconds = 86400 } },
+]
+
+# HTTP/3 while UDP gets through, and TCP otherwise.
+[[pools]]
+name = "shop"
+servers = ["10.0.0.1:443", "10.0.0.2:443"]
+http3 = true
+tls = { name = "shop.example" }
+
+# Everybody in /live/room-1 meets at the same server.
+[[pools]]
+name = "live"
+servers = ["10.0.0.3:443", "10.0.0.4:443"]
+balance = "hash"
+hash = "path"
+http3 = "only"
+tls = { name = "shop.example" }
+
+# One line at the end of each session.
+[[access_logs]]
+file = "/var/log/limentin/sessions.log"
+when = "path starts_with '/live'"
+fields = { client = "${client}", path = "${path}", ms = "${duration_ms}", streams = "${session.streams}", datagrams = "${session.datagrams}", lost = "${session.lost}", end = "${session.end}" }

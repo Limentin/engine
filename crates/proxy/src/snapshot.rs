@@ -8,14 +8,14 @@ use bytes::Bytes;
 use limentin_access::Passwords;
 use limentin_base::Name;
 use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream};
-use limentin_http::Body;
 use limentin_limits::Limiters;
 use limentin_rules::Tables;
 use limentin_tls::Tls;
-use limentin_upstream::{Backends, Pools};
+use limentin_upstream::Pools;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 
+use crate::backend::{Backend, Quic};
 use crate::caps::Counters;
 use crate::record::Observer;
 
@@ -36,7 +36,7 @@ pub struct Snapshot {
   pub limiters: Limiters,
   pub copies: Arc<Semaphore>,
   pub observer: Observer,
-  backends: HashMap<Name, Backends<Body>>,
+  backends: HashMap<Name, Backend>,
   counters: HashMap<Name, Arc<Counters>>,
   /// For each address with TLS: turns true once other clients are let in than before, such as after
   /// a certificate was revoked. Then the connections from before have to end.
@@ -119,16 +119,26 @@ impl Snapshot {
       .await
       .map_err(|error| error.to_string())??
     };
-    let pools = Pools::new(&config, &tls, before.map(|before| &before.pools)).await?;
+    let known = |pool: &Name| before.and_then(|before| before.backends.get(pool));
+    let mut quics = HashMap::new();
+    for pool in &config.pools {
+      let known = known(&pool.name).and_then(|backend| backend.quic.as_ref());
+      if let Some(quic) = Quic::of(pool, &tls, config.limits.connect_timeout, known) {
+        quics.insert(pool.name.clone(), quic);
+      }
+    }
+    let http3 = |pool: &Name| quics.get(pool).map(Quic::asker);
+    let pools = Pools::new(&config, &tls, before.map(|before| &before.pools), http3).await?;
     let mut backends = HashMap::new();
     for pool in &config.pools {
       let Some(dial) = pools.get(&pool.name).map(|pool| pool.dial()) else {
         continue;
       };
-      let known = before
-        .and_then(|before| before.backends.get(&pool.name))
-        .filter(|backends| backends.fits(dial));
-      let backend = known.map_or_else(|| Backends::new(dial.clone()), Clone::clone);
+      let known = known(&pool.name).filter(|backend| backend.fits(dial));
+      let backend = known.map_or_else(
+        || Backend::new(dial.clone(), quics.get(&pool.name).cloned()),
+        Clone::clone,
+      );
       backends.insert(pool.name.clone(), backend);
     }
     let servers = config.virtual_servers.iter().map(|server| &server.name);
@@ -235,7 +245,7 @@ impl Snapshot {
       .map(|(_, content)| content.clone())
   }
 
-  pub fn backends(&self, pool: &Name) -> Option<&Backends<Body>> {
+  pub fn backend(&self, pool: &Name) -> Option<&Backend> {
     self.backends.get(pool)
   }
 

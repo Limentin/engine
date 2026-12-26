@@ -9,13 +9,14 @@ use h3::error::Code;
 use h3::ext::Protocol;
 use h3::server::{RequestResolver, RequestStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
-use http_body_util::BodyExt;
+use http_body_util::{BodyExt, Empty};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
-use crate::body::{Body, Incoming};
+use crate::body::{Body, Incoming, Source};
 use crate::connection::Connection;
 use crate::reply;
+use crate::session::{Offer, Sessions};
 use crate::transport::{Desk, Fresh, Sender, Transport};
 
 /// The largest head of a request, in bytes.
@@ -66,10 +67,14 @@ impl Connection {
     F: Future<Output = Response<Body>> + Send + 'static,
   {
     let desk = Desk::default();
-    let transport = Transport::new(self.quic.clone(), desk.clone());
+    let has_sessions = self.webtransport;
+    let sessions = has_sessions.then(|| Sessions::new(self.quic.clone()));
+    let transport = Transport::new(self.quic.clone(), desk.clone(), sessions.clone());
     let mut builder = h3::server::builder();
     builder
       .max_field_section_size(LARGEST_HEAD)
+      .enable_extended_connect(true)
+      .enable_datagram(has_sessions)
       .send_grease(false);
     let Ok(mut http) = builder.build::<_, Bytes>(transport).await else {
       return;
@@ -100,6 +105,7 @@ impl Connection {
           let one = One {
             limits,
             connection: self.clone(),
+            sessions: sessions.clone(),
             answer: Arc::clone(&answer),
           };
           requests.spawn(one.run(resolver, fresh));
@@ -136,10 +142,15 @@ impl Connection {
   }
 }
 
+/// In the extensions of a request that starts a WebSocket (RFC 9220). Its frames are in the bodies.
+#[derive(Clone, Copy, Debug)]
+pub struct WantsWebSocket;
+
 /// What it takes to answer one request.
 struct One<H> {
   limits: Limits,
   connection: Connection,
+  sessions: Option<Sessions>,
   answer: Arc<H>,
 }
 
@@ -153,6 +164,7 @@ where
       line,
       mut stopped,
       is_early,
+      id,
     } = fresh;
     let resolved = timeout(self.limits.head, resolver.resolve_request()).await;
     let Ok(Ok((mut request, mut stream))) = resolved else {
@@ -160,7 +172,8 @@ where
     };
     line.has_to_finish();
     line.refill();
-    let length = match check(&request) {
+    let protocol = request.extensions_mut().remove::<Protocol>();
+    let length = match check(&request, protocol, self.sessions.is_some()) {
       Ok(length) => length,
       Err(Malformed) => {
         stream.stop_sending(Code::H3_MESSAGE_ERROR);
@@ -190,12 +203,26 @@ where
       }
     }
     let (mut send, receive) = stream.split();
-    let mut body = Incoming::new(receive, line, length);
+    let mut body = Incoming::new(receive, Some(line), length);
     if length.is_none() && !starts_well(&mut body, is_safe, self.limits.head).await {
       return reset(&mut send);
     }
     let method = request.method().clone();
-    let request = request.map(|()| body.boxed_unsync());
+    let mut request = request.map(|()| body.boxed_unsync());
+    if protocol == Some(Protocol::WEBSOCKET) {
+      request.extensions_mut().insert(WantsWebSocket);
+    }
+    if protocol == Some(Protocol::WEB_TRANSPORT)
+      && let Some(sessions) = &self.sessions
+    {
+      let messages = std::mem::replace(request.body_mut(), nothing());
+      let Some((session, messages)) = sessions.open(id, messages, Box::new(())) else {
+        // The client may try again on another connection.
+        return send.stop_stream(Code::H3_REQUEST_REJECTED);
+      };
+      let offer = Offer::new(session, messages);
+      request.extensions_mut().insert(offer);
+    }
     let work = async {
       let response = (self.answer)(request).await;
       reply::send(&mut send, response, &method, self.limits.idle).await
@@ -212,13 +239,17 @@ where
   }
 }
 
+fn nothing() -> Body {
+  Empty::new().map_err(|never| match never {}).boxed_unsync()
+}
+
 fn reset(stream: &mut RequestStream<Sender, Bytes>) {
   stream.stop_stream(Code::H3_MESSAGE_ERROR);
 }
 
 /// Finds out whether a request without a length has a body. For `GET` and the like it waits: they
 /// have none, but the packet that says so may come later.
-async fn starts_well(body: &mut Incoming, is_safe: bool, limit: Duration) -> bool {
+async fn starts_well(body: &mut Incoming<impl Source>, is_safe: bool, limit: Duration) -> bool {
   let start = poll_fn(|context| match body.poll_start(context) {
     Poll::Pending if !is_safe => Poll::Ready(Ok(())),
     other => other,
@@ -228,19 +259,29 @@ async fn starts_well(body: &mut Incoming, is_safe: bool, limit: Duration) -> boo
 
 /// A request that breaks the rules of HTTP/3.
 #[derive(Debug, Eq, PartialEq)]
-struct Malformed;
+pub struct Malformed;
 
 /// Checks what the library doesn't (RFC 9114, sections 4.2 and 4.3), and returns the length of the
 /// body if the client said it.
-fn check(request: &Request<()>) -> Result<Option<u64>, Malformed> {
+fn check(
+  request: &Request<()>,
+  protocol: Option<Protocol>,
+  has_sessions: bool,
+) -> Result<Option<u64>, Malformed> {
   let (uri, headers) = (request.uri(), request.headers());
-  let is_whole = if request.method() == Method::CONNECT {
+  let is_known = match protocol {
+    Some(Protocol::WEBSOCKET) => true,
+    Some(Protocol::WEB_TRANSPORT) => has_sessions,
+    _ => false,
+  };
+  let opens = is_known && request.method() == Method::CONNECT;
+  let is_whole = if request.method() == Method::CONNECT && !opens {
     uri.scheme().is_none() && uri.path_and_query().is_none()
   } else {
     uri.scheme().is_some() && uri.path_and_query().is_some()
   };
-  // Nobody was told that they may use the extended kind of CONNECT.
-  let is_plain = request.extensions().get::<Protocol>().is_none();
+  // Nobody was told that they may use other protocols.
+  let is_plain = protocol.is_none() || opens;
   let forbidden = [
     header::CONNECTION,
     HeaderName::from_static("keep-alive"),
@@ -259,7 +300,7 @@ fn check(request: &Request<()>) -> Result<Option<u64>, Malformed> {
   length(headers)
 }
 
-fn length(headers: &HeaderMap) -> Result<Option<u64>, Malformed> {
+pub fn length(headers: &HeaderMap) -> Result<Option<u64>, Malformed> {
   let mut all = headers.get_all(header::CONTENT_LENGTH).iter();
   let Some(first) = all.next() else {
     return Ok(None);
@@ -300,7 +341,7 @@ mod tests {
   }
 
   fn get(headers: &[(&str, &str)]) -> Result<Option<u64>, Malformed> {
-    check(&request(Method::GET, "https://a.com/", headers))
+    check(&request(Method::GET, "https://a.com/", headers), None, true)
   }
 
   #[test]
@@ -332,13 +373,27 @@ mod tests {
 
   #[test]
   fn only_connect_comes_without_a_path() {
-    let check = |method, uri| check(&request(method, uri, &[]));
+    let check = |method, uri| check(&request(method, uri, &[]), None, true);
     assert_eq!(check(Method::GET, "a.com:1"), Err(Malformed));
     assert_eq!(check(Method::CONNECT, "a.com:1"), Ok(None));
     assert_eq!(check(Method::CONNECT, "https://a.com/"), Err(Malformed));
-    let mut extended = request(Method::GET, "https://a.com/", &[]);
-    extended.extensions_mut().insert(Protocol::WEB_TRANSPORT);
-    assert_eq!(super::check(&extended), Err(Malformed));
+  }
+
+  #[test]
+  fn a_session_needs_permission_and_a_path() {
+    let check = |method, uri, protocol, allowed| {
+      super::check(&request(method, uri, &[]), Some(protocol), allowed)
+    };
+    let (whole, webtransport) = ("https://a.com/", Protocol::WEB_TRANSPORT);
+    assert_eq!(check(Method::CONNECT, whole, webtransport, true), Ok(None));
+    for wrong in [
+      check(Method::CONNECT, whole, webtransport, false),
+      check(Method::CONNECT, "a.com:1", webtransport, true),
+      check(Method::GET, whole, webtransport, true),
+      check(Method::CONNECT, whole, Protocol::CONNECT_UDP, true),
+    ] {
+      assert_eq!(wrong, Err(Malformed));
+    }
   }
 
   #[test]

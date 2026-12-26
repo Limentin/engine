@@ -117,10 +117,11 @@ allowed_external_dependencies = ["bytes", "nix", "quinn-udp", "rustix", "socket2
 name = "limentin-quic"
 path = "crates/quic"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config", "limentin-tls"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls"]
 allowed_external_dependencies = [
   "aws-lc-rs",
   "bytes",
+  "futures-core",
   "h3",
   "http",
   "http-body",

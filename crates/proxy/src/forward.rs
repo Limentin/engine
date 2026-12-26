@@ -2,10 +2,12 @@ use std::any::Any;
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
+use bytes::Bytes;
 use http::request::Parts;
 use http::uri::PathAndQuery;
 use http::{
@@ -19,8 +21,9 @@ use limentin_config::{Route, VirtualServer};
 use limentin_http::{
   Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
   carry_websocket, end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies, limit_idle,
-  remove_connection_headers, set_forwarded_headers, slow_down,
+  remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
 };
+use limentin_quic::Offer;
 use limentin_tls::{Certificate, Identity};
 use limentin_upstream::Taken;
 use tokio::sync::{oneshot, watch};
@@ -29,10 +32,11 @@ use tokio::time::timeout_at;
 use crate::caps;
 use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
-use crate::facts::{Answered, Known};
+use crate::facts::{Answered, End, Known};
 use crate::listen::Held;
 use crate::record::{CAPTURED_BODY, tell_the_end};
 use crate::reply::{Failure, From, Reply, without_body};
+use crate::session::open_session;
 use crate::snapshot::Snapshot;
 use crate::visit::{Next, Visit, address_of_client, join};
 
@@ -106,12 +110,20 @@ pub async fn answer(
 ) -> Response<Body> {
   let grpc = is_grpc(request.headers());
   let upgrade = hyper::upgrade::on(&mut request);
-  let (mut parts, body) = request.into_parts();
-  let websocket = asks_for_websocket(&mut parts).map(|asked| (asked, upgrade));
+  let (mut parts, mut body) = request.into_parts();
+  let websocket = asks_for_websocket(&mut parts).map(|asked| {
+    let client = if parts.version == Version::HTTP_3 {
+      ClientOfWebSocket::Bodies(std::mem::replace(&mut body, full("")))
+    } else {
+      ClientOfWebSocket::Upgrade(upgrade)
+    };
+    (asked, client)
+  });
+  let session = parts.extensions.remove::<Offer>();
   let trusted = &snapshot.config.trusted_proxies;
   let client = resolve(ends.client.ip(), &parts.headers, trusted);
   let mut known = Known::new(Arc::clone(&snapshot), ends, &parts, &client);
-  let (reply, mut known) = match find_server(&snapshot, &mut known, &parts) {
+  let (reply, mut known) = match find_server(&snapshot, &mut known, &parts, session.is_some()) {
     Err(failure) => (failure.into_reply(grpc), known),
     Ok((server, sent_path)) => {
       prepare(&mut parts, &client, &known);
@@ -120,6 +132,7 @@ pub async fn answer(
         route: None,
         sent_path,
         websocket,
+        session,
         deadline: None,
         grpc,
       };
@@ -144,9 +157,16 @@ pub async fn answer(
     reply.response
   };
   if let Some(until) = reply.lives {
-    // The end of a WebSocket is the end of its request.
+    // The end of a WebSocket or a session is the end of its request.
     tokio::spawn(async move {
-      let _ = until.await;
+      if let Ok(over) = until.await {
+        known.end = Some(End {
+          bytes: over.numbers.bytes_to_client.load(Ordering::Relaxed),
+          finished: over.end.is_clean(),
+          body_start: Bytes::new(),
+        });
+        known.session = Some(over);
+      }
       drop(known);
     });
     return response;
@@ -159,9 +179,14 @@ fn find_server<'a>(
   snapshot: &'a Snapshot,
   known: &mut Known,
   parts: &Parts,
+  opens_session: bool,
 ) -> Result<(&'a VirtualServer, String), Failure> {
-  let target =
-    limentin_request::read(parts).map_err(|refusal| Failure::bad_request(refusal.to_string()))?;
+  let target = if opens_session {
+    limentin_request::read_opening(parts)
+  } else {
+    limentin_request::read(parts)
+  };
+  let target = target.map_err(|refusal| Failure::bad_request(refusal.to_string()))?;
   known.host.clone_from(&target.host);
   known.path.clone_from(&target.path);
   known.sent_path = target.path;
@@ -204,7 +229,8 @@ struct Trip<'a> {
   server: &'a VirtualServer,
   route: Option<&'a Route>,
   sent_path: String,
-  websocket: Option<(Asked, OnUpgrade)>,
+  websocket: Option<(Asked, ClientOfWebSocket)>,
+  session: Option<Offer>,
   /// Until when a gRPC client waits.
   deadline: Option<tokio::time::Instant>,
   grpc: bool,
@@ -235,7 +261,7 @@ impl<'a> Trip<'a> {
       client: address_of_client(known.client, known.ends.client),
       local: known.ends.local,
       idle: snapshot.config.limits.idle_timeout,
-      websocket: self.websocket.is_some(),
+      websocket: self.websocket.is_some() || self.session.is_some(),
       trace: traces.map(|_| known.trace().0),
     };
     let mut visit = Visit::new(snapshot, known, parts, body, way);
@@ -341,7 +367,17 @@ impl<'a> Trip<'a> {
       visit.known.to_backend = Some((path.to_string(), visit.parts.headers.clone()));
     }
     let start = Instant::now();
-    let reply = self.send(visit, pool, &path).await;
+    let reply = if let Some(offer) = self.session.take() {
+      let options = route.webtransport.as_ref().ok_or_else(|| {
+        let text = "this route takes no WebTransport sessions";
+        Failure::new(StatusCode::NOT_FOUND, text)
+      })?;
+      let unavailable = &self.server.unavailable;
+      let nobody = Failure::new(unavailable.status, unavailable.text.clone());
+      Box::pin(open_session(visit, pool, &path, &offer, options, nobody)).await
+    } else {
+      self.send(visit, pool, &path).await
+    };
     visit.known.server_time = Some(start.elapsed());
     reply
   }
@@ -366,9 +402,9 @@ impl<'a> Trip<'a> {
       })??,
     };
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
-      && let Some((asked, upgrade)) = self.websocket.take()
+      && let Some((asked, client)) = self.websocket.take()
     {
-      return open_websocket(visit, asked, upgrade, response, taken);
+      return open_websocket(visit, asked, client, response, taken);
     }
     let from = From::of(&taken);
     let set_cookie = taken.set_cookie.clone();
@@ -401,10 +437,18 @@ impl<'a> Trip<'a> {
   }
 }
 
+/// Where the frames of a client come from and go to.
+enum ClientOfWebSocket {
+  /// The rest of its connection or of its HTTP/2 stream.
+  Upgrade(OnUpgrade),
+  /// The body of its HTTP/3 request, and the one of the answer.
+  Bodies(Body),
+}
+
 fn open_websocket(
   visit: &mut Visit<'_>,
   asked: Asked,
-  upgrade: OnUpgrade,
+  client: ClientOfWebSocket,
   mut response: FromBackend,
   taken: Taken,
 ) -> Result<Reply, Failure> {
@@ -416,8 +460,18 @@ fn open_websocket(
   };
   *response.status_mut() = status;
   response.extensions_mut().clear();
+  let mut bodies = None;
+  let mut upgrade = None;
+  match client {
+    ClientOfWebSocket::Upgrade(client) => upgrade = Some(client),
+    ClientOfWebSocket::Bodies(body) => {
+      let (client, body) = tunnel(body);
+      *response.body_mut() = body;
+      bodies = Some(client);
+    }
+  }
   let ends = &visit.known.ends;
-  let (lives, until) = oneshot::channel::<()>();
+  let (lives, until) = oneshot::channel();
   let held = (
     lives,
     Arc::clone(&ends.held),
@@ -426,18 +480,27 @@ fn open_websocket(
   );
   let (idle, have_to_leave) = (visit.way.idle, ends.have_to_leave());
   tokio::spawn(async move {
-    if let Ok((client, backend)) = tokio::try_join!(upgrade, backend) {
-      let (client, backend) = (TokioIo::new(client), TokioIo::new(backend));
-      let (stop, stopping) = watch::channel(false);
-      let leave = async {
-        have_to_leave.await;
-        let _ = stop.send(true);
-        std::future::pending::<()>().await;
+    let (stop, stopping) = watch::channel(false);
+    let leave = async {
+      have_to_leave.await;
+      let _ = stop.send(true);
+      std::future::pending::<()>().await;
+    };
+    let carry = async {
+      let Ok(backend) = backend.await.map(TokioIo::new) else {
+        return;
       };
-      tokio::select! {
-        _ = carry_websocket(client, backend, idle, stopping) => {}
-        () = leave => {}
+      if let Some(client) = bodies {
+        let _ = carry_websocket(client, backend, idle, stopping).await;
+      } else if let Some(upgrade) = upgrade
+        && let Ok(client) = upgrade.await
+      {
+        let _ = carry_websocket(TokioIo::new(client), backend, idle, stopping).await;
       }
+    };
+    tokio::select! {
+      () = carry => {}
+      () = leave => {}
     }
     drop(held);
   });
