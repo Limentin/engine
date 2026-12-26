@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Condition, Moment, Network, Template};
+
+use crate::cache::Caching;
 
 /// What to do with some requests. Rules run in their order, and every one whose condition is true
 /// takes part, until one gives an answer or is the last.
@@ -36,6 +39,8 @@ pub enum Action {
   Pool(Name),
   Timeouts(Timeouts),
   Plugin(Name),
+  /// The answer may come from there, and may be kept there.
+  Cache(Arc<Caching>),
   CopyTo(Copy),
   Fault(Fault),
   /// The headers that the client gets.

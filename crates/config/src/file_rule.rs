@@ -18,6 +18,7 @@ pub struct Rule {
   pub rewrite: Option<String>,
   pub pool: Option<String>,
   pub plugin: Option<OneOrMany>,
+  pub cache: Option<TextOr<Caching>>,
   pub copy_to: Option<TextOr<Copy>>,
   pub fault: Option<Fault>,
   pub answer_headers: Headers,
@@ -115,6 +116,52 @@ pub struct Fetch {
   pub pool: String,
   pub path: String,
   pub status: Option<u16>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Caching {
+  #[serde(rename = "in")]
+  pub cache: String,
+  pub seconds: Option<u32>,
+  pub statuses: BTreeMap<String, u32>,
+  pub ignore_server: bool,
+  pub key: Option<OneOrMany>,
+  pub without_query: Vec<String>,
+  pub without_cookies: bool,
+  pub without_headers: Vec<String>,
+  pub stale_on_error_seconds: Option<u32>,
+  pub stale_while_refresh_seconds: Option<u32>,
+  pub parts_mb: Option<u32>,
+  pub obey_clients: bool,
+  pub tags_header: Option<String>,
+  pub tell_clients: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cache {
+  pub name: String,
+  #[serde(default = "memory")]
+  pub memory_mb: u32,
+  #[serde(default = "largest")]
+  pub largest_mb: u32,
+  pub disk: Option<Disk>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Disk {
+  pub folder: String,
+  pub mb: u32,
+}
+
+fn memory() -> u32 {
+  256
+}
+
+fn largest() -> u32 {
+  16
 }
 
 /// Rules with a name, to use in several places.

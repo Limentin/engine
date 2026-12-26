@@ -125,6 +125,32 @@ servers = ["127.0.0.1:1", "127.0.0.1:2"]
   }
 
   #[tokio::test]
+  async fn a_purge_says_what_it_did_and_needs_a_cache() {
+    let folder = Folder::new("purge");
+    let text = format!("[[caches]]\nname = \"pages\"\n\n{TEXT}");
+    fs::write(folder.file(), text).expect("a file");
+    let admin = start(&folder).await;
+    let socket = folder.socket();
+    let _api = open(admin, &socket).await.expect("an API");
+    for body in [
+      r#"{"all": true}"#,
+      r#"{"address": "http://shop.test/a"}"#,
+      r#"{"prefix": "http://shop.test/"}"#,
+      r#"{"tag": "news"}"#,
+    ] {
+      let purged = ask(&socket, "POST", "/caches/pages/purge", body).await;
+      let purged = purged.expect("a purge");
+      assert!(purged.contains(r#""purged":0"#), "{body}: {purged}");
+      let wrong = ask(&socket, "POST", "/caches/other/purge", body).await;
+      assert!(wrong.expect_err("no such cache").contains("other"));
+    }
+    for body in [r#"{"all": false}"#, "{}", r#"{"everything": true}"#] {
+      let wrong = ask(&socket, "POST", "/caches/pages/purge", body).await;
+      assert!(wrong.is_err(), "{body}");
+    }
+  }
+
+  #[tokio::test]
   async fn two_gateways_never_share_a_socket() {
     let folder = Folder::new("two");
     let socket = folder.socket();

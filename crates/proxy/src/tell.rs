@@ -348,6 +348,43 @@ fn sessions(page: &mut Page, snapshot: &Snapshot) {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn caches(page: &mut Page, snapshot: &Snapshot) {
+  for cache in snapshot.caches() {
+    for (how, count) in cache.counts() {
+      let labels = [
+        ("cache", cache.config.name.as_str()),
+        ("result", how.name()),
+      ];
+      let help = "Requests by where their answer came from.";
+      page.add(
+        "cache_requests_total",
+        "counter",
+        help,
+        &labels,
+        count as f64,
+      );
+    }
+  }
+  type Value = fn(&limentin_cache::Size) -> [f64; 2];
+  let all: [(&str, &str, Value); 2] = [
+    ("cache_entries", "Answers that are kept.", |size| {
+      [size.entries as f64, size.entries_on_disk as f64]
+    }),
+    ("cache_bytes", "What they take.", |size| {
+      [size.bytes as f64, size.bytes_on_disk as f64]
+    }),
+  ];
+  for (name, help, value) in all {
+    for cache in snapshot.caches() {
+      for (place, number) in ["memory", "disk"].into_iter().zip(value(&cache.size())) {
+        let labels = [("cache", cache.config.name.as_str()), ("place", place)];
+        page.add(name, "gauge", help, &labels, number);
+      }
+    }
+  }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
 fn page(gateway: &Gateway) -> String {
   let (snapshot, status) = (gateway.snapshot(), gateway.status());
   let mut page = Page::default();
@@ -413,6 +450,7 @@ fn page(gateway: &Gateway) -> String {
   sessions(&mut page, &snapshot);
   calls(&mut page, &status.webrtc);
   plugins(&mut page, &snapshot);
+  caches(&mut page, &snapshot);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];
     let help = "Requests that it refused, or would have refused.";

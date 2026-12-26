@@ -1,6 +1,7 @@
 //! The config: its file format, and the checks that turn it into something the gateway can trust.
 //! A [`Config`] that exists is valid.
 
+mod cache;
 mod check;
 mod check_health;
 mod check_observe;
@@ -11,6 +12,7 @@ mod check_stream;
 mod check_webrtc;
 mod file;
 mod file_rule;
+mod files;
 mod observe;
 mod plugin;
 mod rule;
@@ -19,13 +21,16 @@ mod webrtc;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
+pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
+pub use files::Files;
 pub use limentin_expression::{Condition, Field, Moment, Network, Template};
 pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
@@ -89,6 +94,7 @@ pub struct Config {
   pub counters: Vec<Counter>,
   pub limiters: Vec<Limiter>,
   pub plugins: Vec<Plugin>,
+  pub caches: Vec<Cache>,
   pub access_logs: Vec<AccessLog>,
   /// Where Prometheus finds the metrics.
   pub metrics: Option<SocketAddr>,
@@ -276,8 +282,10 @@ pub struct Route {
   pub path: String,
   /// Only this path, and nothing below it. Such a path may end with a slash.
   pub exact: bool,
-  /// Without it, its rules always give the answer.
+  /// Without it and `files`, its rules always give the answer.
   pub pool: Option<Name>,
+  /// Comes first. The pool gets what isn't there.
+  pub files: Option<Arc<Files>>,
   pub rules: Vec<Rule>,
   /// The backend gets the path without `path` in front.
   pub strip_prefix: bool,

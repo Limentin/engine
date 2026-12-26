@@ -1,0 +1,14 @@
+[[caches]]
+name = "main"
+
+[[virtual_servers]]
+name = "tests"
+listen = "127.0.0.1:18473"
+rules = [{ cache = "main" }]
+routes = [{ path = "/", pool = "tests" }]
+
+[[pools]]
+name = "tests"
+servers = ["127.0.0.1:18474"]
+# The tests let the server hang up on purpose.
+passive = { failures = 1000000, pause_seconds = 1 }

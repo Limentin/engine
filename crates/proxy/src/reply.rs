@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 use crate::session::Over;
 
 /// Why the gateway answers itself.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Failure {
   pub status: StatusCode,
   pub text: String,
@@ -57,7 +57,8 @@ pub struct Reply {
 
 /// The server that answered.
 pub struct From {
-  pub server: String,
+  /// Nothing if the answer comes from the cache.
+  pub server: Option<String>,
   /// What it may call itself: `host:port` of the config, and its address.
   pub names: Vec<String>,
 }
@@ -67,7 +68,7 @@ impl From {
     let server = taken.server();
     let port = server.address.port();
     Self {
-      server: taken.label().to_owned(),
+      server: Some(taken.label().to_owned()),
       names: vec![
         format!("{}:{port}", server.host),
         server.address.to_string(),
@@ -79,17 +80,20 @@ impl From {
 impl Reply {
   /// Takes off what was only between us and the backend.
   pub fn from_backend(response: Response<Body>, from: From) -> Self {
-    let (mut parts, body) = response.into_parts();
-    remove_connection_headers(&mut parts.headers);
-    parts.version = Version::HTTP_11;
-    parts.extensions.clear();
     Self {
-      status: parts.status,
-      response: Response::from_parts(parts, body),
+      status: response.status(),
+      response: Self::clean(response),
       from: Some(from),
       switched: false,
       lives: None,
     }
+  }
+
+  pub fn clean(mut response: Response<Body>) -> Response<Body> {
+    remove_connection_headers(response.headers_mut());
+    *response.version_mut() = Version::HTTP_11;
+    response.extensions_mut().clear();
+    response
   }
 
   /// An answer of the gateway itself.

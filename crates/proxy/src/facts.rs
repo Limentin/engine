@@ -49,6 +49,8 @@ pub struct Known {
   pub json: Option<Value>,
   pub answer: Option<Answered>,
   pub server_time: Option<Duration>,
+  /// What a cache did for it.
+  pub cache: Option<&'static str>,
   pub end: Option<End>,
   /// Of a `WebTransport` session.
   pub session: Option<Over>,
@@ -112,6 +114,7 @@ impl Known {
       json: None,
       answer: None,
       server_time: None,
+      cache: None,
       end: None,
       session: None,
       body_start: None,
@@ -206,6 +209,7 @@ impl Facts for Known {
       Field::TraceId => Cow::Owned(format!("{:032x}", self.trace().0.trace)),
       Field::Visitor => Cow::Borrowed(self.visitor.as_deref()?),
       Field::PrivateLink => Cow::Borrowed(self.ends.private_link.as_deref()?),
+      Field::Cache => Cow::Borrowed(self.cache?),
       Field::ServerTime => Cow::Owned(milliseconds(self.server_time?)),
       Field::Duration => Cow::Owned(milliseconds(self.started.elapsed())),
       Field::BytesSent => Cow::Owned(self.end.as_ref()?.bytes.to_string()),

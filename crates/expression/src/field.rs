@@ -71,6 +71,8 @@ pub enum Field {
   AnswerHeader(String),
   /// The address of the server that answered.
   Server,
+  /// What a cache did: `hit`, `miss` and so on.
+  Cache,
   /// Milliseconds until its answer began.
   ServerTime,
   /// Milliseconds until the client had everything.
@@ -127,7 +129,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 48] = [
+const PLAIN: [(&str, Field); 49] = [
   ("random", Field::Random),
   ("method", Field::Method),
   ("host", Field::Host),
@@ -138,6 +140,7 @@ const PLAIN: [(&str, Field); 48] = [
   ("trace_id", Field::TraceId),
   ("visitor", Field::Visitor),
   ("private_link", Field::PrivateLink),
+  ("cache", Field::Cache),
   ("server_ms", Field::ServerTime),
   ("duration_ms", Field::Duration),
   ("bytes_sent", Field::BytesSent),
@@ -291,7 +294,9 @@ impl Field {
   #[must_use]
   pub fn moment(&self) -> Moment {
     match self {
-      Self::Status | Self::AnswerHeader(_) | Self::Server | Self::ServerTime => Moment::Answer,
+      Self::Status | Self::AnswerHeader(_) | Self::Server | Self::Cache | Self::ServerTime => {
+        Moment::Answer
+      }
       Self::Duration
       | Self::BytesSent
       | Self::BytesReceived

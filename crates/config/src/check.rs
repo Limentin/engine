@@ -9,6 +9,7 @@ use http::{HeaderName, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Field, Template};
 
+use crate::cache::{Cache, check_cache};
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
 use crate::check_plugin::check_plugin;
@@ -20,6 +21,7 @@ use crate::check_stream::{
   check_interfaces, check_neighbours, check_pools, check_start, check_stream,
 };
 use crate::check_webrtc::check_webrtc;
+use crate::files::check_files;
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
   Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
@@ -79,6 +81,7 @@ pub fn check(file: file::File) -> Result<Config> {
       counters: file.counters,
       limiters: file.limiters,
       plugins: file.plugins,
+      caches: file.caches,
       signers: file.plugin_signers.iter().map(PathBuf::from).collect(),
     },
   )?;
@@ -89,6 +92,7 @@ pub fn check(file: file::File) -> Result<Config> {
     counters,
     limiters,
     plugins,
+    caches,
   } = names;
 
   let mut names = HashSet::new();
@@ -252,6 +256,7 @@ pub fn check(file: file::File) -> Result<Config> {
     counters,
     limiters,
     plugins,
+    caches,
     admin_socket: file.admin.socket.map(PathBuf::from),
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
@@ -264,6 +269,7 @@ struct Named {
   counters: Vec<Counter>,
   limiters: Vec<Limiter>,
   plugins: Vec<Plugin>,
+  caches: Vec<Cache>,
 }
 
 /// What of the file has a name that rules use.
@@ -274,6 +280,7 @@ struct Parts {
   counters: Vec<file_rule::Counter>,
   limiters: Vec<file_rule::Limiter>,
   plugins: Vec<file_rule::Plugin>,
+  caches: Vec<file_rule::Cache>,
   signers: Vec<PathBuf>,
 }
 
@@ -286,6 +293,7 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     counters,
     limiters,
     plugins,
+    caches,
     signers,
   } = parts;
   let mut names = Names {
@@ -340,6 +348,22 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     let new = names.plugins.insert(plugin.name.clone());
     once("plugins", new, &plugin.name)?;
   }
+  let caches: Vec<Cache> = caches.into_iter().map(check_cache).collect::<Result<_>>()?;
+  for cache in &caches {
+    let new = names.caches.insert(cache.name.clone());
+    once("caches", new, &cache.name)?;
+    names.largest.insert(cache.name.clone(), cache.largest);
+  }
+  let folders = caches.iter().filter_map(|cache| cache.disk.as_ref());
+  let mut seen = HashSet::new();
+  for disk in folders {
+    if !seen.insert(&disk.folder) {
+      return wrong(format!(
+        "two caches use the folder {}",
+        disk.folder.display()
+      ));
+    }
+  }
   for policy in policies {
     let name = check_name("policy", &policy.name)?;
     let new = names.policies.iter().all(|(other, _)| *other != name);
@@ -388,6 +412,7 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     counters,
     limiters,
     plugins,
+    caches,
   })
 }
 
@@ -1175,9 +1200,11 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
           )
         })
     };
-    if pool.is_none() && !rules.iter().any(answers) {
+    let files = route.files.map(|files| check_files(&place, files));
+    let files = files.transpose()?;
+    if pool.is_none() && files.is_none() && !rules.iter().any(answers) {
       return wrong(format!(
-        "{place}: it needs a pool, or a rule without a condition that gives the answer"
+        "{place}: it needs a pool, files, or a rule without a condition that gives the answer"
       ));
     }
     routes.push(Route {
@@ -1185,6 +1212,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       path,
       exact: route.exact,
       pool,
+      files,
       strip_prefix: route.strip_prefix,
       idle: route
         .idle_seconds

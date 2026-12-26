@@ -46,7 +46,7 @@ name = "limentin-request"
 path = "crates/request"
 layer = "foundation"
 allowed_internal_dependencies = []
-allowed_external_dependencies = ["http"]
+allowed_external_dependencies = ["http", "httpdate"]
 
 [[packages]]
 name = "limentin-rules"
@@ -104,6 +104,42 @@ allowed_external_dependencies = [
   "socket2",
   "tokio",
   "tokio-rustls",
+]
+
+[[packages]]
+name = "limentin-files"
+path = "crates/files"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-request"]
+allowed_external_dependencies = [
+  "bytes",
+  "cap-std",
+  "http",
+  "http-body",
+  "http-body-util",
+  "httpdate",
+  "mime_guess",
+  "serde_json",
+  "tokio",
+]
+
+[[packages]]
+name = "limentin-cache"
+path = "crates/cache"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-request"]
+allowed_external_dependencies = [
+  "bytes",
+  "crc32fast",
+  "fastrand",
+  "http",
+  "http-body",
+  "http-body-util",
+  "httpdate",
+  "lru",
+  "serde",
+  "serde_json",
+  "tokio",
 ]
 
 [[packages]]
@@ -210,9 +246,11 @@ allowed_internal_dependencies = [
   "limentin-acme",
   "limentin-authority",
   "limentin-base",
+  "limentin-cache",
   "limentin-client",
   "limentin-config",
   "limentin-expression",
+  "limentin-files",
   "limentin-http",
   "limentin-limits",
   "limentin-observe",

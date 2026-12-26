@@ -1,6 +1,7 @@
 //! The request path: from a client connection, through the config, to a backend and back.
 
 mod backend;
+mod cached;
 mod calls;
 mod caps;
 mod content;
@@ -17,6 +18,7 @@ mod quic;
 mod record;
 mod relay;
 mod reply;
+mod serve;
 mod session;
 mod snapshot;
 mod talk;
@@ -28,4 +30,5 @@ mod webrtc;
 
 pub use explain::Question;
 pub use gateway::{CertificateStatus, Gateway, Status, TlsStatus, VirtualServerStatus};
+pub use limentin_cache::{CacheStatus, Purge, address as address_in_cache};
 pub use webrtc::{CallStatus, StreamStatus, Sum, WebRtcStatus};

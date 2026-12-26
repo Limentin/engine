@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use limentin_proxy::{Status, Sum, WebRtcStatus};
+use limentin_proxy::{CacheStatus, Status, Sum, WebRtcStatus};
 
 pub fn text(status: &Status, version: u64) -> String {
   let mut out = format!("config {version}\n");
@@ -89,6 +89,7 @@ pub fn text(status: &Status, version: u64) -> String {
   }
 
   calls(&mut out, &status.webrtc);
+  caches(&mut out, &status.caches);
 
   let mut rows = vec![
     [
@@ -116,6 +117,41 @@ pub fn text(status: &Status, version: u64) -> String {
   out.push('\n');
   table(&mut out, &rows);
   out
+}
+
+fn caches(out: &mut String, all: &[CacheStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = [
+    "CACHE",
+    "ANSWERS",
+    "MB",
+    "ON DISK",
+    "MB",
+    "REQUESTS",
+    "FROM CACHE",
+  ];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  let megabytes = |bytes: u64| (bytes / 1024 / 1024).to_string();
+  for one in all {
+    let requests: u64 = one.requests.values().sum();
+    let sent = ["miss", "expired", "pass"]
+      .iter()
+      .filter_map(|how| one.requests.get(how));
+    let kept = requests - sent.sum::<u64>();
+    rows.push(vec![
+      one.name.clone(),
+      one.size.entries.to_string(),
+      megabytes(one.size.bytes),
+      one.size.entries_on_disk.to_string(),
+      megabytes(one.size.bytes_on_disk),
+      requests.to_string(),
+      format!("{}%", kept * 100 / requests.max(1)),
+    ]);
+  }
+  out.push('\n');
+  table(out, &rows);
 }
 
 fn calls(out: &mut String, all: &[WebRtcStatus]) {

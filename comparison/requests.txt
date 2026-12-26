@@ -226,3 +226,66 @@ Connection: Upgrade
 Upgrade: websocket
 Sec-WebSocket-Version: 13
 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+
+# Files from disk.
+GET /site/
+
+GET /site/notes.txt
+
+HEAD /site/notes.txt
+
+GET /site/%6eotes.txt?a=b
+
+GET /site/notes.txt
+Range: bytes=2-5
+
+GET /site/notes.txt
+Range: bytes=-3
+
+GET /site/notes.txt
+Range: bytes=99-
+
+GET /site/notes.txt
+If-Modified-Since: Tue, 14 Nov 2023 22:13:20 GMT
+
+GET /site/notes.txt
+If-Modified-Since: Tue, 14 Nov 2023 22:13:19 GMT
+
+GET /site/notes.txt
+If-None-Match: "x", *
+
+GET /site/notes.txt
+If-Unmodified-Since: Tue, 14 Nov 2023 22:13:19 GMT
+
+GET /site/app.css
+
+GET /site/app.css
+Accept-Encoding: gzip
+
+GET /site/none.txt
+
+GET /site/notes.txt/
+
+GET /site/empty
+
+GET /site/empty/
+
+GET /site/..%2fpasswords
+
+POST /site/notes.txt
+body: a=b
+
+# The second one comes from the cache.
+GET /kept/a
+
+GET /kept/a
+
+GET /kept/a
+Range: bytes=2-5
+
+HEAD /kept/a
+
+GET /kept/a
+User-Agent: Googlebot
+
+GET /kept/status/404

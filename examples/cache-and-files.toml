@@ -1,0 +1,53 @@
+# A website from disk, with a cache in front of an application.
+
+[[caches]]
+name = "pages"
+memory_mb = 256                # the usual size. What nobody asked for the longest time goes first
+largest_mb = 16                # longer answers go through without being kept
+# What is on disk is still there after a restart.
+disk = { folder = "/var/cache/limentin/pages", mb = 10000 }
+
+[[virtual_servers]]
+name = "web"
+listen = "127.0.0.1:18473"
+compression = {}
+rules = [
+  # The name is enough. Then the server says in `Cache-Control` what is kept, and for how long.
+  { when = "path starts_with '/static/'", cache = "pages" },
+  # Everything that a cache can do:
+  { when = "path starts_with '/news'", cache = { in = "pages",
+    seconds = 60,                                 # for pages whose server says nothing
+    statuses = { 404 = 10, 500-599 = 1 },         # the same for other statuses
+    ignore_server = false,                        # true: these times count more than the server's
+    key = ["${cookie.language}"],                 # keeps one answer for each value
+    without_query = ["utm_*", "fbclid"],          # they change nothing, and the server never gets them
+    without_cookies = false,                      # true: the server gets no cookies here
+    without_headers = [],                         # neither these headers
+    stale_on_error_seconds = 3600,                # old pages when the server fails
+    stale_while_refresh_seconds = 10,             # nobody waits while a new one comes
+    obey_clients = false,                         # true: a client can ask for a new one
+    tags_header = "Cache-Tag",                    # where the server names tags, for purges
+    tell_clients = true,                          # in the header `Cache-Status`
+  } },
+  { when = "path starts_with '/videos/'", cache = { in = "pages", parts_mb = 4 } },
+  { answer_headers = { set = { X-Cache = "${cache}" } } },
+]
+routes = [
+  # What is not in the folder comes from the application.
+  { path = "/", pool = "app", files = "/var/www/site" },
+  # A web app whose addresses all lead to the same page.
+  { path = "/app", strip_prefix = true, files = { folder = "/var/www/app", fallback = "/index.html",
+    packed = ["br", "gzip"],                      # app.js.br next to app.js, for clients that can
+    index = ["index.html"],
+    charset = "utf-8",
+    types = { glb = "model/gltf-binary" },        # by the end of the name
+  } },
+  { path = "/downloads", strip_prefix = true, files = { folder = "/srv/downloads",
+    listing = true,                               # shows what is in folders without an index
+    hidden = false,                               # true: also files such as .env
+  } },
+]
+
+[[pools]]
+name = "app"
+servers = ["127.0.0.1:18474"]

@@ -152,7 +152,7 @@ pub async fn answer(
     } else {
       reply.response.headers().clone()
     },
-    server: reply.from.as_ref().map(|from| from.server.clone()),
+    server: reply.from.as_ref().and_then(|from| from.server.clone()),
   });
   let has_no_body = known.method == Method::HEAD || matches!(status.as_u16(), 204 | 304);
   let response = if reply.from.is_none() && !reply.switched && has_no_body {
@@ -365,6 +365,13 @@ impl<'a> Trip<'a> {
     } else {
       join(&self.sent_path, query)?
     };
+    let is_stripped = route.strip_prefix && !visit.is_rewritten && !was_rewritten;
+    if let Some(files) = route.files.as_ref().filter(|_| visit.pool.is_none())
+      && let Some(reply) =
+        Box::pin(visit.serve(files, &path, route.pool.is_some(), is_stripped)).await?
+    {
+      return Ok(reply);
+    }
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
     if let Some(name) = &route.webrtc {
       self.door = Some(snapshot.doors.get(name).ok_or_else(nothing)?);
@@ -395,11 +402,32 @@ impl<'a> Trip<'a> {
       let unavailable = &self.server.unavailable;
       let nobody = Failure::new(unavailable.status, unavailable.text.clone());
       Box::pin(calls::send(visit, pool, &path, door, nobody)).await
+    } else if visit.caching.is_some() && !self.grpc && self.websocket.is_none() {
+      Box::pin(self.send_cached(visit, pool, &path)).await
     } else {
       self.send(visit, pool, &path).await
     };
     visit.known.server_time = Some(start.elapsed());
     reply
+  }
+
+  async fn send_cached(
+    &mut self,
+    visit: &mut Visit<'a>,
+    pool: &Name,
+    path: &PathAndQuery,
+  ) -> Result<Reply, Failure> {
+    let Some(plan) = visit.plan() else {
+      return self.send(visit, pool, path).await;
+    };
+    let unavailable = &self.server.unavailable;
+    let nobody = Failure::new(unavailable.status, unavailable.text.clone());
+    if let Some(reply) = visit.ask_cache(&plan, pool, path, nobody).await? {
+      return Ok(reply);
+    }
+    let mut reply = self.send(visit, pool, path).await?;
+    visit.passed(&plan, &mut reply);
+    Ok(reply)
   }
 
   async fn send(

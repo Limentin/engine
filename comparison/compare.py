@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -33,7 +34,19 @@ OWN = {"date", "server", "connection", "keep-alive", "content-length", "transfer
 SEEN = ("host", "x-real-ip", "x-forwarded-proto", "x-device", "x-office", "x-user", "x-secret",
         "authorization", "cookie", "content-type", "range", "if-none-match", "user-agent")
 
+# What ours may say in addition.
+MORE = {"accept-ranges", "age", "allow"}
+
+HIDES = "ours doesn't tell that there is a folder which it doesn't show"
 WANTED = {
+    "GET /site/empty": HIDES,
+    "GET /site/empty/": HIDES,
+    "GET /site/..%2fpasswords": "a path that some backends read as the way out is refused",
+    "GET /site/notes.txt [Range: bytes=99-]": "ours also says how new the file is",
+    "GET /site/notes.txt [If-Unmodified-Since: Tue, 14 Nov 2023 22:13:19 GMT]": "the same",
+    "GET /kept/a [Range: bytes=2-5]": "ours also has parts of answers whose backend doesn't offer them",
+    "GET /kept/a [User-Agent: Googlebot]": "a header that rules set for the backend is part of the key. "
+    "NGINX gives everybody the page that was made for the first one",
     "GET /a//b/./c/../d": "a path with . or .. in it is refused, because backends read it in "
     "different ways. No browser sends one",
     "GET / [Host: SHOP.test]": "the backend gets the host as the client wrote it",
@@ -217,6 +230,8 @@ def differences(nginx: dict, ours: dict) -> list[str]:
         found.append(f"body {nginx['body'][:300]!r}\n         ours {ours['body'][:300]!r}")
     before = [tuple(one) for one in nginx.get("headers", [])]
     after = [tuple(one) for one in ours.get("headers", [])]
+    names = {name for name, _ in before}
+    after = [one for one in after if one[0] not in MORE - names]
     if own_page or nginx["status"] == 301:
         before = [one for one in before if one[0] != "content-type"]
         after = [one for one in after if one[0] != "content-type"]
@@ -225,6 +240,17 @@ def differences(nginx: dict, ours: dict) -> list[str]:
         new = [": ".join(one) for one in after if one not in before]
         found.append(f"headers only NGINX {gone}, only ours {new}")
     return found
+
+
+def write_site(folder: Path) -> None:
+    """Files that always have the same time, so that their marks are the same too."""
+    site = folder / "site"
+    (site / "empty").mkdir(parents=True)
+    files = {"index.html": b"<p>home", "notes.txt": b"0123456789", "app.css": b"a {}" * 100}
+    files["app.css.gz"] = gzip.compress(files["app.css"], mtime=0)
+    for name, content in files.items():
+        (site / name).write_bytes(content)
+        os.utime(site / name, (1_700_000_000, 1_700_000_000))
 
 
 def main() -> None:
@@ -240,6 +266,7 @@ def main() -> None:
         folder = Path(name)
         # The workers of NGINX run as another user when root starts it.
         folder.chmod(0o755)
+        write_site(folder)
         (folder / "passwords").write_text(PASSWORDS)
         if options.record:
             if not shutil.which("nginx"):

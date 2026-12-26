@@ -1,10 +1,16 @@
 //! What a request asks for, read strictly and only once. Every protocol ends up here, so the rules
 //! and the backend never see two different readings of the same request.
 
+mod condition;
+mod range;
+
 use std::fmt;
 
 use http::request::Parts;
 use http::{Method, header};
+
+pub use condition::{Verdict, check, is_same_for_range, read_date};
+pub use range::{Piece, Ranges, content_range, fit_to_request, read_content_range, read_ranges};
 
 /// Where a request wants to go.
 #[derive(Debug, Eq, PartialEq)]

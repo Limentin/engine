@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,6 +6,7 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Condition, Field, Moment, Template};
 
+use crate::cache::check_caching;
 use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::file::TextOr;
 use crate::{
@@ -35,6 +36,9 @@ pub struct Names {
   pub counters: HashSet<Name>,
   pub limiters: HashSet<Name>,
   pub plugins: HashSet<Name>,
+  pub caches: HashSet<Name>,
+  /// The most that an answer in a cache can have, in bytes.
+  pub largest: HashMap<Name, u64>,
   pub policies: Vec<(Name, Vec<Rule>)>,
   /// The tables, splits, counters and limiters whose key only a request has. For a connection it
   /// would be empty, and an empty key is one without a limit.
@@ -211,6 +215,9 @@ impl Names {
         &name,
         &self.plugins,
       )?));
+    }
+    if let Some(cache) = rule.cache {
+      actions.push(Action::Cache(check_caching(self, place, cache)?));
     }
     if let Some(copy) = rule.copy_to {
       let (pool, percent) = match copy {
@@ -401,6 +408,7 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     | Action::Pool(_)
     | Action::Timeouts(_)
     | Action::CopyTo(_)
+    | Action::Cache(_)
     | Action::Refuse
     | Action::Fault(_) => (Moment::Request, None),
     Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
@@ -435,7 +443,7 @@ pub fn known(place: &str, what: &str, name: &str, names: &HashSet<Name>) -> Resu
   wrong(format!("{place}: there is no {what} named {name}"))
 }
 
-fn header(place: &str, name: &str) -> Result<HeaderName> {
+pub fn header(place: &str, name: &str) -> Result<HeaderName> {
   let Ok(name) = name.parse::<HeaderName>() else {
     return wrong(format!("{place}: {name:?} can't be the name of a header"));
   };

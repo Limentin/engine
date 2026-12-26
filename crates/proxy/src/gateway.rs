@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
+use limentin_cache::{CacheStatus, Purge};
 use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::Endpoint;
 use limentin_upstream::PoolStatus;
@@ -63,6 +64,7 @@ pub struct Status {
   pub tls: Vec<TlsStatus>,
   pub virtual_servers: Vec<VirtualServerStatus>,
   pub pools: Vec<PoolStatus>,
+  pub caches: Vec<CacheStatus>,
   /// Addresses for calls.
   pub webrtc: Vec<WebRtcStatus>,
 }
@@ -491,6 +493,20 @@ impl Gateway {
     change.await.map_err(|error| error.to_string())?
   }
 
+  /// Throws answers out of a cache and returns how many.
+  ///
+  /// # Errors
+  /// When there is no such cache.
+  pub async fn purge(&self, cache: &str, purge: Purge) -> Result<usize, String> {
+    let snapshot = self.snapshot();
+    let mut caches = snapshot.caches();
+    let found = caches.find(|one| one.config.name.as_str() == cache);
+    let found = Arc::clone(found.ok_or_else(|| format!("there is no cache named {cache}"))?);
+    // It may look at a million answers.
+    let count = spawn_blocking(move || found.purge(&purge)).await;
+    count.map_err(|error| error.to_string())
+  }
+
   /// Closes every address and lets open requests finish, for as long as the config allows.
   pub async fn stop(&self) {
     let limit = self.snapshot().config.limits.shutdown_timeout;
@@ -609,6 +625,7 @@ impl Gateway {
       .chain(streams)
       .collect();
     Status {
+      caches: snapshot.caches().map(|cache| cache.status()).collect(),
       webrtc: snapshot.doors.status(),
       certificates: certificates.collect(),
       tls: tls.collect(),

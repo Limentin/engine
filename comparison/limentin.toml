@@ -21,6 +21,9 @@ requests = 1
 seconds = 60
 burst = 2
 
+[[caches]]
+name = "kept"
+
 [[policies]]
 name = "for-backends"
 rules = [
@@ -134,6 +137,16 @@ rules = [{ answer = { status = 404 } }]
 path = "/plain"
 pool = "app"
 compression = false
+
+[[virtual_servers.routes]]
+path = "/site"
+strip_prefix = true
+files = { folder = "{folder}/site", packed = ["gzip"], charset = "" }
+
+[[virtual_servers.routes]]
+path = "/kept"
+pool = "app"
+rules = [{ cache = { in = "kept", seconds = 60 } }]
 
 [[pools]]
 name = "app"

@@ -10,7 +10,8 @@ use http_body::Body as _;
 use http_body_util::BodyExt;
 use limentin_base::{Name, QuietLog};
 use limentin_config::{
-  Action, Answer, AnswerBody, Ask, Fault, HeaderChange, Moment, Password, Rule, Share, Template,
+  Action, Answer, AnswerBody, Ask, Caching, Fault, HeaderChange, Moment, Password, Rule, Share,
+  Template,
 };
 use limentin_expression::Found;
 use limentin_http::{Body, TooLong, full, limit_idle, limit_size, read_ahead};
@@ -51,6 +52,9 @@ pub struct Visit<'a> {
   pub is_rewritten: bool,
   /// Until when an answer has to begin.
   pub answer_until: Option<tokio::time::Instant>,
+  /// The headers before the first rule, if a cache may have to know what changed.
+  pub before: Option<HeaderMap>,
+  pub caching: Option<&'a Arc<Caching>>,
   copies: Vec<&'a Name>,
   /// What to do with the answer, and what the condition had found.
   for_answer: Vec<(&'a Action, Found)>,
@@ -81,7 +85,10 @@ impl<'a> Visit<'a> {
     body: Body,
     way: Way,
   ) -> Self {
+    let has_caches = !snapshot.config.caches.is_empty();
     Self {
+      before: has_caches.then(|| parts.headers.clone()),
+      caching: None,
       snapshot,
       known,
       parts,
@@ -217,6 +224,7 @@ impl<'a> Visit<'a> {
         self.is_rewritten = true;
       }
       Action::Pool(pool) => self.pool = Some(pool),
+      Action::Cache(caching) => self.caching = Some(caching),
       Action::Timeouts(timeouts) => {
         let until = |time| tokio::time::Instant::from_std(self.known.started).checked_add(time);
         self.answer_until = timeouts.answer.and_then(until);
@@ -491,7 +499,7 @@ impl<'a> Visit<'a> {
     self.known.answer = Some(Answered {
       status: reply.status,
       headers: reply.response.headers().clone(),
-      server: reply.from.as_ref().map(|from| from.server.clone()),
+      server: reply.from.as_ref().and_then(|from| from.server.clone()),
     });
     let mut changes = std::mem::take(&mut self.for_answer);
     let mut end = None;

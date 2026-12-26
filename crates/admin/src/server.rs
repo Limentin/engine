@@ -16,6 +16,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::log;
 use limentin_config::Config;
+use limentin_proxy::{Purge, address_in_cache};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
@@ -131,6 +132,16 @@ struct NewServer {
   change: serde_json::Map<String, Value>,
 }
 
+/// What to throw out of a cache.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum What {
+  All(bool),
+  Address(String),
+  Prefix(String),
+  Tag(String),
+}
+
 async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
   let (parts, body) = request.into_parts();
   let expected = expected_version(&parts.headers)?;
@@ -236,6 +247,20 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
         change.map_err(|error| refused(&error))?;
       }
       Ok(as_json(&json!({ "changed": true })))
+    }
+    (Method::POST, ["caches", cache, "purge"]) => {
+      let what: What = from_json(&body().await?)?;
+      let purge = match what {
+        What::All(true) => Purge::All,
+        What::All(false) => return Err(bad("all can only be true")),
+        What::Address(address) => Purge::Address(address_in_cache(&address, &[])),
+        What::Prefix(prefix) => Purge::Prefix(prefix),
+        What::Tag(tag) => Purge::Tag(tag),
+      };
+      let purged = admin.gateway().purge(cache, purge).await;
+      purged
+        .map(|count| as_json(&json!({ "purged": count })))
+        .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
     (Method::POST, ["explain"]) => {
       let asked = from_json(&body().await?)?;

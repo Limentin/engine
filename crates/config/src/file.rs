@@ -9,7 +9,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::SECRETS;
-use crate::file_rule::{Counter, Limiter, Plugin, Policy, Rule, Split, Table};
+use crate::file_rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +48,8 @@ pub struct File {
   pub limiters: Vec<Limiter>,
   #[serde(default)]
   pub plugins: Vec<Plugin>,
+  #[serde(default)]
+  pub caches: Vec<Cache>,
   /// Public keys. With them, every plugin needs a signature.
   #[serde(default)]
   pub plugin_signers: Vec<String>,
@@ -279,6 +281,7 @@ pub struct Route {
   #[serde(default)]
   pub exact: bool,
   pub pool: Option<String>,
+  pub files: Option<TextOr<FilesTable>>,
   #[serde(default)]
   pub policies: Vec<String>,
   #[serde(default)]
@@ -294,6 +297,48 @@ pub struct Route {
   #[serde(default)]
   pub webtransport: WebTransport,
   pub webrtc: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesTable {
+  pub folder: String,
+  #[serde(default = "index")]
+  pub index: OneOrMany,
+  pub fallback: Option<String>,
+  #[serde(default)]
+  pub packed: Vec<String>,
+  #[serde(default)]
+  pub listing: bool,
+  #[serde(default)]
+  pub hidden: bool,
+  #[serde(default = "utf_8")]
+  pub charset: String,
+  #[serde(default)]
+  pub types: BTreeMap<String, String>,
+}
+
+impl FilesTable {
+  pub fn of(folder: String) -> Self {
+    Self {
+      folder,
+      index: index(),
+      fallback: None,
+      packed: Vec::new(),
+      listing: false,
+      hidden: false,
+      charset: utf_8(),
+      types: BTreeMap::new(),
+    }
+  }
+}
+
+fn index() -> OneOrMany {
+  OneOrMany(vec!["index.html".to_owned()])
+}
+
+fn utf_8() -> String {
+  "utf-8".to_owned()
 }
 
 #[derive(Deserialize)]

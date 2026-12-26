@@ -8,6 +8,7 @@ use bytes::Bytes;
 use limentin_access::Passwords;
 use limentin_base::Name;
 use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream};
+use limentin_files::Folder;
 use limentin_limits::Limiters;
 use limentin_plugin_host::Plugins;
 use limentin_rules::Tables;
@@ -17,6 +18,7 @@ use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 
 use crate::backend::{Backend, Quic};
+use crate::cached::Answers;
 use crate::caps::Counters;
 use crate::record::Observer;
 use crate::webrtc::Doors;
@@ -44,6 +46,8 @@ pub struct Snapshot {
   /// For each address with TLS: turns true once other clients are let in than before, such as after
   /// a certificate was revoked. Then the connections from before have to end.
   outdated: HashMap<SocketAddr, watch::Sender<bool>>,
+  /// They stay too, with all that is in them.
+  caches: HashMap<Name, Arc<Answers>>,
   /// For calls. They stay when the config changes.
   pub doors: Arc<Doors>,
 }
@@ -53,6 +57,7 @@ struct Files {
   tables: Tables,
   passwords: HashMap<PathBuf, Passwords>,
   answers: HashMap<PathBuf, (Option<Stamp>, Bytes)>,
+  folders: HashMap<PathBuf, Arc<Folder>>,
 }
 
 impl Files {
@@ -62,7 +67,13 @@ impl Files {
       tables,
       passwords: HashMap::new(),
       answers: HashMap::new(),
+      folders: HashMap::new(),
     };
+    let routes = config.virtual_servers.iter().flat_map(|one| &one.routes);
+    for path in routes.filter_map(|route| Some(&route.files.as_ref()?.folder)) {
+      let folder = Arc::new(Folder::new(path)?);
+      files.folders.insert(path.clone(), folder);
+    }
     let servers = config.virtual_servers.iter();
     let lists = servers.flat_map(|server| {
       let routes = server.routes.iter().map(|route| &route.rules);
@@ -185,8 +196,16 @@ impl Snapshot {
         .and_then(|before| before.outdated.get(&address).cloned());
       outdated.insert(address, known.unwrap_or_else(|| watch::Sender::new(false)));
     }
+    let caches = config.caches.iter().map(|cache| {
+      let known = before.and_then(|before| before.caches.get(&cache.name));
+      let known = known.filter(|known| known.config == *cache);
+      let cache = known.map_or_else(|| Answers::start(cache.clone()), Arc::clone);
+      (cache.config.name.clone(), cache)
+    });
+    let caches = caches.collect();
     let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
+      caches,
       doors: before
         .map(|before| Arc::clone(&before.doors))
         .unwrap_or_default(),
@@ -258,6 +277,20 @@ impl Snapshot {
 
   pub fn passwords(&self, file: &PathBuf) -> Option<&Passwords> {
     self.files.passwords.get(file)
+  }
+
+  pub fn caches(&self) -> impl Iterator<Item = &Arc<Answers>> {
+    let configs = self.config.caches.iter();
+    configs.filter_map(|config| self.caches.get(&config.name))
+  }
+
+  pub fn cache(&self, name: &Name) -> Option<&Arc<Answers>> {
+    self.caches.get(name)
+  }
+
+  /// A folder that a route serves.
+  pub fn folder(&self, path: &PathBuf) -> Option<Arc<Folder>> {
+    self.files.folders.get(path).cloned()
   }
 
   /// The content of a file that a rule answers with.

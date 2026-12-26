@@ -11,6 +11,9 @@ publish = false
 [workspace.dependencies]
 aws-lc-rs = "1"
 bytes = "1"
+# Opens files below a folder, and never one outside of it, whatever the path or a link says.
+cap-std = "4"
+crc32fast = "1"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
@@ -32,6 +35,8 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 futures-core = "0.3"
 getrandom = "0.4"
 h2 = "0.4"
+lru = { version = "0.19", default-features = false }
+mime_guess = "2"
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
 hmac = "0.13"
 rustls-native-certs = "0.8"
@@ -65,9 +70,11 @@ limentin-acme = { path = "crates/acme" }
 limentin-admin = { path = "crates/admin" }
 limentin-authority = { path = "crates/authority" }
 limentin-base = { path = "crates/base" }
+limentin-cache = { path = "crates/cache" }
 limentin-client = { path = "crates/client" }
 limentin-config = { path = "crates/config" }
 limentin-expression = { path = "crates/expression" }
+limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }
 limentin-observe = { path = "crates/observe" }
@@ -76,7 +83,6 @@ limentin-proxy = { path = "crates/proxy" }
 limentin-quic = { path = "crates/quic" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
-
 limentin-stream = { path = "crates/stream" }
 limentin-tls = { path = "crates/tls" }
 limentin-upstream = { path = "crates/upstream" }

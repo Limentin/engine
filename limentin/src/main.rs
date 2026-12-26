@@ -32,6 +32,7 @@ with a running gateway, by the socket that its config names under [admin]:
        limentin reload <socket>
        limentin server <socket> <pool> <address> enabled|drain|offline
        limentin table <socket> <table> [<key> <value>|<key> --remove]
+       limentin purge <socket> <cache> <address>|<beginning>*|--tag <tag>|--all
        limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
        limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
        limentin history <socket>
@@ -73,6 +74,19 @@ fn main() -> ExitCode {
       let value = Some(*value).filter(|value| *value != "--remove");
       let change = json!({ (*key): value }).to_string();
       ask(socket, Method::PATCH, &format!("/tables/{table}"), &change)
+    }
+    ["purge", socket, cache, what @ ..] if !what.is_empty() => {
+      let what = match what {
+        ["--all"] => Ok(json!({ "all": true })),
+        ["--tag", tag] => Ok(json!({ "tag": tag })),
+        [address] if !address.starts_with('-') => Ok(match address.strip_suffix('*') {
+          Some(prefix) => json!({ "prefix": prefix }),
+          None => json!({ "address": address }),
+        }),
+        _ => Err(USAGE.to_owned()),
+      };
+      let path = format!("/caches/{cache}/purge");
+      what.and_then(|what| ask(socket, Method::POST, &path, &what.to_string()))
     }
     ["explain", socket, question @ ..] => explain(question)
       .and_then(|question| ask(socket, Method::POST, "/explain", &question.to_string())),
