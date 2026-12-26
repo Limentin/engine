@@ -3,7 +3,7 @@
 
 [[virtual_servers]]
 name = "web"
-listen = "127.0.0.1:8080"
+listen = "127.0.0.1:18473"
 # Without `hosts`, it answers for every host. Or: hosts = ["example.com", "*.example.com"]
 routes = [
   { path = "/api-svc", pool = "api", strip_prefix = true },
@@ -12,12 +12,12 @@ routes = [
 
 [[pools]]
 name = "api"
-servers = ["127.0.0.1:9001"]
+servers = ["127.0.0.1:18474"]
 
 # With several servers, they take turns.
 [[pools]]
 name = "ui"
-servers = ["127.0.0.1:9002"]
+servers = ["127.0.0.1:18475"]
 
 # All of these are optional, and these are the values without them.
 [limits]
