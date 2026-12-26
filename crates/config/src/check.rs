@@ -11,6 +11,7 @@ use limentin_expression::{Field, Template};
 
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
+use crate::check_plugin::check_plugin;
 use crate::check_quic::{
   check_http3, check_pool_http3, check_quic, check_sessions, check_webtransport,
 };
@@ -22,9 +23,9 @@ use crate::check_webrtc::check_webrtc;
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
   Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
-  Pool, PoolHttp3, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule,
-  Server, ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener,
-  Unavailable, VirtualServer, file, file_rule,
+  Plugin, PluginKind, Pool, PoolHttp3, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry,
+  Route, Rule, Server, ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion,
+  UdpListener, Unavailable, VirtualServer, file, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -71,11 +72,15 @@ pub fn check(file: file::File) -> Result<Config> {
 
   let names = check_names(
     pool_names,
-    file.policies,
-    file.tables,
-    file.splits,
-    file.counters,
-    file.limiters,
+    Parts {
+      policies: file.policies,
+      tables: file.tables,
+      splits: file.splits,
+      counters: file.counters,
+      limiters: file.limiters,
+      plugins: file.plugins,
+      signers: file.plugin_signers.iter().map(PathBuf::from).collect(),
+    },
   )?;
   let Named {
     names: known,
@@ -83,6 +88,7 @@ pub fn check(file: file::File) -> Result<Config> {
     splits,
     counters,
     limiters,
+    plugins,
   } = names;
 
   let mut names = HashSet::new();
@@ -245,6 +251,7 @@ pub fn check(file: file::File) -> Result<Config> {
     splits,
     counters,
     limiters,
+    plugins,
     admin_socket: file.admin.socket.map(PathBuf::from),
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
@@ -256,17 +263,31 @@ struct Named {
   splits: Vec<Split>,
   counters: Vec<Counter>,
   limiters: Vec<Limiter>,
+  plugins: Vec<Plugin>,
 }
 
-/// Everything that rules can name, each part checked with those before it.
-fn check_names(
-  pools: HashSet<Name>,
+/// What of the file has a name that rules use.
+struct Parts {
   policies: Vec<file_rule::Policy>,
   tables: Vec<file_rule::Table>,
   splits: Vec<file_rule::Split>,
   counters: Vec<file_rule::Counter>,
   limiters: Vec<file_rule::Limiter>,
-) -> Result<Named> {
+  plugins: Vec<file_rule::Plugin>,
+  signers: Vec<PathBuf>,
+}
+
+/// Everything that rules can name, each part checked with those before it.
+fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
+  let Parts {
+    policies,
+    tables,
+    splits,
+    counters,
+    limiters,
+    plugins,
+    signers,
+  } = parts;
   let mut names = Names {
     pools,
     ..Names::default()
@@ -311,6 +332,14 @@ fn check_names(
     let new = names.limiters.insert(limiter.name.clone());
     once("limiters", new, &limiter.name)?;
   }
+  let plugins: Vec<Plugin> = plugins
+    .into_iter()
+    .map(|plugin| check_plugin(plugin, &signers, &names))
+    .collect::<Result<_>>()?;
+  for plugin in &plugins {
+    let new = names.plugins.insert(plugin.name.clone());
+    once("plugins", new, &plugin.name)?;
+  }
   for policy in policies {
     let name = check_name("policy", &policy.name)?;
     let new = names.policies.iter().all(|(other, _)| *other != name);
@@ -342,6 +371,15 @@ fn check_names(
   for limiter in &limiters {
     note("limiter", &limiter.name, &limiter.by);
   }
+  for plugin in &plugins {
+    for (_, fact) in &plugin.facts {
+      note("plugin", &plugin.name, fact);
+    }
+  }
+  // A service is asked about requests and answers, never about bytes.
+  let services = plugins.iter();
+  let services = services.filter(|one| matches!(one.kind, PluginKind::Service(_)));
+  only_http.extend(services.map(|one| ("plugin", one.name.clone())));
   names.only_http = only_http;
   Ok(Named {
     names,
@@ -349,6 +387,7 @@ fn check_names(
     splits,
     counters,
     limiters,
+    plugins,
   })
 }
 

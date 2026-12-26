@@ -32,7 +32,7 @@ name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
 allowed_internal_dependencies = ["limentin-base", "limentin-expression"]
-allowed_external_dependencies = ["http", "serde", "toml"]
+allowed_external_dependencies = ["http", "serde", "serde_json", "toml"]
 
 [[packages]]
 name = "limentin-tls"
@@ -183,6 +183,25 @@ allowed_internal_dependencies = ["limentin-base"]
 allowed_external_dependencies = ["getrandom", "rcgen"]
 
 [[packages]]
+name = "limentin-plugin-host"
+path = "crates/plugin-host"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = [
+  "aws-lc-rs",
+  "base64",
+  "bytes",
+  "http",
+  "http-body",
+  "http-body-util",
+  "serde",
+  "serde_json",
+  "tokio",
+  "wasmtime",
+  "wasmtime-wasi",
+]
+
+[[packages]]
 name = "limentin-proxy"
 path = "crates/proxy"
 layer = "assembly"
@@ -197,6 +216,7 @@ allowed_internal_dependencies = [
   "limentin-http",
   "limentin-limits",
   "limentin-observe",
+  "limentin-plugin-host",
   "limentin-quic",
   "limentin-request",
   "limentin-rules",

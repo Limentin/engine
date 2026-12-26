@@ -34,6 +34,7 @@ pub struct Names {
   pub splits: HashSet<Name>,
   pub counters: HashSet<Name>,
   pub limiters: HashSet<Name>,
+  pub plugins: HashSet<Name>,
   pub policies: Vec<(Name, Vec<Rule>)>,
   /// The tables, splits, counters and limiters whose key only a request has. For a connection it
   /// would be empty, and an empty key is one without a limit.
@@ -110,7 +111,7 @@ impl Names {
       if after_answer && known != Moment::Answer {
         return wrong(format!(
           "{place}: its condition is about the answer, and then it is too late for all but \
-           answer_headers, cookies, fix_redirects, count, redirect, answer and fetch"
+           answer_headers, cookies, fix_redirects, count, plugin, redirect, answer and fetch"
         ));
       }
       let Some(template) = template else { continue };
@@ -202,6 +203,14 @@ impl Names {
         ));
       }
       actions.push(Action::Timeouts(Timeouts { answer, one_try }));
+    }
+    for name in rule.plugin.into_iter().flat_map(|names| names.0) {
+      actions.push(Action::Plugin(known(
+        place,
+        "plugin",
+        &name,
+        &self.plugins,
+      )?));
     }
     if let Some(copy) = rule.copy_to {
       let (pool, percent) = match copy {
@@ -397,7 +406,9 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
     Action::Rewrite(to) => (Moment::Request, Some(to)),
     Action::Header(change) => (Moment::Request, change.value()),
-    Action::Count(_) | Action::FixRedirects | Action::Cookies(_) => (Moment::Answer, None),
+    Action::Count(_) | Action::Plugin(_) | Action::FixRedirects | Action::Cookies(_) => {
+      (Moment::Answer, None)
+    }
     Action::AnswerHeader(one) => (Moment::Answer, one.value()),
     Action::Redirect(to, _) => (Moment::Answer, Some(to)),
     Action::Fetch(fetch) => (Moment::Answer, Some(&fetch.path)),
@@ -416,7 +427,7 @@ fn ends(action: &Action) -> bool {
   )
 }
 
-fn known(place: &str, what: &str, name: &str, names: &HashSet<Name>) -> Result<Name> {
+pub fn known(place: &str, what: &str, name: &str, names: &HashSet<Name>) -> Result<Name> {
   let name = check_name(what, name)?;
   if names.contains(&name) {
     return Ok(name);

@@ -9,7 +9,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::SECRETS;
-use crate::file_rule::{Counter, Limiter, Policy, Rule, Split, Table};
+use crate::file_rule::{Counter, Limiter, Plugin, Policy, Rule, Split, Table};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +46,11 @@ pub struct File {
   pub counters: Vec<Counter>,
   #[serde(default)]
   pub limiters: Vec<Limiter>,
+  #[serde(default)]
+  pub plugins: Vec<Plugin>,
+  /// Public keys. With them, every plugin needs a signature.
+  #[serde(default)]
+  pub plugin_signers: Vec<String>,
   #[serde(default)]
   pub access_logs: Vec<AccessLog>,
   pub metrics: Option<Metrics>,

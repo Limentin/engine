@@ -9,6 +9,7 @@ use limentin_access::Passwords;
 use limentin_base::Name;
 use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream};
 use limentin_limits::Limiters;
+use limentin_plugin_host::Plugins;
 use limentin_rules::Tables;
 use limentin_tls::Tls;
 use limentin_upstream::Pools;
@@ -32,6 +33,7 @@ pub struct Snapshot {
   pub tls: Arc<Tls>,
   pub pools: Pools,
   files: Arc<Files>,
+  pub plugins: Arc<Plugins>,
   /// How often something happened, for rules.
   pub counts: limentin_limits::Counters,
   pub limiters: Limiters,
@@ -115,8 +117,9 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files) = {
+    let (tls, files, plugins) = {
       let config = config.clone();
+      let plugins = before.map(|before| Arc::clone(&before.plugins));
       let before = before.map(|before| (Arc::clone(&before.tls), Arc::clone(&before.files)));
       // It reads files.
       spawn_blocking(move || {
@@ -126,11 +129,16 @@ impl Snapshot {
           .as_ref()
           .map(|(tls, files)| (&**tls, &**files))
           .unzip();
-        Ok::<_, String>((Tls::load(&config, tls)?, Files::load(&config, files)?))
+        Ok::<_, String>((
+          Tls::load(&config, tls)?,
+          Files::load(&config, files)?,
+          Plugins::load(&config.plugins, plugins.as_deref())?,
+        ))
       })
       .await
       .map_err(|error| error.to_string())??
     };
+    plugins.try_all().await?;
     let known = |pool: &Name| before.and_then(|before| before.backends.get(pool));
     let mut quics = HashMap::new();
     for pool in &config.pools {
@@ -192,6 +200,7 @@ impl Snapshot {
       config,
       tls: Arc::new(tls),
       files: Arc::new(files),
+      plugins: Arc::new(plugins),
       pools,
       backends,
       counters,
@@ -240,7 +249,7 @@ impl Snapshot {
 
   /// Whether a file that the config names is no longer the one that was read.
   pub fn have_new_files(&self) -> bool {
-    self.tls.have_new_files() || self.files.have_changed()
+    self.tls.have_new_files() || self.files.have_changed() || self.plugins.have_new_files()
   }
 
   pub fn tables(&self) -> &Tables {

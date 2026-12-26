@@ -1,0 +1,22 @@
+# The plugin that the tests load as `tests/plugin.wasm`. After a change here or in `wit/`, run
+# `make.sh` next to this file.
+[package]
+name = "plugin-for-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.64"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
+
+[workspace]

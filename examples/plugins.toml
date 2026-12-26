@@ -1,0 +1,66 @@
+# Plugins: code of your own in the gateway, in a sandbox. Everything that `plugin` can do is here.
+# The repository `plugins` has the kit to write them and the ones used below.
+
+# With this, every plugin needs a signature by one of these keys, next to it in `<file>.sig`:
+#   openssl genpkey -algorithm ed25519 -out signer.key
+#   openssl pkey -in signer.key -pubout -out signer.pem
+#   openssl pkeyutl -sign -rawin -inkey signer.key -in replace_text.wasm -out replace_text.wasm.sig
+# plugin_signers = ["/etc/limentin/signer.pem"]
+
+[[virtual_servers]]
+name = "web"
+listen = "127.0.0.1:18473"
+routes = [
+  # Browsers speak gRPC-Web and other clients JSON. The servers only see gRPC.
+  { path = "/shop.v1.Shop", pool = "shop", rules = [{ plugin = ["grpc-web", "json-to-grpc"] }] },
+  { path = "/v1", pool = "shop", rules = [{ plugin = "json-to-grpc" }] },
+  { path = "/", pool = "web" },
+]
+rules = [
+  # A plugin is an action like any other one, so it can have a condition.
+  { when = "path starts_with '/pages/'", plugin = "new-address" },
+  { when = "method == 'POST'", plugin = "check-orders" },
+]
+
+[[plugins]]
+name = "new-address"
+file = "plugins/replace_text.wasm"
+settings = { replace = [{ find = "http://old.example.com", with = "https://example.com" }] }
+on_failure = "pass"            # the request goes on without it. "refuse" is an error for the client
+# These are the values without them:
+wait_ms = 30000                # for one step, with all that it waits for
+cpu_ms = 100                   # for one step, only computing
+memory_mb = 64                 # for each copy
+instances = 1000               # the most copies at a time. Each takes care of one request
+requests_per_instance = 10000  # then a new copy. 1: no request shares memory with another one
+table_entries = 10000          # in the table that its copies share
+
+[[plugins]]
+name = "grpc-web"
+file = "plugins/grpc_web.wasm"
+settings = { origins = ["https://shop.example.com"] }
+
+[[plugins]]
+name = "json-to-grpc"
+file = "plugins/json_to_grpc.wasm"
+files = { descriptors = "shop.pb" }          # all that it can read
+
+# Not a sandbox but a service of yours, in any language. It gets each request as JSON.
+[[plugins]]
+name = "check-orders"
+service = { pool = "checks", path = "/orders", steps = ["request"], body_bytes = 65536 }
+facts = { client = "${client}" }             # what it is told besides the request
+wait_ms = 200
+
+[[pools]]
+name = "web"
+servers = ["127.0.0.1:18474"]
+
+[[pools]]
+name = "shop"
+servers = ["127.0.0.1:18475"]
+http2 = true
+
+[[pools]]
+name = "checks"
+servers = ["127.0.0.1:18476"]

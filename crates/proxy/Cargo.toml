@@ -23,6 +23,7 @@ limentin-http.workspace = true
 limentin-expression.workspace = true
 limentin-limits.workspace = true
 limentin-observe.workspace = true
+limentin-plugin-host.workspace = true
 limentin-quic.workspace = true
 limentin-request.workspace = true
 limentin-rules.workspace = true

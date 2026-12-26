@@ -35,6 +35,7 @@ pub enum Action {
   Rewrite(Template),
   Pool(Name),
   Timeouts(Timeouts),
+  Plugin(Name),
   CopyTo(Copy),
   Fault(Fault),
   /// The headers that the client gets.

@@ -57,6 +57,8 @@ pub struct Visit<'a> {
   /// They last until the answer is through.
   pub guards: Vec<Guard>,
   pub speeds: Vec<Speed>,
+  /// Those that wait for the answer.
+  pub plugins: Vec<limentin_plugin_host::Visit>,
 }
 
 fn too_long() -> Failure {
@@ -94,6 +96,7 @@ impl<'a> Visit<'a> {
       for_answer: Vec::new(),
       guards: Vec::new(),
       speeds: Vec::new(),
+      plugins: Vec::new(),
     }
   }
 
@@ -219,6 +222,7 @@ impl<'a> Visit<'a> {
         self.answer_until = timeouts.answer.and_then(until);
         self.way.one_try = timeouts.one_try;
       }
+      Action::Plugin(name) => return Box::pin(self.run_plugin(name)).await,
       Action::CopyTo(copy) => {
         if happens(copy.share) {
           self.copies.push(&copy.pool);
@@ -481,7 +485,7 @@ impl<'a> Visit<'a> {
   /// `prefix` is what the gateway took off the path.
   pub async fn finish(&mut self, lists: [&'a [Rule]; 2], prefix: &str, reply: Reply) -> Reply {
     let is_empty = |rules: &&[Rule]| rules.iter().all(|rule| rule.moment != Moment::Answer);
-    if self.for_answer.is_empty() && lists.iter().all(is_empty) {
+    if self.for_answer.is_empty() && self.plugins.is_empty() && lists.iter().all(is_empty) {
       return reply;
     }
     self.known.answer = Some(Answered {
@@ -491,6 +495,7 @@ impl<'a> Visit<'a> {
     });
     let mut changes = std::mem::take(&mut self.for_answer);
     let mut end = None;
+    let mut late = Vec::new();
     let rules = lists.into_iter().flatten();
     for rule in rules.filter(|rule| rule.moment == Moment::Answer) {
       let mut found = Found::default();
@@ -502,6 +507,7 @@ impl<'a> Visit<'a> {
       for action in &rule.actions {
         match action {
           Action::Count(name) => self.count(name),
+          Action::Plugin(name) => late.push(name),
           Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_) => {
             end.get_or_insert((action, found.clone()));
           }
@@ -548,7 +554,10 @@ impl<'a> Visit<'a> {
         _ => {}
       }
     }
-    reply
+    if reply.switched || (late.is_empty() && self.plugins.is_empty()) {
+      return reply;
+    }
+    Box::pin(self.change_answer(late, reply)).await
   }
 
   /// Makes sure that `Location` leads to the gateway, also when no rule asks for it.

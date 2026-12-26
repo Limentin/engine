@@ -385,6 +385,7 @@ impl Story {
       Action::AnswerHeader(one) => change(one, "answer"),
       Action::Rewrite(to) => format!("rewrite the path to {}", to.text()),
       Action::Pool(pool) => format!("choose pool {pool}"),
+      Action::Plugin(name) => format!("let plugin {name} look, which may change or answer it"),
       Action::Timeouts(timeouts) => {
         let limit = |what: &str, time: Option<std::time::Duration>| {
           time.map(|time| format!("{} ms {what}", time.as_millis()))

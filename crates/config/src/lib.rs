@@ -4,6 +4,7 @@
 mod check;
 mod check_health;
 mod check_observe;
+mod check_plugin;
 mod check_quic;
 mod check_rule;
 mod check_stream;
@@ -11,6 +12,7 @@ mod check_webrtc;
 mod file;
 mod file_rule;
 mod observe;
+mod plugin;
 mod rule;
 mod stream;
 mod webrtc;
@@ -26,6 +28,7 @@ use limentin_base::Name;
 pub use check::ConfigError;
 pub use limentin_expression::{Condition, Field, Moment, Network, Template};
 pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
+pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
 pub use rule::{
   Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
   Fault, Fetch, HeaderChange, Limiter, Password, Rate, Rule, Share, Split, Table, TableKind,
@@ -85,6 +88,7 @@ pub struct Config {
   pub splits: Vec<Split>,
   pub counters: Vec<Counter>,
   pub limiters: Vec<Limiter>,
+  pub plugins: Vec<Plugin>,
   pub access_logs: Vec<AccessLog>,
   /// Where Prometheus finds the metrics.
   pub metrics: Option<SocketAddr>,

@@ -12,6 +12,7 @@ mod forward;
 mod gateway;
 mod listen;
 mod open;
+mod plugins;
 mod quic;
 mod record;
 mod relay;

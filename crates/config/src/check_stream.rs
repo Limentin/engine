@@ -59,7 +59,7 @@ pub fn check_stream(stream: file::Stream, known: &Names) -> Result<Stream> {
   }
   let rules = known.rules(&what, &stream.policies, stream.rules)?;
   for rule in &rules {
-    check_stream_rule(rule, known, stream.pass_tls)?;
+    check_stream_rule(rule, known, stream.pass_tls, is_udp)?;
   }
   let ends = |rule: &Rule| {
     let mut actions = rule.actions.iter();
@@ -112,7 +112,7 @@ pub fn check_stream(stream: file::Stream, known: &Names) -> Result<Stream> {
 }
 
 /// A connection has no path, no headers and no status.
-fn check_stream_rule(rule: &Rule, known: &Names, pass_tls: bool) -> Result<()> {
+fn check_stream_rule(rule: &Rule, known: &Names, pass_tls: bool, is_udp: bool) -> Result<()> {
   let place = &rule.place;
   let only_http = |what: &'static str, name: &Name| {
     if known.only_http.contains(&(what, name.clone())) {
@@ -141,6 +141,10 @@ fn check_stream_rule(rule: &Rule, known: &Names, pass_tls: bool) -> Result<()> {
     match action {
       Action::Limit(name) => only_http("limiter", name)?,
       Action::Count(name) => only_http("counter", name)?,
+      Action::Plugin(_) if is_udp => {
+        return wrong(format!("{place}: a plugin sees TCP connections, not UDP"));
+      }
+      Action::Plugin(name) => only_http("plugin", name)?,
       Action::Pool(_) | Action::Refuse => {}
       Action::Answer(_) if pass_tls => {
         return wrong(format!(
@@ -156,7 +160,7 @@ fn check_stream_rule(rule: &Rule, known: &Names, pass_tls: bool) -> Result<()> {
       }
       _ => {
         return wrong(format!(
-          "{place}: a stream only knows limit, count, pool, answer and refuse"
+          "{place}: a stream only knows limit, count, pool, plugin, answer and refuse"
         ));
       }
     }

@@ -2,6 +2,7 @@
 //! client wants to reach, bytes in both directions, and the sessions of UDP.
 
 mod carry;
+mod change;
 mod datagram;
 mod hello;
 mod rewind;
@@ -9,6 +10,7 @@ mod sessions;
 mod start;
 
 pub use carry::{Carried, End, carry};
+pub use change::carry_changed;
 pub use datagram::{Datagram, Gathered, Lent, Room, Socket};
 pub use hello::{Hello, HelloError, read_hello};
 pub use rewind::Rewind;

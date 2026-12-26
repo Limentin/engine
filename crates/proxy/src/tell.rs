@@ -15,6 +15,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::{QuietLog, log};
 use limentin_http::{Body, full};
 use limentin_observe::{Page, export};
+use limentin_plugin_host::Numbers;
 use limentin_quic::PeerNumbers;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -218,6 +219,67 @@ fn calls(page: &mut Page, all: &[WebRtcStatus]) {
   }
 }
 
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn plugins(page: &mut Page, snapshot: &Snapshot) {
+  let configs = snapshot.config.plugins.iter();
+  let all = configs.filter_map(|config| snapshot.plugins.get(&config.name));
+  let all: Vec<_> = all
+    .map(|plugin| (plugin.name().as_str(), plugin.numbers()))
+    .collect();
+  type Value = fn(&Numbers) -> f64;
+  let plain: [(&str, &str, &str, Value); 6] = [
+    (
+      "steps_total",
+      "counter",
+      "Times that it was asked.",
+      |one| one.steps as f64,
+    ),
+    (
+      "failures_total",
+      "counter",
+      "Times that it failed or was stopped.",
+      |one| one.failures as f64,
+    ),
+    (
+      "seconds_total",
+      "counter",
+      "Time in it, with what it waited for.",
+      |one| one.seconds,
+    ),
+    (
+      "calls_total",
+      "counter",
+      "Requests of its own to pools.",
+      |one| one.calls as f64,
+    ),
+    ("copies_active", "gauge", "Copies that are busy.", |one| {
+      one.copies as f64
+    }),
+    ("table_entries", "gauge", "Entries of its table.", |one| {
+      one.table_entries as f64
+    }),
+  ];
+  for (name, kind, help, value) in plain {
+    for (plugin, one) in &all {
+      let name = format!("plugin_{name}");
+      page.add(&name, kind, help, &[("plugin", plugin)], value(one));
+    }
+  }
+  for (plugin, one) in &all {
+    for (counter, number) in &one.counters {
+      let labels = [("plugin", *plugin), ("counter", counter.as_str())];
+      let help = "What plugins count themselves.";
+      page.add(
+        "plugin_count_total",
+        "counter",
+        help,
+        &labels,
+        *number as f64,
+      );
+    }
+  }
+}
+
 fn mean(numbers: impl Iterator<Item = f64>) -> f64 {
   let (sum, count) = numbers.fold((0.0, 0.0), |(sum, count), one| (sum + one, count + 1.0));
   if count > 0.0 { sum / count } else { 0.0 }
@@ -350,6 +412,7 @@ fn page(gateway: &Gateway) -> String {
   http3_to_backends(&mut page, &snapshot);
   sessions(&mut page, &snapshot);
   calls(&mut page, &status.webrtc);
+  plugins(&mut page, &snapshot);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];
     let help = "Requests that it refused, or would have refused.";

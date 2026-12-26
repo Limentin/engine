@@ -17,6 +17,7 @@ pub struct Rule {
   pub headers: Headers,
   pub rewrite: Option<String>,
   pub pool: Option<String>,
+  pub plugin: Option<OneOrMany>,
   pub copy_to: Option<TextOr<Copy>>,
   pub fault: Option<Fault>,
   pub answer_headers: Headers,
@@ -185,6 +186,39 @@ pub struct Limiter {
   pub dry_run: bool,
   #[serde(default = "entries")]
   pub entries: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plugin {
+  pub name: String,
+  pub file: Option<String>,
+  pub service: Option<Service>,
+  #[serde(default)]
+  pub settings: toml::Table,
+  #[serde(default)]
+  pub facts: BTreeMap<String, String>,
+  #[serde(default)]
+  pub files: BTreeMap<String, String>,
+  #[serde(default)]
+  pub pools: Vec<String>,
+  pub on_failure: Option<String>,
+  pub wait_ms: Option<u32>,
+  pub cpu_ms: Option<u32>,
+  pub memory_mb: Option<u32>,
+  pub instances: Option<u32>,
+  pub requests_per_instance: Option<u32>,
+  pub table_entries: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+  pub pool: String,
+  pub path: String,
+  pub steps: Vec<String>,
+  #[serde(default)]
+  pub body_bytes: u32,
 }
 
 fn realm() -> String {

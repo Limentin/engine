@@ -39,7 +39,7 @@ pub struct Between {
 pub struct Talk {
   /// `None` for a connection that somebody only thinks of. The logs need the config of the end, and
   /// a connection may live longer than many configs.
-  gateway: Option<Arc<Gateway>>,
+  pub gateway: Option<Arc<Gateway>>,
   pub stream: Name,
   pub protocol: Protocol,
   pub between: Between,
@@ -135,6 +135,7 @@ pub enum Verdict {
 pub struct Passes {
   _passes: Vec<Pass>,
   speeds: Vec<Speed>,
+  pub plugins: Vec<Name>,
 }
 
 impl Passes {
@@ -219,6 +220,7 @@ impl Talk {
           }
           Action::Count(name) => seen.count(name),
           Action::Pool(chosen) => pool = Some(chosen),
+          Action::Plugin(name) => passes.plugins.push(name.clone()),
           Action::Answer(answer) => {
             let answer = match &answer.body {
               AnswerBody::Text(text) => text.fill(&seen, &found).into_owned().into(),

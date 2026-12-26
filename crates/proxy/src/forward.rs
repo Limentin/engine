@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -20,13 +20,12 @@ use limentin_client::resolve;
 use limentin_config::{Route, VirtualServer};
 use limentin_http::{
   Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
-  carry_messages, carry_websocket, end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies,
-  limit_idle, remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
+  end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies, limit_idle,
+  remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
 };
 use limentin_quic::Offer;
 use limentin_tls::{Certificate, Identity};
 use limentin_upstream::Taken;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout_at;
 
@@ -36,6 +35,7 @@ use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
 use crate::facts::{Answered, End, Known};
 use crate::listen::Held;
+use crate::plugins::{Readers, carry_frames, want_messages};
 use crate::record::{CAPTURED_BODY, tell_the_end};
 use crate::reply::{Failure, From, Reply, without_body};
 use crate::session::open_session;
@@ -371,6 +371,9 @@ impl<'a> Trip<'a> {
       // The gateway has to read the messages.
       visit.parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
     }
+    if visit.way.websocket && want_messages(&visit.plugins) {
+      visit.parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
+    }
     visit.wait_for(route.buffer.request).await?;
     visit.send_copies(&path).await?;
     if !snapshot.observer.captures.is_empty() {
@@ -492,6 +495,10 @@ fn open_websocket(
       bodies = Some(client);
     }
   }
+  let readers = Readers {
+    calls,
+    plugins: std::mem::take(&mut visit.plugins),
+  };
   let ends = &visit.known.ends;
   let (lives, until) = oneshot::channel();
   let held = (
@@ -513,11 +520,11 @@ fn open_websocket(
         return;
       };
       if let Some(client) = bodies {
-        carry_frames(client, backend, idle, stopping, calls).await;
+        carry_frames(client, backend, idle, stopping, readers).await;
       } else if let Some(upgrade) = upgrade
         && let Ok(client) = upgrade.await
       {
-        carry_frames(TokioIo::new(client), backend, idle, stopping, calls).await;
+        carry_frames(TokioIo::new(client), backend, idle, stopping, readers).await;
       }
     };
     tokio::select! {
@@ -531,22 +538,6 @@ fn open_websocket(
     lives: Some(until),
     ..Reply::own(response)
   })
-}
-
-async fn carry_frames(
-  client: impl AsyncRead + AsyncWrite,
-  backend: impl AsyncRead + AsyncWrite,
-  idle: Duration,
-  stopping: watch::Receiver<bool>,
-  calls: Option<Announcer>,
-) {
-  let _ = match calls {
-    None => carry_websocket(client, backend, idle, stopping).await,
-    Some(calls) => {
-      let change = |direction, text: &str| calls.change(direction, text);
-      Box::pin(carry_messages(client, backend, idle, stopping, change)).await
-    }
-  };
 }
 
 fn visitor_cookie(server: &VirtualServer, known: &Known) -> Option<HeaderValue> {

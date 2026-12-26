@@ -10,6 +10,7 @@ http.workspace = true
 limentin-base.workspace = true
 limentin-expression.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 
 [lints]

@@ -9,7 +9,7 @@ use http::StatusCode;
 use limentin_client::write_header;
 use limentin_config::{Limits, Protocol, StartTls, Stream};
 use limentin_rules::select_stream;
-use limentin_stream::{End, Rewind, Started, carry, read_hello, wait_for_tls};
+use limentin_stream::{End, Rewind, Started, carry, carry_changed, read_hello, wait_for_tls};
 use limentin_upstream::{Purpose, Taken, To, Wire};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use crate::forward::Ends;
 use crate::gateway::Gateway;
 use crate::listen::end_tls;
+use crate::plugins::{change_bytes, open_for_stream};
 use crate::snapshot::Snapshot;
 use crate::talk::{Between, Talk, Verdict, may_try_again};
 
@@ -149,6 +150,15 @@ async fn run<S>(
     }
     Verdict::Pool(pool) => pool,
   };
+  let mut plugins = Vec::new();
+  if let Some(gateway) = talk.gateway.as_ref().filter(|_| !passes.plugins.is_empty()) {
+    let open = open_for_stream(&passes.plugins, &talk, &snapshot, gateway, stream.idle);
+    let Some(opened) = Box::pin(open).await else {
+      talk.status = StatusCode::INTERNAL_SERVER_ERROR;
+      return;
+    };
+    plugins = opened;
+  }
   let connected = connect(&mut talk, &snapshot, stream, &pool, asked).await;
   let Some((wire, _taken)) = connected else {
     return;
@@ -156,7 +166,13 @@ async fn run<S>(
   // It may live long, and must not keep an old config alive.
   drop(snapshot);
   let pace = |bytes| passes.pace(bytes);
-  let carried = carry(client, wire.stream, stream.idle, pace, ends.is_outdated()).await;
+  let (idle, stop) = (stream.idle, ends.is_outdated());
+  let carried = if plugins.is_empty() {
+    carry(client, wire.stream, idle, pace, stop).await
+  } else {
+    let change = |by_client, bytes| change_bytes(&plugins, by_client, bytes);
+    Box::pin(carry_changed(client, wire.stream, idle, pace, stop, change)).await
+  };
   talk.received = carried.to_server;
   talk.sent = carried.to_client;
   talk.finished = matches!(carried.end, End::Done);

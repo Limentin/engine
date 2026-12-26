@@ -1,4 +1,4 @@
-//! `WebSocket`s whose text messages the gateway reads and changes. The rest passes as it is.
+//! `WebSocket`s whose messages the gateway reads and changes. The rest passes as it is.
 
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,12 +13,13 @@ use tokio::time::{sleep, timeout};
 use crate::websocket::{GOODBYE, GOODBYE_TO_BACKEND, GOODBYE_TO_CLIENT};
 
 const BUFFER: usize = 16 * 1024;
-/// The longest text message, in bytes.
+/// The longest message that is read, in bytes.
 const LONGEST: usize = 1024 * 1024;
 const FINAL: u8 = 0x80;
 const COMPRESSED: u8 = 0x40;
 const MASKED: u8 = 0x80;
 const TEXT: u8 = 1;
+const BINARY: u8 = 2;
 /// From this one on, frames are about the connection, and may come between the parts of a message.
 const CONTROL: u8 = 8;
 
@@ -28,28 +29,37 @@ pub enum Direction {
   ToClient,
 }
 
-/// Carries messages both ways like [`crate::carry_websocket`]. `change` sees each text message, and
-/// gives back another one or `None`. The two ends must not have agreed on compression.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+  Text,
+  Binary,
+}
+
+/// Carries messages both ways like [`crate::carry_websocket`]. `change` gets each text message, and
+/// each binary one if `reads_binary`, and gives back what goes on, or `None` to take it out. The two
+/// ends must not have agreed on compression.
 ///
 /// # Errors
 /// When a connection breaks or stays silent, or a message is too long.
-pub async fn carry_messages<C, B>(
+pub async fn carry_messages<C, B, Changing>(
   client: C,
   backend: B,
   idle: Duration,
   stop: watch::Receiver<bool>,
-  change: impl Fn(Direction, &str) -> Option<String>,
+  reads_binary: bool,
+  change: impl Fn(Direction, Kind, Vec<u8>) -> Changing,
 ) -> io::Result<()>
 where
   C: AsyncRead + AsyncWrite,
   B: AsyncRead + AsyncWrite,
+  Changing: Future<Output = io::Result<Option<Vec<u8>>>>,
 {
   let (from_client, to_client) = split(client);
   let (from_backend, to_backend) = split(backend);
   let moved = AtomicBool::new(false);
   let of = |direction| {
     let change = &change;
-    move |text: &str| change(direction, text)
+    move |kind, message| change(direction, kind, message)
   };
   let to_backend = Way {
     from: BufReader::with_capacity(BUFFER, from_client),
@@ -57,6 +67,7 @@ where
     masks: true,
     goodbye: &GOODBYE_TO_BACKEND,
     moved: &moved,
+    reads_binary,
     change: of(Direction::ToBackend),
   };
   let to_client = Way {
@@ -65,6 +76,7 @@ where
     masks: false,
     goodbye: &GOODBYE_TO_CLIENT,
     moved: &moved,
+    reads_binary,
     change: of(Direction::ToClient),
   };
   let both = async { tokio::try_join!(to_backend.carry(stop.clone()), to_client.carry(stop)) };
@@ -90,6 +102,7 @@ struct Way<'a, R, W, F> {
   masks: bool,
   goodbye: &'a [u8],
   moved: &'a AtomicBool,
+  reads_binary: bool,
   change: F,
 }
 
@@ -103,15 +116,16 @@ fn broken(why: &'static str) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
-impl<R, W, F> Way<'_, R, W, F>
+impl<R, W, F, Changing> Way<'_, R, W, F>
 where
   R: AsyncRead + Unpin,
   W: AsyncWrite + Unpin,
-  F: Fn(&str) -> Option<String>,
+  F: Fn(Kind, Vec<u8>) -> Changing,
+  Changing: Future<Output = io::Result<Option<Vec<u8>>>>,
 {
   async fn carry(mut self, mut stop: watch::Receiver<bool>) -> io::Result<()> {
-    // The parts of a text message until its last one.
-    let mut text: Option<Vec<u8>> = None;
+    // The parts of a message until its last one.
+    let mut read: Option<(Kind, Vec<u8>)> = None;
     loop {
       let stopping = async {
         // Without a sender, nobody will ever stop it.
@@ -128,22 +142,25 @@ where
       self.moved.store(true, Ordering::Relaxed);
       let head = self.read_head().await?;
       let kind = head.first & 0x0f;
-      let is_text = kind == TEXT || (kind == 0 && text.is_some());
-      if !is_text {
+      let starts = match kind {
+        TEXT => Some(Kind::Text),
+        BINARY if self.reads_binary => Some(Kind::Binary),
+        _ => None,
+      };
+      if starts.is_none() && (kind != 0 || read.is_none()) {
         self.pass(&head).await?;
         continue;
       }
       if head.first & COMPRESSED != 0 {
         return Err(broken("a message is compressed, which nobody agreed on"));
       }
-      let message = text.get_or_insert_default();
+      let (_, message) = read.get_or_insert((starts.unwrap_or(Kind::Text), Vec::new()));
       self.read_part(&head, message).await?;
       if head.first & FINAL != 0
-        && let Some(message) = text.take()
+        && let Some((kind, message)) = read.take()
+        && let Some(message) = (self.change)(kind, message).await?
       {
-        let changed = std::str::from_utf8(&message).ok().and_then(&self.change);
-        let message = changed.map_or(message, String::into_bytes);
-        self.write_text(message).await?;
+        self.write_message(kind, message).await?;
       }
     }
   }
@@ -216,10 +233,14 @@ where
     Ok(())
   }
 
-  async fn write_text(&mut self, mut message: Vec<u8>) -> io::Result<()> {
+  async fn write_message(&mut self, kind: Kind, mut message: Vec<u8>) -> io::Result<()> {
     let mask = self.masks.then(|| fastrand::u32(..).to_be_bytes());
     let length = message.len() as u64;
-    self.write_head(FINAL | TEXT, mask, length).await?;
+    let kind = match kind {
+      Kind::Text => TEXT,
+      Kind::Binary => BINARY,
+    };
+    self.write_head(FINAL | kind, mask, length).await?;
     if let Some(mask) = mask {
       apply(mask, &mut message);
     }
@@ -272,15 +293,37 @@ mod tests {
   }
 
   fn start() -> Both {
+    start_with(false)
+  }
+
+  fn start_with(reads_binary: bool) -> Both {
     let (client, inner) = duplex(5_000_000);
     let (backend, other) = duplex(5_000_000);
     let (stop, stopping) = watch::channel(false);
-    let change = |direction, text: &str| {
-      let new = format!("{direction:?} {text}");
-      (text != "stay").then_some(new)
+    let change = |direction, kind, message: Vec<u8>| async move {
+      Ok(match message.as_slice() {
+        b"stay" => Some(message),
+        b"go" => None,
+        b"stop" => return Err(broken("somebody said stop")),
+        _ => {
+          let mut new = format!("{direction:?} ").into_bytes();
+          if kind == Kind::Binary {
+            new.push(0);
+          }
+          new.extend(message);
+          Some(new)
+        }
+      })
     };
     let idle = Duration::from_secs(9);
-    let carrying = tokio::spawn(carry_messages(inner, other, idle, stopping, change));
+    let carrying = tokio::spawn(carry_messages(
+      inner,
+      other,
+      idle,
+      stopping,
+      reads_binary,
+      change,
+    ));
     Both {
       client,
       backend,
@@ -339,6 +382,27 @@ mod tests {
     }
     let wanted = [ping, frame(0x81, b"ToClient ab", None), binary].concat();
     assert_eq!(read(&mut both.client, wanted.len()).await, wanted);
+  }
+
+  #[tokio::test]
+  async fn reads_binary_messages_if_somebody_wants_them() {
+    let mut both = start_with(true);
+    let parts = [frame(2, &[1], None), frame(0x80, &[2], None)].concat();
+    both.backend.write_all(&parts).await.expect("sent");
+    let wanted = frame(0x82, b"ToClient \0\x01\x02", None);
+    assert_eq!(read(&mut both.client, wanted.len()).await, wanted);
+  }
+
+  #[tokio::test]
+  async fn takes_messages_out_and_stops() {
+    let mut both = start();
+    let sent = [frame(0x81, b"go", None), frame(0x81, b"stay", None)];
+    both.backend.write_all(&sent.concat()).await.expect("sent");
+    let [_, wanted] = sent;
+    assert_eq!(read(&mut both.client, wanted.len()).await, wanted);
+    let stop = frame(0x81, b"stop", None);
+    both.backend.write_all(&stop).await.expect("sent");
+    assert!(both.carrying.await.expect("no panic").is_err());
   }
 
   #[tokio::test]
