@@ -13,6 +13,7 @@ use limentin_config::{
   Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
 };
 use limentin_devices::MqttStatus;
+use limentin_models::{AiStatus, McpStatus};
 use limentin_quic::Endpoint;
 use limentin_stream::{open_quic, open_tcp, open_udp};
 use limentin_tunnels::ForwardProxyStatus;
@@ -27,9 +28,9 @@ use tokio::time::{sleep, timeout};
 
 use crate::explain::{Question, explain};
 use crate::listen::Running;
+use crate::quic;
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
-use crate::{quic, udp};
 use limentin_limits::Places;
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
@@ -56,7 +57,7 @@ pub struct Gateway {
 #[derive(Default)]
 struct Addresses {
   open: HashMap<SocketAddr, Running>,
-  open_udp: HashMap<SocketAddr, udp::Running>,
+  open_udp: HashMap<SocketAddr, limentin_streams::Running>,
   open_quic: HashMap<SocketAddr, quic::Running>,
   open_webrtc: HashMap<SocketAddr, limentin_calls::Running>,
   /// Addresses that a config gave up, with requests that still finish.
@@ -79,6 +80,9 @@ pub struct Status {
   pub forward_proxies: Vec<ForwardProxyStatus>,
   /// Connected devices.
   pub mqtt: Vec<MqttStatus>,
+  /// Models, and servers with tools.
+  pub ai: Vec<AiStatus>,
+  pub mcp: Vec<McpStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -163,6 +167,7 @@ impl Gateway {
     let _ = gateway.snapshot().gateway.set(Arc::downgrade(&gateway));
     gateway.apply(config).await?;
     tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
+    tokio::spawn(crate::models::look_after(Arc::downgrade(&gateway)));
     tokio::spawn(look_after_files(Arc::downgrade(&gateway)));
     tokio::spawn(renew_certificates(Arc::downgrade(&gateway)));
     Ok(gateway)
@@ -332,7 +337,7 @@ impl Gateway {
     }
     for (options, socket) in opened_udp {
       let address = options.address;
-      match udp::Running::start(options, socket, Arc::clone(self)) {
+      match limentin_streams::Running::start(options, socket, Arc::clone(self) as _) {
         Ok(running) => {
           log(&format!("listening on {} (UDP)", running.local));
           addresses.open_udp.insert(address, running);
@@ -587,8 +592,12 @@ impl Gateway {
     Ok(found.counts.seen.suggestions())
   }
 
-  /// Writes down how much of the quotas of API keys is used up.
+  /// Writes down how much of the quotas of API keys and of the budgets for AI models is used up.
   async fn save_usage(&self) {
+    let models = Arc::clone(&self.snapshot().models);
+    if let Ok(Err(error)) = spawn_blocking(move || models.save()).await {
+      log(&format!("the usage of AI models was not saved: {error}"));
+    }
     let access = Arc::clone(&self.snapshot().access);
     let wrong = spawn_blocking(move || access.save()).await;
     for error in wrong.unwrap_or_default() {
@@ -747,6 +756,8 @@ impl Gateway {
       webrtc: snapshot.doors.status(),
       forward_proxies: snapshot.proxies.status(),
       mqtt: snapshot.devices.status(),
+      ai: snapshot.models.status(),
+      mcp: snapshot.models.status_of_tools(),
       certificates: certificates.collect(),
       tls: tls.collect(),
       virtual_servers,

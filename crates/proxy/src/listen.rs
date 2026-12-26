@@ -13,24 +13,20 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use limentin_base::{QuietLog, log};
-use limentin_client::{TlsFacts, certificate_header, is_trusted, read_header};
+use limentin_client::{end_tls, is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
 use limentin_http::{Body, hold};
-use limentin_tls::{Identity, is_post_quantum};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_io_timeout::TimeoutStream;
-use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::{ProtocolVersion, ServerConfig};
-use tokio_rustls::server::TlsStream;
 
 use crate::forward::{Ends, Guard, answer};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
-use crate::{devices, tcp, tunnels};
+use crate::{devices, streams, tunnels};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -215,7 +211,7 @@ async fn serve(
   let snapshot = gateway.snapshot();
   let limits = snapshot.config.limits.clone();
   let local = stream.local_addr().unwrap_or(address);
-  let address = snapshot.nearest(Protocol::Tcp, address, local);
+  let address = snapshot.config.nearest(Protocol::Tcp, address, local);
   let mut ends = Ends {
     listen: address,
     local,
@@ -247,11 +243,18 @@ async fn serve(
     }
   }
   let tls = snapshot.tls.get(address).cloned();
-  if snapshot.streams(Protocol::Tcp, address).next().is_some() {
-    let let_in = tcp::let_in(stream, &mut ends, snapshot, &gateway);
+  if snapshot
+    .config
+    .streams_at(Protocol::Tcp, address)
+    .next()
+    .is_some()
+  {
+    let (between, outdated) = (streams::between(&ends), ends.is_outdated());
+    let house: Arc<dyn limentin_streams::House> = Arc::clone(&gateway) as _;
+    let let_in = limentin_streams::let_in(stream, between, outdated, snapshot, house);
     let door = Box::pin(let_in).await?;
     return match (door, tls) {
-      (tcp::Door::Http(stream), Some(tls)) => {
+      (limentin_streams::Door::Http(stream), Some(tls)) => {
         speak_https(stream, &tls, &limits, gateway, ends).await
       }
       _ => Ok(()),
@@ -303,7 +306,8 @@ where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
   let stream = with_write_limit(stream, limits.idle_timeout);
-  let (stream, facts) = end_tls(stream, Arc::clone(&tls.config), tls, limits).await?;
+  let (stream, facts) =
+    end_tls(stream, Arc::clone(&tls.config), tls, limits.header_timeout).await?;
   let http2 = facts.alpn.as_deref() == Some("h2");
   let speaks_http = facts.alpn.is_some();
   ends.tls = Some(facts);
@@ -344,44 +348,6 @@ where
   // A client that is gone is no trouble.
   let _ = Box::pin(carry).await;
   Ok(())
-}
-
-/// The handshake with a client, and what it says about it.
-pub async fn end_tls<S>(
-  stream: S,
-  config: Arc<ServerConfig>,
-  tls: &limentin_tls::Listener,
-  limits: &Limits,
-) -> Result<(TlsStream<S>, TlsFacts), String>
-where
-  S: AsyncRead + AsyncWrite + Unpin,
-{
-  let accept = TlsAcceptor::from(config).accept(stream);
-  let stream = timeout(limits.header_timeout, accept)
-    .await
-    .map_err(|_| "no TLS handshake in time".to_owned())?
-    .map_err(|error| format!("TLS: {error}"))?;
-  let (_, connection) = stream.get_ref();
-  tls.counts.add(connection);
-  let host = connection.server_name().map(str::to_ascii_lowercase);
-  let certificate = connection.peer_certificates().and_then(<[_]>::first);
-  let facts = TlsFacts {
-    version: match connection.protocol_version() {
-      Some(ProtocolVersion::TLSv1_3) => "1.3",
-      _ => "1.2",
-    },
-    alpn: connection
-      .alpn_protocol()
-      .map(|name| String::from_utf8_lossy(name).into_owned()),
-    post_quantum: connection
-      .negotiated_key_exchange_group()
-      .is_some_and(|group| is_post_quantum(group.name())),
-    certificates: tls.certificates(host.as_deref()),
-    client: certificate.and_then(|certificate| certificate_header(certificate)),
-    identity: certificate.and_then(|certificate| Identity::of(certificate)),
-    host,
-  };
-  Ok((stream, facts))
 }
 
 /// Cuts a client that stops reading its answer.

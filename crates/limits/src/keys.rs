@@ -23,6 +23,7 @@ struct Entry<V> {
 }
 
 impl<V> Keys<V> {
+  #[must_use]
   pub fn new(most: usize) -> Self {
     Self {
       parts: std::iter::repeat_with(Mutex::default).take(PARTS).collect(),
@@ -67,6 +68,16 @@ impl<V> Keys<V> {
 
   pub fn look<R>(&self, key: &str, work: impl FnOnce(&V) -> R) -> Option<R> {
     self.part(key)?.get(key).map(|entry| work(&entry.value))
+  }
+
+  /// Looks at all of them, in no order.
+  pub fn each(&self, mut work: impl FnMut(&str, &V)) {
+    for part in &self.parts {
+      let part = part.lock().unwrap_or_else(PoisonError::into_inner);
+      for (key, entry) in part.iter() {
+        work(key, &entry.value);
+      }
+    }
   }
 
   fn part(&self, key: &str) -> Option<std::sync::MutexGuard<'_, HashMap<String, Entry<V>>>> {

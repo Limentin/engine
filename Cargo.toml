@@ -76,6 +76,7 @@ zentinel-modsec = "=0.20.0"
 limentin-access = { path = "crates/access" }
 limentin-acme = { path = "crates/acme" }
 limentin-admin = { path = "crates/admin" }
+limentin-ai = { path = "crates/ai" }
 limentin-authority = { path = "crates/authority" }
 limentin-base = { path = "crates/base" }
 limentin-cache = { path = "crates/cache" }
@@ -89,6 +90,7 @@ limentin-forward = { path = "crates/forward" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }
+limentin-models = { path = "crates/models" }
 limentin-mqtt = { path = "crates/mqtt" }
 limentin-observe = { path = "crates/observe" }
 limentin-plugin-host = { path = "crates/plugin-host" }
@@ -97,6 +99,7 @@ limentin-quic = { path = "crates/quic" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
 limentin-stream = { path = "crates/stream" }
+limentin-streams = { path = "crates/streams" }
 limentin-tls = { path = "crates/tls" }
 limentin-tunnels = { path = "crates/tunnels" }
 limentin-upstream = { path = "crates/upstream" }

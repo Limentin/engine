@@ -2,7 +2,9 @@
 
 use std::fmt::Write;
 
-use limentin_proxy::{CacheStatus, ForwardProxyStatus, MqttStatus, Status, Sum, WebRtcStatus};
+use limentin_proxy::{
+  AiStatus, CacheStatus, ForwardProxyStatus, McpStatus, MqttStatus, Status, Sum, WebRtcStatus,
+};
 
 pub fn text(status: &Status, version: u64) -> String {
   let mut out = format!("config {version}\n");
@@ -119,6 +121,8 @@ pub fn text(status: &Status, version: u64) -> String {
 
   proxies(&mut out, &status.forward_proxies);
   devices(&mut out, &status.mqtt);
+  models(&mut out, &status.ai);
+  tools(&mut out, &status.mcp);
 
   let mut rows = vec![
     [
@@ -199,6 +203,73 @@ fn devices(out: &mut String, all: &[MqttStatus]) {
       row.extend(vec![String::new(); 3]);
       rows.push(row);
     }
+  }
+  out.push('\n');
+  table(out, &rows);
+}
+
+fn models(out: &mut String, all: &[AiStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = [
+    "AI", "MODEL", "PROVIDER", "TARGET", "ANSWERS", "FAILED", "READ", "CACHED", "WRITTEN", "COST",
+  ];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  let mut servers = Vec::new();
+  for ai in all {
+    for one in &ai.models {
+      let names = [&ai.name, &one.model, &one.provider, &one.target];
+      let mut row = names.map(String::clone).to_vec();
+      let numbers = [
+        one.answers,
+        one.failures,
+        one.tokens_in,
+        one.tokens_cached,
+        one.tokens_out,
+      ];
+      row.extend(numbers.map(|one| one.to_string()));
+      row.push(format!("{:.4}", one.cost));
+      rows.push(row);
+    }
+    for (budget, count) in &ai.over_budget {
+      let mut row = vec![ai.name.clone(), format!("over budget: {budget}")];
+      row.extend(vec![String::new(); 3]);
+      row.push(count.to_string());
+      row.extend(vec![String::new(); 4]);
+      rows.push(row);
+    }
+    for (provider, stations) in &ai.servers {
+      for one in stations {
+        let mut row = vec![ai.name.clone(), provider.clone(), one.address.clone()];
+        let memory = format!("{:.0} %", one.memory * 100.0);
+        row.extend([one.waiting.to_string(), one.running.to_string(), memory]);
+        servers.push(row);
+      }
+    }
+  }
+  out.push('\n');
+  table(out, &rows);
+  if !servers.is_empty() {
+    let head = ["AI", "PROVIDER", "SERVER", "WAITING", "RUNNING", "MEMORY"];
+    servers.insert(0, head.map(str::to_owned).to_vec());
+    out.push('\n');
+    table(out, &servers);
+  }
+}
+
+fn tools(out: &mut String, all: &[McpStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let mut rows = vec![
+    ["MCP", "MESSAGES", "REFUSED CALLS"]
+      .map(str::to_owned)
+      .to_vec(),
+  ];
+  for one in all {
+    let numbers = [one.messages, one.refused_calls].map(|one| one.to_string());
+    rows.push([vec![one.name.clone()], numbers.to_vec()].concat());
   }
   out.push('\n');
   table(out, &rows);

@@ -13,6 +13,7 @@ use limentin_base::{Name, Utc};
 use limentin_client::Client;
 use limentin_config::{Field, Share, Template};
 use limentin_expression::{Facts, Found, TimePart};
+use limentin_models::{Call, Report};
 use limentin_observe::TraceContext;
 use limentin_request::decode;
 use limentin_rules::choose_part;
@@ -59,6 +60,11 @@ pub struct Known {
   pub json: Option<Value>,
   pub answer: Option<Answered>,
   pub server_time: Option<Duration>,
+  /// What a request to an AI model took, and the message to a server with tools.
+  pub model: Option<Arc<Report>>,
+  pub tool: Option<Box<Call>>,
+  /// Whether captures have to do without the bodies.
+  pub is_private: bool,
   /// What a cache did for it.
   pub cache: Option<&'static str>,
   pub end: Option<End>,
@@ -128,6 +134,9 @@ impl Known {
       json: None,
       answer: None,
       server_time: None,
+      model: None,
+      tool: None,
+      is_private: false,
       cache: None,
       end: None,
       session: None,
@@ -290,6 +299,16 @@ impl Facts for Known {
       Field::FilterResult => Cow::Borrowed(self.filtered.as_ref()?.verdict.name()),
       Field::FilterScore => Cow::Owned(self.filtered.as_ref()?.score.to_string()),
       Field::FilterRules => Cow::Borrowed(self.filtered.as_ref()?.rules.as_str()),
+      Field::AiModel
+      | Field::AiTarget
+      | Field::AiProvider
+      | Field::AiInput
+      | Field::AiCached
+      | Field::AiOutput
+      | Field::AiCost
+      | Field::AiFirstWord => Cow::Owned(self.model.as_ref()?.get(field)?),
+      Field::McpMethod => Cow::Borrowed(self.tool.as_ref()?.method.as_str()),
+      Field::McpName => Cow::Borrowed(self.tool.as_ref()?.name.as_deref()?),
       Field::ApiPlan => Cow::Borrowed(self.plan.as_deref()?),
       Field::Token(path) => inside(self.token()?, path)?,
       Field::Status => match &self.answer {

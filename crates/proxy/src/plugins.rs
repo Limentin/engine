@@ -16,6 +16,7 @@ use limentin_plugin_host::{
   Called, Caller, Change, Facts as Known, From, Message, Next, Plugin, Step, Visit as OfPlugin,
 };
 use limentin_request::{clean_path, merge_slashes};
+use limentin_streams::{Seen, Talk};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 
@@ -24,7 +25,6 @@ use crate::exchange::{Exchange, Way};
 use crate::gateway::Gateway;
 use crate::reply::{Failure, Reply};
 use crate::snapshot::Snapshot;
-use crate::talk::{Seen, Talk};
 use crate::visit::{Visit, join};
 
 /// Which config a plugin asks other services with.
@@ -345,7 +345,15 @@ pub async fn open_for_stream(
     };
     match plugin.open(Arc::new(caller)).await {
       Ok(one) if one.wants(Step::Bytes) => {
-        one.know(facts(plugin, &Seen { talk, snapshot })).await;
+        one
+          .know(facts(
+            plugin,
+            &Seen {
+              talk,
+              rooms: snapshot,
+            },
+          ))
+          .await;
         opened.push(one);
       }
       Ok(_) => {}
@@ -354,32 +362,6 @@ pub async fn open_for_stream(
     }
   }
   Some(opened)
-}
-
-/// Lets plugins change what one side of a TCP connection sent.
-pub async fn change_bytes(
-  plugins: &[OfPlugin],
-  by_client: bool,
-  mut bytes: Vec<u8>,
-) -> io::Result<Vec<u8>> {
-  let from = if by_client {
-    From::Client
-  } else {
-    From::Server
-  };
-  for number in 0..plugins.len() {
-    let place = if by_client {
-      number
-    } else {
-      plugins.len() - 1 - number
-    };
-    if let Some(plugin) = plugins.get(place).filter(|_| !bytes.is_empty())
-      && let Change::Replace(new) = plugin.bytes(from, &bytes).await.map_err(io::Error::other)?
-    {
-      bytes = new;
-    }
-  }
-  Ok(bytes)
 }
 
 /// Carries the frames of a WebSocket, through everybody who reads them.

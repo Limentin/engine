@@ -1843,6 +1843,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-ai"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "limentin-authority"
 version = "0.1.0"
 dependencies = [
@@ -1899,6 +1909,7 @@ dependencies = [
  "limentin-config",
  "limentin-tls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]
@@ -2014,6 +2025,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-models"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "http",
+ "http-body",
+ "http-body-util",
+ "limentin-ai",
+ "limentin-base",
+ "limentin-config",
+ "limentin-expression",
+ "limentin-http",
+ "limentin-limits",
+ "limentin-observe",
+ "limentin-upstream",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "limentin-mqtt"
 version = "0.1.0"
 dependencies = [
@@ -2084,6 +2117,7 @@ dependencies = [
  "limentin-files",
  "limentin-http",
  "limentin-limits",
+ "limentin-models",
  "limentin-mqtt",
  "limentin-observe",
  "limentin-plugin-host",
@@ -2091,6 +2125,7 @@ dependencies = [
  "limentin-request",
  "limentin-rules",
  "limentin-stream",
+ "limentin-streams",
  "limentin-tls",
  "limentin-tunnels",
  "limentin-upstream",
@@ -2156,6 +2191,27 @@ dependencies = [
  "quinn-udp 0.6.3",
  "rustix",
  "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "limentin-streams"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "http",
+ "limentin-base",
+ "limentin-client",
+ "limentin-config",
+ "limentin-expression",
+ "limentin-limits",
+ "limentin-plugin-host",
+ "limentin-rules",
+ "limentin-stream",
+ "limentin-tls",
+ "limentin-upstream",
+ "serde_json",
  "tokio",
 ]
 

@@ -39,6 +39,10 @@ pub(crate) struct Shared {
   budget: Mutex<Budget>,
 }
 
+/// How much speaks against a server, by its address and the requests that it is working on. The one
+/// with the least gets the request, and never one with `INFINITY`.
+pub type Scores<'a> = dyn Fn(SocketAddr, usize) -> f64 + Send + Sync + 'a;
+
 /// What a request brings to the choice of a server.
 pub struct Ask<'a> {
   pub client: IpAddr,
@@ -51,6 +55,8 @@ pub struct Ask<'a> {
   pub only: Option<SocketAddr>,
   /// What always leads to the same server, whatever the balancing of the pool is.
   pub key: Option<&'a str>,
+  /// Instead of the balancing of the pool, for those who know more about the servers.
+  pub scores: Option<&'a Scores<'a>>,
 }
 
 /// A place on a server. Dropping it frees the place.
@@ -158,6 +164,11 @@ impl Pool {
   pub(crate) fn replace(&self, members: Vec<Arc<Member>>) {
     *self.members.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(members);
     self.shared.freed.notify_waiters();
+  }
+
+  #[must_use]
+  pub fn picker(&self) -> Option<&config::Picker> {
+    self.config.picker.as_ref()
   }
 
   #[must_use]
@@ -388,6 +399,19 @@ impl Pool {
     if let Some(key) = ask.key {
       return balance::hash(&candidates, key.as_bytes());
     }
+    if let Some(scores) = ask.scores {
+      let score = |index: usize| {
+        let (member, candidate) = (members.get(index)?, candidates.get(index)?);
+        let score = scores(member.address, candidate.active);
+        (candidate.weight > 0 && score.is_finite()).then_some((index, score))
+      };
+      // Between equals, everybody has a turn.
+      let start = turn.checked_rem(members.len())?;
+      let all = (start..members.len()).chain(0..start).filter_map(score);
+      return all
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(index, _)| index);
+    }
     match &self.config.balance {
       Balance::RoundRobin => {
         let credit = |member: &&Arc<Member>| member.state.credit.load(Ordering::Relaxed);
@@ -444,6 +468,33 @@ impl Pool {
     {
       lock(&self.shared.table).keep(value, taken.member.address, Instant::now());
     }
+  }
+
+  /// The server that a token of [`Taken::token`] stands for, if it can still answer.
+  #[must_use]
+  pub fn find(&self, token: &str) -> Option<SocketAddr> {
+    let (members, now) = (self.members(), Instant::now());
+    let mut members = members.iter();
+    let member = members.find(|member| member.token == token)?;
+    let is_there =
+      member.server.state != ServerState::Offline && self.readiness(member, now) < Readiness::Down;
+    is_there.then_some(member.address)
+  }
+
+  /// The servers that get requests: their address, their name in the config, and the requests that
+  /// they are working on.
+  #[must_use]
+  pub fn servers(&self) -> Vec<(SocketAddr, String, usize)> {
+    let members = self.members();
+    let members = members
+      .iter()
+      .filter(|member| member.server.state == ServerState::Enabled);
+    let about = |member: &Arc<Member>| {
+      let active = member.state.active.load(Ordering::Acquire);
+      let host = member.server.address.host().to_owned();
+      (member.address, host, active)
+    };
+    members.map(about).collect()
   }
 
   /// Whether nothing new may go to a server, so that long connections should look for another one.
@@ -538,6 +589,13 @@ impl Taken {
   #[must_use]
   pub fn is_down(&self) -> bool {
     self.member.state.report().is_down() || self.member.state.vitals().why_down().is_some()
+  }
+
+  /// Stands for the server in what a client gets, also on the next gateway with the same secret.
+  /// It says nothing about the address.
+  #[must_use]
+  pub fn token(&self) -> &str {
+    &self.member.token
   }
 
   /// The server, for the log.
@@ -655,6 +713,7 @@ mod tests {
       tried,
       only: None,
       key: None,
+      scores: None,
     };
     pool(pools).take(&ask).await
   }
@@ -815,6 +874,7 @@ mod tests {
         tried: &[],
         only: Some(only.parse().expect("an address")),
         key: None,
+        scores: None,
       };
       pool(all).take(&ask).await
     };

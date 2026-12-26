@@ -32,6 +32,7 @@ use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
 use crate::facts::{Answered, End, Known};
 use crate::listen::Held;
+use crate::models::{Choosing, by_order};
 use crate::plugins::{Readers, carry_frames, want_messages};
 use crate::record::{CAPTURED_BODY, tell_the_end};
 use crate::reply::{Failure, From, Reply, without_body};
@@ -346,6 +347,16 @@ impl<'a> Trip<'a> {
     {
       return crate::devices::open(visit, name, self.websocket.take());
     }
+    if let Some(name) = &route.ai
+      && visit.pool.is_none()
+    {
+      return Box::pin(crate::models::ask(visit, name, &path)).await;
+    }
+    if let Some(name) = &route.mcp
+      && visit.pool.is_none()
+    {
+      return Box::pin(crate::models::call(visit, name, &path)).await;
+    }
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
     if let Some(name) = &route.webrtc {
       self.door = Some(snapshot.doors.get(name).ok_or_else(nothing)?);
@@ -378,7 +389,11 @@ impl<'a> Trip<'a> {
       let nobody = Failure::new(unavailable.status, unavailable.text.clone());
       visit.show_credentials().await?;
       Box::pin(calls::send(visit, pool, &path, door, nobody)).await
-    } else if visit.caching.is_some() && !self.grpc && self.websocket.is_none() {
+    } else if visit.caching.is_some()
+      && !self.grpc
+      && self.websocket.is_none()
+      && (snapshot.pools.get(pool)).is_none_or(|pool| pool.picker().is_none())
+    {
       Box::pin(self.send_cached(visit, pool, &path)).await
     } else {
       self.send(visit, pool, &path).await
@@ -416,9 +431,18 @@ impl<'a> Trip<'a> {
     if visit.credentials.is_some() {
       Box::pin(visit.show_credentials()).await?;
     }
+    let choosing = Box::pin(crate::models::choose(visit, pool, path)).await?;
+    let picked = match choosing {
+      Choosing::Free => None,
+      Choosing::Picked(servers, talk) => Some((servers, talk)),
+      Choosing::Answered(reply) => return Ok(reply),
+    };
+    let (picked, talk) = picked.unzip();
+    let score = picked.map(|picked| move |server, _| by_order(&picked, server));
     let body = std::mem::replace(&mut visit.body, full(""));
     let exchange = Exchange::new(snapshot, pool, &visit.parts, path, body, visit.way);
-    let exchange = exchange.ok_or_else(nothing)?;
+    let mut exchange = exchange.ok_or_else(nothing)?;
+    exchange.choice.scores = score.as_ref().map(|score| score as _);
     let unavailable = &self.server.unavailable;
     let run = exchange.run(Failure::new(unavailable.status, unavailable.text.clone()));
     let end = self.deadline.into_iter().chain(visit.answer_until).min();
@@ -449,6 +473,7 @@ impl<'a> Trip<'a> {
       folder: snapshot.config.limits.buffer_folder.clone(),
     };
     let (idle, deadline) = (visit.way.idle, self.deadline);
+    let server = taken.server().address;
     let response = response.map(|body| {
       let body = hold(limit_idle(body, idle), taken);
       match deadline {
@@ -457,6 +482,10 @@ impl<'a> Trip<'a> {
         None => body,
       }
     });
+    let response = match talk {
+      None => response,
+      Some(talk) => talk.tell(response, server),
+    };
     let mut reply = Reply::from_backend(response, from);
     if let Some(cookie) = set_cookie {
       reply

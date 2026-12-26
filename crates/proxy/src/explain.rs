@@ -15,7 +15,6 @@ use limentin_config::{
 use limentin_expression::{Facts, Found};
 use limentin_request::{clean_path, merge_slashes};
 
-use crate::explain_stream::explain_stream;
 use crate::facts::Known;
 use crate::filter::imagine;
 use crate::forward::Ends;
@@ -34,11 +33,14 @@ pub struct Question {
 /// # Errors
 /// When the question makes no sense, not when the request would fail.
 pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<String>, String> {
+  let explain_stream = |question: &Question, protocol| {
+    limentin_streams::explain(&**snapshot, &question.url, question.client, protocol)
+  };
   let is_tls = match question.url.scheme_str() {
     Some("https") => true,
     Some("http") => false,
-    Some("tcp") => return explain_stream(snapshot, &question, Protocol::Tcp),
-    Some("udp") => return explain_stream(snapshot, &question, Protocol::Udp),
+    Some("tcp") => return explain_stream(&question, Protocol::Tcp),
+    Some("udp") => return explain_stream(&question, Protocol::Udp),
     _ => {
       let text = "write the whole address, such as https://example.com/path or tcp://db.test:5432";
       return Err(text.to_owned());

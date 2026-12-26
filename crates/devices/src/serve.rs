@@ -274,6 +274,7 @@ async fn meet(
       tried: &tried,
       only: None,
       key: key.as_deref(),
+      scores: None,
     };
     let taken = pool.take(&ask).await.map_err(|why| {
       let why = match why {

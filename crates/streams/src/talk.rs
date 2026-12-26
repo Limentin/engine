@@ -12,14 +12,12 @@ use limentin_base::{Name, QuietLog};
 use limentin_client::TlsFacts;
 use limentin_config::{Action, AnswerBody, Field, Protocol, Stream};
 use limentin_expression::{Facts, Found};
+use limentin_limits::caps::{Full, Inside};
 use limentin_stream::Hello;
 use limentin_upstream::{Ask, NoServer, Pool, Taken};
+use serde_json::{Value, json};
 
-use crate::facts::{look_up, milliseconds};
-use crate::gateway::Gateway;
-use crate::record::talk_is_over;
-use crate::snapshot::Snapshot;
-use limentin_limits::caps::{Full, Inside};
+use crate::{House, Rooms};
 
 /// The two ends of a client.
 #[derive(Clone, Debug)]
@@ -36,7 +34,7 @@ pub struct Between {
 pub struct Talk {
   /// `None` for a connection that somebody only thinks of. The logs need the config of the end, and
   /// a connection may live longer than many configs.
-  pub gateway: Option<Arc<Gateway>>,
+  pub(crate) house: Option<Arc<dyn House>>,
   pub stream: Name,
   pub protocol: Protocol,
   pub between: Between,
@@ -58,8 +56,8 @@ pub struct Talk {
 
 impl Drop for Talk {
   fn drop(&mut self) {
-    if let Some(gateway) = &self.gateway {
-      talk_is_over(&gateway.snapshot(), self);
+    if let Some(house) = &self.house {
+      house.rooms().is_over(self);
     }
   }
 }
@@ -68,7 +66,7 @@ impl Drop for Talk {
 #[derive(Clone, Copy)]
 pub struct Seen<'a> {
   pub talk: &'a Talk,
-  pub snapshot: &'a Snapshot,
+  pub rooms: &'a dyn Rooms,
 }
 
 impl Facts for Seen<'_> {
@@ -100,7 +98,7 @@ impl Facts for Seen<'_> {
       Field::TlsClientName => Cow::Borrowed(identity?.name.as_deref()?),
       Field::Random => Cow::Owned(talk.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
-        look_up(self.snapshot, field, self)?
+        self.rooms.look_up(field, self)?
       }
       Field::Status => Cow::Owned(talk.status.as_u16().to_string()),
       Field::Server => Cow::Borrowed(talk.server.as_deref()?),
@@ -130,9 +128,9 @@ pub struct Passes {
 }
 
 impl Talk {
-  pub fn new(gateway: Option<Arc<Gateway>>, stream: &Stream, between: Between) -> Self {
+  pub fn new(house: Option<Arc<dyn House>>, stream: &Stream, between: Between) -> Self {
     Self {
-      gateway,
+      house,
       stream: stream.name.clone(),
       protocol: stream.protocol,
       between,
@@ -156,10 +154,32 @@ impl Talk {
     self.request_id.get_or_init(new)
   }
 
+  /// For somebody who watches.
+  #[must_use]
+  pub fn picture(&self) -> Value {
+    let talk = self;
+    let host = talk.tls.as_ref().and_then(|tls| tls.host.as_deref());
+    let hello = talk.hello.as_ref();
+    json!({
+      "id": talk.id(),
+      "client": talk.between.client.to_string(),
+      "stream": talk.stream.as_str(),
+      "protocol": talk.protocol.name(),
+      "address": talk.between.local.to_string(),
+      "tls_host": host.or_else(|| hello?.host.as_deref()),
+      "status": talk.status.as_u16(),
+      "server": talk.server,
+      "bytes_received": talk.received,
+      "bytes_sent": talk.sent,
+      "finished": talk.finished,
+      "milliseconds": talk.started.elapsed().as_millis(),
+    })
+  }
+
   /// Takes one of the places that the stream has. `None` when there is none, with the reason in
   /// the status.
-  pub fn enter(&mut self, snapshot: &Snapshot, stream: &Stream) -> Option<Inside> {
-    let counters = snapshot.counters(&stream.name)?;
+  pub fn enter(&mut self, rooms: &dyn Rooms, stream: &Stream) -> Option<Inside> {
+    let counters = rooms.counters(&stream.name)?;
     let (most, rate) = (stream.connections, stream.connections_per_second);
     match counters.enter(most, rate, Instant::now()) {
       Ok(inside) => Some(inside),
@@ -174,42 +194,36 @@ impl Talk {
   }
 
   /// Runs the rules. The config made sure that nothing in them needs a request.
-  pub fn decide(&mut self, snapshot: &Snapshot, stream: &Stream) -> (Verdict, Passes) {
+  pub fn decide(&mut self, rooms: &dyn Rooms, stream: &Stream) -> (Verdict, Passes) {
     let mut passes = Passes::default();
     let mut pool = stream.pool.as_ref();
     for rule in &stream.rules {
       let mut found = Found::default();
-      let seen = Seen {
-        talk: self,
-        snapshot,
-      };
+      let seen = Seen { talk: self, rooms };
       if let Some(when) = &rule.when
         && !when.holds(&seen, &mut found)
       {
         continue;
       }
       for action in &rule.actions {
-        let seen = Seen {
-          talk: self,
-          snapshot,
-        };
+        let seen = Seen { talk: self, rooms };
         match action {
           Action::Limit(name) => {
-            if let Err(status) = passes.limits.ask(&snapshot.limiters, name, &seen) {
+            if let Err(status) = passes.limits.ask(rooms.limiters(), name, &seen) {
               self.status = status;
               return (Verdict::Refuse, passes);
             }
           }
           Action::Count(name) => {
-            let counters = &snapshot.config.counters;
-            snapshot.counts.count_for(counters, name, &seen);
+            let counters = &rooms.config().counters;
+            rooms.counts().count_for(counters, name, &seen);
           }
           Action::Pool(chosen) => pool = Some(chosen),
           Action::Plugin(name) => passes.plugins.push(name.clone()),
           Action::Answer(answer) => {
             let answer = match &answer.body {
               AnswerBody::Text(text) => text.fill(&seen, &found).into_owned().into(),
-              AnswerBody::File(file) => snapshot.answer_file(file).unwrap_or_default(),
+              AnswerBody::File(file) => rooms.answer_file(file).unwrap_or_default(),
             };
             self.status = StatusCode::OK;
             return (Verdict::Answer(answer), passes);
@@ -243,6 +257,7 @@ impl Talk {
       tried,
       only: None,
       key: None,
+      scores: None,
     };
     match pool.take(&ask).await {
       Ok(taken) => {
@@ -282,4 +297,8 @@ pub fn may_try_again(pool: &Pool, tried: &[SocketAddr], since: Instant) -> bool 
   u32::try_from(tried.len()).is_ok_and(|count| count < retry.attempts)
     && since.elapsed() < retry.within
     && pool.may_try_again()
+}
+
+fn milliseconds(time: Duration) -> String {
+  format!("{:.3}", time.as_secs_f64() * 1000.0)
 }

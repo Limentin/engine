@@ -8,10 +8,11 @@ use bytes::Bytes;
 use limentin_access::{Access, Passwords};
 use limentin_base::Name;
 use limentin_calls::Doors;
-use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream, WebRtc};
+use limentin_config::{Action, AnswerBody, Config, Rule, WebRtc};
 use limentin_devices::Devices;
 use limentin_files::Folder;
 use limentin_limits::Limiters;
+use limentin_models::Models;
 use limentin_plugin_host::Plugins;
 use limentin_rules::Tables;
 use limentin_tls::Tls;
@@ -43,6 +44,7 @@ pub struct Snapshot {
   pub plugins: Arc<Plugins>,
   pub proxies: ForwardProxies,
   pub devices: Devices,
+  pub models: Arc<Models>,
   pub access: Arc<Access>,
   pub waf: Arc<Waf>,
   /// Long requests that filters may look at, at the same time.
@@ -126,7 +128,13 @@ impl Files {
     let relays = relays.filter_map(|relay| relay.secret_file.as_ref());
     let brokers = config.mqtt.iter();
     let brokers = brokers.filter_map(|one| one.broker_login.as_ref()?.password.as_ref());
-    for file in relays.chain(next.map(|(_, file)| file)).chain(brokers) {
+    let providers = config.ai_providers.iter();
+    let providers = providers.filter_map(|one| one.key_file.as_ref());
+    for file in relays
+      .chain(next.map(|(_, file)| file))
+      .chain(brokers)
+      .chain(providers)
+    {
       let stamp = stamp(file);
       let secret = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
       if secret.trim_ascii().is_empty() {
@@ -158,7 +166,7 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files, plugins, access, waf) = {
+    let (tls, files, plugins, access, waf, models) = {
       let config = config.clone();
       let plugins = before.map(|before| Arc::clone(&before.plugins));
       let before = before.map(|before| {
@@ -167,6 +175,7 @@ impl Snapshot {
           Arc::clone(&before.files),
           Arc::clone(&before.access),
           Arc::clone(&before.waf),
+          Arc::clone(&before.models),
         )
       });
       // It reads files.
@@ -176,14 +185,16 @@ impl Snapshot {
         let before = before.as_ref();
         let tls = before.map(|(tls, ..)| &**tls);
         let files = before.map(|(_, files, ..)| &**files);
-        let access = before.map(|(_, _, access, _)| &**access);
-        let waf = before.map(|(.., waf)| &**waf);
+        let access = before.map(|(_, _, access, ..)| &**access);
+        let waf = before.map(|(.., waf, _)| &**waf);
+        let models = before.map(|(.., models)| &**models);
         Ok::<_, String>((
           Tls::load(&config, tls)?,
           Files::load(&config, files)?,
           Plugins::load(&config.plugins, plugins.as_deref())?,
           Access::load(&config, access, outside)?,
           Waf::load(&config, waf)?,
+          Models::new(&config, models)?,
         ))
       })
       .await
@@ -249,6 +260,7 @@ impl Snapshot {
     let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
       devices: Devices::new(&config, before.map(|before| &before.devices)),
+      models: Arc::new(models),
       proxies,
       caches,
       doors: before
@@ -279,30 +291,6 @@ impl Snapshot {
       counters,
       outdated,
     })
-  }
-
-  /// The streams on an address.
-  pub fn streams(&self, protocol: Protocol, address: SocketAddr) -> impl Iterator<Item = &Stream> {
-    let streams = self.config.streams.iter();
-    streams.filter(move |stream| {
-      stream.enabled && stream.protocol == protocol && stream.listen.contains(&address)
-    })
-  }
-
-  /// Which address of the config a client means. All addresses of a port share one socket if
-  /// `0.0.0.0` is one of them, and then `local`, what the client sent to, tells them apart.
-  pub fn nearest(&self, protocol: Protocol, open: SocketAddr, local: SocketAddr) -> SocketAddr {
-    if !open.ip().is_unspecified() {
-      return open;
-    }
-    let is_there = match protocol {
-      Protocol::Tcp => self.config.listeners.iter().any(|one| one.address == local),
-      Protocol::Udp => {
-        let mut listeners = self.config.udp_listeners.iter();
-        listeners.any(|one| one.address == local)
-      }
-    };
-    if is_there { local } else { open }
   }
 
   /// Turns true when a connection that starts now has to end.

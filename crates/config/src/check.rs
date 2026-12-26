@@ -10,6 +10,9 @@ use limentin_base::Name;
 use limentin_expression::{Field, Template};
 
 use crate::access::{check_api_keys, check_credentials, check_sign_in, check_tokens};
+use crate::ai::{
+  check_ai, check_ai_pools, check_mcp, check_picker, check_pickers, check_providers,
+};
 use crate::cache::{Cache, check_cache};
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
@@ -196,6 +199,32 @@ pub fn check(file: file::File) -> Result<Config> {
     }
   }
 
+  let ai_providers = check_providers(file.ai_providers, &known)?;
+  let ai = check_ai(file.ai, &ai_providers, &known)?;
+  let mcp = check_mcp(file.mcp, &known)?;
+  check_ai_pools(&ai_providers, &mcp, &pools)?;
+  check_pickers(&pools)?;
+  for server in &virtual_servers {
+    for route in &server.routes {
+      let ways = [
+        (
+          "ai",
+          &route.ai,
+          ai.iter().map(|one| &one.name).collect::<Vec<_>>(),
+        ),
+        ("mcp", &route.mcp, mcp.iter().map(|one| &one.name).collect()),
+      ];
+      for (what, name, all) in ways {
+        if let Some(name) = name.as_ref().filter(|name| !all.contains(name)) {
+          return wrong(format!(
+            "virtual server {}: route {}: there is no {what} named {name}",
+            server.name, route.path
+          ));
+        }
+      }
+    }
+  }
+
   let mut trusted_proxies = Vec::new();
   for text in &file.trusted_proxies {
     let Some(network) = Network::parse(text) else {
@@ -315,6 +344,9 @@ pub fn check(file: file::File) -> Result<Config> {
     streams,
     forward_proxies,
     mqtt,
+    ai_providers,
+    ai,
+    mcp,
     certificates,
     acme,
     virtual_servers,
@@ -1045,6 +1077,10 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       .agent
       .map(|agent| check_agent(&what, &agent))
       .transpose()?,
+    picker: pool
+      .picker
+      .map(|picker| check_picker(&what, &picker))
+      .transpose()?,
     http2,
     http3,
     tls,
@@ -1362,7 +1398,12 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     };
     let files = route.files.map(|files| check_files(&place, files));
     let files = files.transpose()?;
-    let has_way = pool.is_some() || files.is_some() || route.mqtt.is_some();
+    let ways = [&route.mqtt, &route.ai, &route.mcp];
+    let ways = ways.iter().filter(|way| way.is_some()).count();
+    if ways > 1 {
+      return wrong(format!("{place}: it can have only one of mqtt, ai and mcp"));
+    }
+    let has_way = pool.is_some() || files.is_some() || ways > 0;
     if !has_way && !rules.iter().any(answers) {
       return wrong(format!(
         "{place}: it needs a pool, files, or a rule without a condition that gives the answer"
@@ -1394,6 +1435,14 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       mqtt: match &route.mqtt {
         None => None,
         Some(name) => Some(check_name("mqtt", name)?),
+      },
+      ai: match &route.ai {
+        None => None,
+        Some(name) => Some(check_name("ai", name)?),
+      },
+      mcp: match &route.mcp {
+        None => None,
+        Some(name) => Some(check_name("mcp", name)?),
       },
     });
   }

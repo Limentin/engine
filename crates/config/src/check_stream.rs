@@ -269,7 +269,7 @@ pub fn check_pools(
   }
 }
 
-fn check_http_pool(user: &str, pool: &Pool) -> Result<()> {
+pub fn check_http_pool(user: &str, pool: &Pool) -> Result<()> {
   let start = pool.tls.as_ref().and_then(|tls| tls.start);
   let what = match (&pool.source, start) {
     // Requests of several clients share a connection.

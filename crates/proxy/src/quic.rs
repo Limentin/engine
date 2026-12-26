@@ -265,7 +265,7 @@ async fn serve(
   held: Held,
 ) -> Result<(), String> {
   let snapshot = gateway.snapshot();
-  let address = snapshot.nearest(Protocol::Tcp, address, local);
+  let address = snapshot.config.nearest(Protocol::Tcp, address, local);
   let tls = snapshot.tls.get(address).cloned();
   let Some((tls, config)) = tls.and_then(|tls| tls.http3.clone().map(|config| (tls, config)))
   else {

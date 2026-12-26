@@ -1,6 +1,6 @@
 # Engine
 
-Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 15 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, TCP and UDP for everything that isn't HTTP, plugins in a sandbox, a cache, files from disk, sign-in with an identity provider, tokens, keys and signed links, a filter for attacks and bots, a forward proxy for the way out, and connected devices with MQTT. In a Kubernetes cluster, the repository `kubernetes` runs it. The repository `plugins` has the kit to write plugins, and the first ones.
+Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 16 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, TCP and UDP for everything that isn't HTTP, plugins in a sandbox, a cache, files from disk, sign-in with an identity provider, tokens, keys and signed links, a filter for attacks and bots, a forward proxy for the way out, connected devices with MQTT, and routing to AI models with budgets. In a Kubernetes cluster, the repository `kubernetes` runs it. The repository `plugins` has the kit to write plugins, and the first ones.
 
 ```bash
 ./check.sh                    # everything that must pass before a push
@@ -22,6 +22,7 @@ python3 demos/step_13.py      # an application with a hole gets a filter, which 
 python3 demos/step_14.py      # cargo and a browser reach only listed sites through the gateway
 sudo demos/step_14_transparent.sh  # the same for clients that know nothing of it, on Linux
 python3 demos/step_15.py      # 10,000 devices and two brokers, and one broker is drained
+python3 demos/step_16.py      # two model servers and an outside provider, and nobody notices who stops
 python3 comparison/compare.py  # the same answers as NGINX for the same requests
 comparison/cache-tests/run.sh <folder>  # the public tests for HTTP caches
 python3 comparison/attack-filter/run.py <folder>  # the tests of the OWASP rules

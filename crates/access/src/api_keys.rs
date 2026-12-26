@@ -3,14 +3,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use limentin_base::{Utc, write_secret};
-use limentin_config::{ApiKeys as Config, Period, Quota};
+use limentin_base::write_secret;
+use limentin_config::{ApiKeys as Config, Quota};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-
-const DAY: u64 = 24 * 60 * 60;
 
 /// Somebody with a key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,7 +134,7 @@ impl ApiKeys {
   /// Takes one request from the quota of somebody. `None` if there is none.
   pub fn take(&self, holder: &Holder, now: SystemTime) -> Option<Left> {
     let quota = self.config.plans.get(holder.plan.as_ref()?)?;
-    let (start, end) = period(quota.per, now);
+    let (start, end) = quota.per.around(now);
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default();
     let mut usage = self.usage();
     // Two keys of the same name share it. There are never more names than lines in the file.
@@ -196,40 +194,19 @@ fn read_usage(file: &Path) -> Result<HashMap<String, (u64, u32)>, String> {
   }
 }
 
-/// The first second of the period around `now`, and the first one after it.
-fn period(per: Period, now: SystemTime) -> (u64, u64) {
-  let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-  let every = |length: u64| {
-    let start = seconds - seconds % length;
-    (start, start + length)
-  };
-  match per {
-    Period::Minute => every(60),
-    Period::Hour => every(60 * 60),
-    Period::Day => every(DAY),
-    Period::Month => {
-      let day = |day: u64| {
-        let date = Utc::from(UNIX_EPOCH + Duration::from_secs(day * DAY)).date();
-        date
-          .rsplit('-')
-          .next()
-          .and_then(|day| day.parse::<u64>().ok())
-      };
-      let today = seconds / DAY;
-      let start = (today + 1).saturating_sub(day(today).unwrap_or(1));
-      let end = (start + 28..=start + 31).find(|next| day(*next) == Some(1));
-      (start * DAY, end.unwrap_or(start + 31) * DAY)
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests {
   use std::collections::BTreeMap;
   use std::fs;
   use std::path::PathBuf;
 
+  use std::time::Duration;
+
+  use limentin_config::Period;
+
   use super::*;
+
+  const DAY: u64 = 24 * 60 * 60;
 
   fn at(seconds: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(seconds)
@@ -308,17 +285,5 @@ mod tests {
     assert_eq!(take(&reloaded, DAY - 1), (0, true));
     assert_eq!(take(&reloaded, DAY), (1, false));
     clean(&config);
-  }
-
-  #[test]
-  fn knows_when_periods_begin() {
-    // 2024-02-29T23:59:59
-    let now = at(1_709_251_199);
-    assert_eq!(period(Period::Minute, now), (1_709_251_140, 1_709_251_200));
-    assert_eq!(period(Period::Day, now), (1_709_164_800, 1_709_251_200));
-    // 2024-02-01 and 2024-03-01
-    assert_eq!(period(Period::Month, now), (1_706_745_600, 1_709_251_200));
-    let next = period(Period::Month, at(1_709_251_200));
-    assert_eq!(next, (1_709_251_200, 1_709_251_200 + 31 * DAY));
   }
 }

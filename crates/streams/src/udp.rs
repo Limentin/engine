@@ -1,4 +1,4 @@
-//! UDP has no connections, so the gateway makes sessions out of it: datagrams from one address and
+//! UDP has no connections, so the house makes sessions out of it: datagrams from one address and
 //! port of a client go to the same server, and what comes back goes to that client.
 
 use std::io;
@@ -18,7 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::gateway::Gateway;
+use crate::House;
 use crate::talk::{Between, Passes, Talk, Verdict, may_try_again};
 use crate::tcp::address_of;
 
@@ -38,14 +38,16 @@ pub struct Running {
 }
 
 impl Running {
-  pub fn start(options: UdpListener, socket: Socket, gateway: Arc<Gateway>) -> io::Result<Self> {
+  /// # Errors
+  /// When the socket has no address.
+  pub fn start(options: UdpListener, socket: Socket, house: Arc<dyn House>) -> io::Result<Self> {
     let local = socket.local_addr()?;
     let (stop, stopped) = oneshot::channel();
     let task = tokio::spawn(run(
       Arc::new(socket),
       options.address,
       local.port(),
-      gateway,
+      house,
       stopped,
     ));
     Ok(Self {
@@ -57,6 +59,7 @@ impl Running {
   }
 
   /// Takes nothing new. The task ends once every session has the answers that it waits for.
+  #[must_use]
   pub fn stop(self) -> JoinHandle<()> {
     let _ = self.stop.send(());
     self.task
@@ -67,7 +70,7 @@ async fn run(
   socket: Arc<Socket>,
   address: SocketAddr,
   port: u16,
-  gateway: Arc<Gateway>,
+  house: Arc<dyn House>,
   mut stopped: oneshot::Receiver<()>,
 ) {
   let mut sessions = Sessions::default();
@@ -93,8 +96,8 @@ async fn run(
           let Some(datagram) = sessions.pass(&key, came.datagrams) else {
             continue;
           };
-          let Some(place) = gateway.udp_places.try_take() else {
-            gateway.udp_places.refuse();
+          let Some(place) = house.udp_places().try_take() else {
+            house.udp_places().refuse();
             continue;
           };
           let (number, receiver) = sessions.open(key);
@@ -111,9 +114,9 @@ async fn run(
             is_closed: false,
             _place: place,
           };
-          let (over, gateway) = (over.clone(), Arc::clone(&gateway));
+          let (over, house) = (over.clone(), Arc::clone(&house));
           tokio::spawn(async move {
-            session.run(gateway).await;
+            session.run(house).await;
             let _ = over.send((key, number));
           });
         }
@@ -163,19 +166,21 @@ impl Count {
 }
 
 impl Session {
-  async fn run(mut self, gateway: Arc<Gateway>) {
-    let snapshot = gateway.snapshot();
-    let listen = snapshot.nearest(Protocol::Udp, self.between.listen, self.between.local);
+  async fn run(mut self, house: Arc<dyn House>) {
+    let rooms = house.rooms();
+    let listen = rooms
+      .config()
+      .nearest(Protocol::Udp, self.between.listen, self.between.local);
     self.between.listen = listen;
-    let streams = &snapshot.config.streams;
+    let streams = &rooms.config().streams;
     let Some(stream) = select_stream(streams, Protocol::Udp, listen, None).cloned() else {
       return;
     };
-    let mut talk = Talk::new(Some(gateway), &stream, self.between.clone());
-    let Some(_inside) = talk.enter(&snapshot, &stream) else {
+    let mut talk = Talk::new(Some(house), &stream, self.between.clone());
+    let Some(_inside) = talk.enter(&*rooms, &stream) else {
       return;
     };
-    let (verdict, passes) = talk.decide(&snapshot, &stream);
+    let (verdict, passes) = talk.decide(&*rooms, &stream);
     let pool = match verdict {
       Verdict::Refuse => return,
       Verdict::Answer(answer) => {
@@ -187,9 +192,9 @@ impl Session {
         }
         return;
       }
-      Verdict::Pool(pool) => snapshot.pools.get(&pool).cloned(),
+      Verdict::Pool(pool) => rooms.pools().get(&pool).cloned(),
     };
-    drop(snapshot);
+    drop(rooms);
     if let Some(pool) = pool {
       self.talk_with(&pool, &stream, &mut talk, &passes).await;
     }

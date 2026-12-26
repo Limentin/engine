@@ -112,6 +112,20 @@ pub enum Field {
   MqttVersion,
   MqttGroup,
   MqttEnd,
+  /// Of a request to an AI model: what the client asked for, the model and the provider that
+  /// answered, what it read (and had in its cache) and wrote, what that costs, and the
+  /// milliseconds until its first word.
+  AiModel,
+  AiTarget,
+  AiProvider,
+  AiInput,
+  AiCached,
+  AiOutput,
+  AiCost,
+  AiFirstWord,
+  /// Of a message to an MCP server, and of its tool, prompt or resource.
+  McpMethod,
+  McpName,
   /// Of a `WebRTC` call: which one it was, the media packets that came, didn't come, or came after
   /// a later one, the most uneven stream, the way there and back to the client and to the server,
   /// and why it ended.
@@ -152,7 +166,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 61] = [
+const PLAIN: [(&str, Field); 71] = [
   ("bot", Field::Bot),
   ("filter.result", Field::FilterResult),
   ("filter.score", Field::FilterScore),
@@ -184,6 +198,16 @@ const PLAIN: [(&str, Field); 61] = [
   ("mqtt.version", Field::MqttVersion),
   ("mqtt.group", Field::MqttGroup),
   ("mqtt.end", Field::MqttEnd),
+  ("ai.model", Field::AiModel),
+  ("ai.target", Field::AiTarget),
+  ("ai.provider", Field::AiProvider),
+  ("ai.tokens_in", Field::AiInput),
+  ("ai.tokens_cached", Field::AiCached),
+  ("ai.tokens_out", Field::AiOutput),
+  ("ai.cost", Field::AiCost),
+  ("ai.first_word_ms", Field::AiFirstWord),
+  ("mcp.method", Field::McpMethod),
+  ("mcp.name", Field::McpName),
   ("call.id", Field::CallId),
   ("call.packets", Field::CallPackets),
   ("call.lost", Field::CallLost),
@@ -217,7 +241,7 @@ const PLAIN: [(&str, Field); 61] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, tls.client_name, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -290,6 +314,11 @@ impl Field {
         | Self::CallClientTime
         | Self::CallServerTime
         | Self::FilterScore
+        | Self::AiInput
+        | Self::AiCached
+        | Self::AiOutput
+        | Self::AiCost
+        | Self::AiFirstWord
         | Self::Counter(_)
         | Self::Random
     )
@@ -368,12 +397,22 @@ impl Field {
       | Self::FilterResult
       | Self::FilterScore
       | Self::Refusal
+      | Self::AiModel
+      | Self::AiTarget
+      | Self::AiProvider
+      | Self::McpMethod
+      | Self::McpName
       | Self::FilterRules => Moment::Answer,
       Self::Duration
       | Self::BytesSent
       | Self::BytesReceived
       | Self::Finished
       | Self::MqttEnd
+      | Self::AiInput
+      | Self::AiCached
+      | Self::AiOutput
+      | Self::AiCost
+      | Self::AiFirstWord
       | Self::SessionStreams
       | Self::SessionDatagrams
       | Self::SessionLost

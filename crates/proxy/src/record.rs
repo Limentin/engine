@@ -20,8 +20,6 @@ use serde_json::{Map, Value, json};
 
 use crate::facts::{End, Known};
 use crate::session::Totals;
-use crate::snapshot::Snapshot;
-use crate::talk::{Seen, Talk};
 
 /// The most of a body that a capture shows.
 pub const CAPTURED_BODY: usize = 4096;
@@ -38,7 +36,7 @@ pub struct Observer {
   /// For requests that no virtual server took.
   others: Arc<Requests>,
   pub sessions: Arc<Totals>,
-  connections: HashMap<Name, Arc<Connections>>,
+  pub connections: HashMap<Name, Arc<Connections>>,
 }
 
 impl Observer {
@@ -98,6 +96,7 @@ impl Observer {
 
 /// A request as one person sees it who looks for an error.
 fn picture(known: &Known, bodies: bool) -> Value {
+  let bodies = bodies && !known.is_private;
   let names = SECRETS.map(str::to_owned);
   let headers = |headers: &HeaderMap| {
     let mut all = Map::new();
@@ -147,41 +146,6 @@ fn picture(known: &Known, bodies: bool) -> Value {
     })),
     "milliseconds": known.started.elapsed().as_millis(),
   })
-}
-
-fn picture_of_talk(talk: &Talk) -> Value {
-  let host = talk.tls.as_ref().and_then(|tls| tls.host.as_deref());
-  let hello = talk.hello.as_ref();
-  json!({
-    "id": talk.id(),
-    "client": talk.between.client.to_string(),
-    "stream": talk.stream.as_str(),
-    "protocol": talk.protocol.name(),
-    "address": talk.between.local.to_string(),
-    "tls_host": host.or_else(|| hello?.host.as_deref()),
-    "status": talk.status.as_u16(),
-    "server": talk.server,
-    "bytes_received": talk.received,
-    "bytes_sent": talk.sent,
-    "finished": talk.finished,
-    "milliseconds": talk.started.elapsed().as_millis(),
-  })
-}
-
-/// The same for a connection or a session of a stream.
-pub fn talk_is_over(snapshot: &Snapshot, talk: &Talk) {
-  let observer = &snapshot.observer;
-  if let Some(numbers) = observer.connections.get(&talk.stream) {
-    let time = talk.started.elapsed();
-    numbers.add(talk.status, time, talk.received, talk.sent);
-  }
-  let seen = Seen { talk, snapshot };
-  if !observer.logs.is_empty() {
-    observer.logs.write(&seen, Some(&talk.stream));
-  }
-  if !observer.captures.is_empty() {
-    observer.captures.show(&seen, |_| picture_of_talk(talk));
-  }
 }
 
 /// Called once for each request, whatever became of it.
@@ -243,7 +207,7 @@ pub fn before_now(time: Duration) -> SystemTime {
 
 /// The same body, which tells the end of its request. `known` goes when the body goes.
 pub fn tell_the_end(body: Body, mut known: Known) -> Body {
-  let keep = !known.snapshot.observer.captures.is_empty();
+  let keep = !known.snapshot.observer.captures.is_empty() && !known.is_private;
   known.end = Some(End {
     bytes: 0,
     finished: body.is_end_stream(),

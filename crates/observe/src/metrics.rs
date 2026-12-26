@@ -68,6 +68,43 @@ impl Connections {
   }
 }
 
+/// How often a value was up to each of some bounds.
+pub struct Histogram {
+  bounds: &'static [f64],
+  counts: Vec<AtomicU64>,
+  all: AtomicU64,
+  /// In millionths.
+  sum: AtomicU64,
+}
+
+impl Histogram {
+  /// `bounds` from the least to the most.
+  #[must_use]
+  pub fn new(bounds: &'static [f64]) -> Self {
+    Self {
+      bounds,
+      counts: bounds.iter().map(|_| AtomicU64::new(0)).collect(),
+      all: AtomicU64::new(0),
+      sum: AtomicU64::new(0),
+    }
+  }
+
+  #[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "what doesn't fit becomes the least or the most"
+  )]
+  pub fn add(&self, value: f64) {
+    let place = self.bounds.iter().position(|bound| value <= *bound);
+    if let Some(count) = place.and_then(|place| self.counts.get(place)) {
+      count.fetch_add(1, Ordering::Relaxed);
+    }
+    self.all.fetch_add(1, Ordering::Relaxed);
+    let millionths = (value * 1_000_000.0) as u64;
+    self.sum.fetch_add(millionths, Ordering::Relaxed);
+  }
+}
+
 /// A page in the text format of Prometheus.
 #[derive(Default)]
 pub struct Page {
@@ -104,6 +141,27 @@ impl Page {
     }
     let end = if labels.is_empty() { "" } else { "}" };
     let _ = writeln!(self.text, "{end} {value}");
+  }
+
+  /// All with the same name have to follow each other here too.
+  #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+  pub fn histogram(&mut self, name: &str, help: &str, labels: &[(&str, &str)], values: &Histogram) {
+    self.about(name, "histogram", help);
+    let read = |number: &AtomicU64| number.load(Ordering::Relaxed) as f64;
+    let bucket = format!("{name}_bucket");
+    let mut line = |bound: &str, value| {
+      let labels: Vec<_> = labels.iter().copied().chain([("le", bound)]).collect();
+      self.line(&bucket, &labels, value);
+    };
+    let mut sum = 0.0;
+    for (bound, count) in values.bounds.iter().zip(&values.counts) {
+      sum += read(count);
+      line(&bound.to_string(), sum);
+    }
+    let all = read(&values.all);
+    line("+Inf", all);
+    self.line(&format!("{name}_sum"), labels, read(&values.sum) / 1e6);
+    self.line(&format!("{name}_count"), labels, all);
   }
 
   /// The numbers of all virtual servers.
@@ -262,5 +320,23 @@ mod tests {
       assert!(text.contains(line), "{line}\n{text}");
     }
     assert_eq!(text.matches("# TYPE limentin_answers_total").count(), 1);
+  }
+
+  #[test]
+  fn a_histogram_counts_up_to_each_bound() {
+    let times = Histogram::new(&[0.5, 1.0]);
+    for time in [0.25, 0.5, 0.75, 9.0] {
+      times.add(time);
+    }
+    let mut page = Page::default();
+    page.histogram("word_seconds", "Time.", &[("ai", "a")], &times);
+    let expected = "# HELP limentin_word_seconds Time.\n\
+      # TYPE limentin_word_seconds histogram\n\
+      limentin_word_seconds_bucket{ai=\"a\",le=\"0.5\"} 2\n\
+      limentin_word_seconds_bucket{ai=\"a\",le=\"1\"} 3\n\
+      limentin_word_seconds_bucket{ai=\"a\",le=\"+Inf\"} 4\n\
+      limentin_word_seconds_sum{ai=\"a\"} 10.5\n\
+      limentin_word_seconds_count{ai=\"a\"} 4\n";
+    assert_eq!(page.into_text(), expected);
   }
 }

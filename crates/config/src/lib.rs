@@ -2,6 +2,7 @@
 //! A [`Config`] that exists is valid.
 
 mod access;
+mod ai;
 mod cache;
 mod check;
 mod check_health;
@@ -32,14 +33,15 @@ use limentin_base::Name;
 
 pub use limentin_config_file::SECRETS;
 use limentin_config_file::{
-  self as file, access as file_access, filter as file_filter, forward as file_forward,
-  mqtt as file_mqtt, rule as file_rule,
+  self as file, access as file_access, ai as file_ai, filter as file_filter,
+  forward as file_forward, mqtt as file_mqtt, rule as file_rule,
 };
 
 pub use access::{
   Algorithm, ApiKeys, Cors, CredentialKind, Credentials, Issuer, Origin, Period, Quota,
   SecurityHeaders, SignIn, SignedLink, TokenKeys, Tokens,
 };
+pub use ai::{Ai, Budget, Mcp, McpTools, Model, Most, Pattern, Picker, Price, Provider, Target};
 pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
 pub use files::Files;
@@ -67,6 +69,9 @@ pub struct Config {
   pub streams: Vec<Stream>,
   pub forward_proxies: Vec<ForwardProxy>,
   pub mqtt: Vec<Mqtt>,
+  pub ai_providers: Vec<Provider>,
+  pub ai: Vec<Ai>,
+  pub mcp: Vec<Mcp>,
   pub pools: Vec<Pool>,
   /// One for every TCP address that an enabled virtual server, stream or forward proxy listens on.
   pub listeners: Vec<Listener>,
@@ -302,6 +307,10 @@ pub struct Route {
   pub webrtc: Option<Name>,
   /// Which [`Mqtt`] takes the devices that come here over a WebSocket.
   pub mqtt: Option<Name>,
+  /// Whose models answer here: one of [`Ai`].
+  pub ai: Option<Name>,
+  /// Which [`Mcp`] looks at the calls of tools.
+  pub mcp: Option<Name>,
 }
 
 /// The limits of one session.
@@ -345,6 +354,8 @@ pub struct Pool {
   pub source: Source,
   /// Asks a small program on each server how much it can take.
   pub agent: Option<Agent>,
+  /// Somebody else who chooses the server for each request.
+  pub picker: Option<Picker>,
 }
 
 /// Whether the servers of a pool speak HTTP/3, on the same port number as TCP.
@@ -578,6 +589,35 @@ pub struct Limits {
 }
 
 impl Config {
+  /// The streams on an address.
+  pub fn streams_at(
+    &self,
+    protocol: Protocol,
+    address: SocketAddr,
+  ) -> impl Iterator<Item = &Stream> {
+    let streams = self.streams.iter();
+    streams.filter(move |stream| {
+      stream.enabled && stream.protocol == protocol && stream.listen.contains(&address)
+    })
+  }
+
+  /// Which address of the config a client means. All addresses of a port share one socket if
+  /// `0.0.0.0` is one of them, and then `local`, what the client sent to, tells them apart.
+  #[must_use]
+  pub fn nearest(&self, protocol: Protocol, open: SocketAddr, local: SocketAddr) -> SocketAddr {
+    if !open.ip().is_unspecified() {
+      return open;
+    }
+    let is_there = match protocol {
+      Protocol::Tcp => self.listeners.iter().any(|one| one.address == local),
+      Protocol::Udp => {
+        let mut listeners = self.udp_listeners.iter();
+        listeners.any(|one| one.address == local)
+      }
+    };
+    if is_there { local } else { open }
+  }
+
   /// # Errors
   /// Says what is wrong, and where, in words for the person who wrote the file.
   pub fn parse(text: &str) -> Result<Self, ConfigError> {

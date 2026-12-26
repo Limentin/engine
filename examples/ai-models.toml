@@ -1,0 +1,122 @@
+# Models behind one address: two servers of our own, and somebody else when they can't.
+# Programs talk to it as they would to OpenAI: http://127.0.0.1:8080/v1/chat/completions
+#
+#   limentin check examples/ai-models.toml
+
+[[virtual_servers]]
+name = "models"
+listen = "127.0.0.1:8080"
+rules = [
+  # Who asks? Everything after this knows ${user}.
+  { api_key = "programs" },
+  # The client learns which provider answered.
+  { answer_headers = { set = { x-provider = "${ai.provider}" } } },
+]
+routes = [
+  # `/v1/models` lists the models. Other paths: chat/completions, responses, completions,
+  # embeddings, and messages for programs that talk like those of Anthropic.
+  { path = "/v1", ai = "models" },
+  # Tools that a model may call, over MCP.
+  { path = "/tools", mcp = "tools" },
+]
+
+[[api_keys]]
+name = "programs"
+file = "/etc/limentin/programs"                   # lines of `limentin key <name>`
+# Where programs for OpenAI put their key.
+from = "${header.authorization}"
+
+# -- Who has models -------------------------------------------------------------------------------
+
+[[ai_providers]]
+name = "own"
+pool = "own"
+# vLLM, SGLang and llama.cpp say there how many requests wait and how much memory is in use. The
+# gateway then chooses the server that will be done first, and prefers the one that has read the
+# start of the prompt before.
+load_path = "/metrics"
+
+[[ai_providers]]
+name = "outside"
+pool = "outside"
+# Requests and answers are translated from and to the words of OpenAI.
+speaks = "anthropic"                              # or "openai", which is what it is without this line
+# base_path = "/v1"                               # what stands before /chat/completions there
+# pass_headers = ["x-team"]                       # headers of a client that may go on to them
+# The gateway adds the key. Clients never see it, and what they send as a key never gets there.
+key_file = "/etc/limentin/outside.key"
+
+# -- Which model is which -------------------------------------------------------------------------
+
+[[ai]]
+name = "models"
+# How long somebody may take for the first word before the next one is asked. After the first word
+# nobody takes over any more, because the client has already read it.
+first_word_seconds = 30                           # 120 without this line
+# answer_seconds = 600                            # for the whole answer
+# largest_request_bytes = 33_554_432              # pictures are in it too
+# capture_prompts = true                          # else nobody finds prompts in logs and captures
+# What each user has used, so that a restart doesn't forget it.
+usage_file = "/var/lib/limentin/ai.json"
+
+[[ai.models]]
+name = "chat"
+# Other names for it. A star stands for any end.
+aliases = ["gpt-*", "assistant"]
+# The shares are in percent. The gateway tries one, then the others of `to`, then `otherwise`.
+to = [
+  { provider = "own", model = "qwen3-32b", share = 95 },
+  { provider = "own", model = "qwen3-32b-new", share = 5 },
+]
+# The prices are for a million tokens, in whatever money you think in.
+otherwise = [
+  { provider = "outside", model = "claude-opus-5-6", price = { input = 4, cached_input = 0.2, output = 20 } },
+]
+
+[[ai.models]]
+name = "best"
+# Only for some.
+when = "user == 'research'"
+to = [{ provider = "outside", model = "claude-opus-5-6", price = { input = 4, cached_input = 0.2, output = 20 } }]
+
+# Whoever is over one of these gets 429, with the time until it starts again.
+[[ai.budgets]]
+name = "each-day"
+by = "${user}"
+tokens = 2_000_000
+per = "day"
+
+[[ai.budgets]]
+name = "money"
+by = "${user}"
+cost = 50
+per = "month"
+
+# -- Tools ----------------------------------------------------------------------------------------
+
+[[mcp]]
+name = "tools"
+pool = "tools"
+# The first one that fits counts. What isn't allowed also isn't in the list that a program gets.
+tools = [
+  { when = "user == 'research'", allow = ["*"], deny = ["delete_*"] },
+  { allow = ["search", "read_*"] },
+]
+
+# -- Servers --------------------------------------------------------------------------------------
+
+[[pools]]
+name = "own"
+servers = ["10.0.0.11:8000", "10.0.0.12:8000"]
+# Instead of `load_path`, a program that speaks the Endpoint Picker Protocol can choose the server.
+# This is for the pool of a normal route. A pool of `[[ai_providers]]` can't have one.
+# picker = { pool = "picker", open = true, timeout_seconds = 10 }
+
+[[pools]]
+name = "outside"
+servers = ["api.anthropic.com:443"]
+tls = {}
+
+[[pools]]
+name = "tools"
+servers = ["10.0.0.21:9000", "10.0.0.22:9000"]

@@ -1,27 +1,31 @@
 //! What would become of a connection to a stream, without making one.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+use http::Uri;
 use limentin_client::TlsFacts;
 use limentin_config::{Action, Condition, Protocol, Rule};
 use limentin_expression::{Facts, Found};
 use limentin_rules::select_stream;
 use limentin_stream::Hello;
 
-use crate::explain::Question;
-use crate::snapshot::Snapshot;
+use crate::Rooms;
 use crate::talk::{Between, Seen, Talk};
 
 /// `tcp://db.example.com:5432` is a connection to that port, with that host in its TLS.
-pub fn explain_stream(
-  snapshot: &Snapshot,
-  question: &Question,
+///
+/// # Errors
+/// When the address says too little.
+pub fn explain(
+  rooms: &dyn Rooms,
+  url: &Uri,
+  client: Option<IpAddr>,
   protocol: Protocol,
 ) -> Result<Vec<String>, String> {
-  let host = question.url.authority().ok_or("the address has no host")?;
+  let host = url.authority().ok_or("the address has no host")?;
   let port = host.port_u16().ok_or("the address needs a port")?;
   let host = host.host().to_ascii_lowercase();
-  let config = &snapshot.config;
+  let config = rooms.config();
   let streams = || {
     let streams = config.streams.iter();
     streams.filter(move |stream| stream.enabled && stream.protocol == protocol)
@@ -37,7 +41,7 @@ pub fn explain_stream(
     let protocol = protocol.name();
     return Ok(vec![format!("no stream listens on {protocol} port {port}")]);
   };
-  let is_name = protocol == Protocol::Tcp && host.parse::<std::net::IpAddr>().is_err();
+  let is_name = protocol == Protocol::Tcp && host.parse::<IpAddr>().is_err();
   let host = is_name.then_some(host);
   let Some(stream) = select_stream(&config.streams, protocol, listen, host.as_deref()) else {
     return Ok(vec![format!(
@@ -45,7 +49,7 @@ pub fn explain_stream(
       host.as_deref().unwrap_or("that is missing here")
     )]);
   };
-  let client = question.client.unwrap_or(Ipv4Addr::LOCALHOST.into());
+  let client = client.unwrap_or(Ipv4Addr::LOCALHOST.into());
   let between = Between {
     listen,
     local: listen,
@@ -58,14 +62,11 @@ pub fn explain_stream(
       host,
       alpn: Vec::new(),
     });
-  } else if snapshot.tls.get(listen).is_some() {
+  } else if rooms.tls().get(listen).is_some() {
     talk.tls = Some(TlsFacts::imagined(host.as_deref().unwrap_or("")));
   }
   let mut lines = vec![format!("stream {} on {listen} takes it", stream.name)];
-  let seen = Seen {
-    talk: &talk,
-    snapshot,
-  };
+  let seen = Seen { talk: &talk, rooms };
   let mut pool = stream.pool.as_ref();
   for rule in &stream.rules {
     if !says_yes(rule, seen, &mut lines) {

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use http::StatusCode;
-use limentin_client::write_header;
+use limentin_client::{end_tls, write_header};
 use limentin_config::{Limits, Protocol, StartTls, Stream};
 use limentin_rules::select_stream;
 use limentin_stream::{End, Rewind, Started, carry, carry_changed, read_hello, wait_for_tls};
@@ -15,12 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::forward::Ends;
-use crate::gateway::Gateway;
-use crate::listen::end_tls;
-use crate::plugins::{change_bytes, open_for_stream};
-use crate::snapshot::Snapshot;
 use crate::talk::{Between, Talk, Verdict, may_try_again};
+use crate::{House, Rooms, change_bytes};
 
 /// What an address without HTTP makes of a connection.
 pub enum Door {
@@ -30,28 +26,32 @@ pub enum Door {
   Http(Rewind<TcpStream>),
 }
 
-/// Lets in a connection to an address with streams.
+/// Lets in a connection to an address with streams. It has to end when `outdated` is ready.
+///
+/// # Errors
+/// When the client is refused before any stream has it.
 pub async fn let_in(
   mut client: TcpStream,
-  ends: &mut Ends,
-  snapshot: Arc<Snapshot>,
-  gateway: &Arc<Gateway>,
+  between: Between,
+  outdated: impl Future<Output = ()> + Send,
+  rooms: Arc<dyn Rooms>,
+  house: Arc<dyn House>,
 ) -> Result<Door, String> {
-  let address = ends.listen;
-  let limits = snapshot.config.limits.clone();
-  let has_tls = snapshot.tls.get(address).is_some();
-  let here = || snapshot.streams(Protocol::Tcp, address);
+  let address = between.listen;
+  let limits = rooms.config().limits.clone();
+  let has_tls = rooms.tls().get(address).is_some();
+  let here = || rooms.config().streams_at(Protocol::Tcp, address);
   let start = here().next().and_then(|stream| stream.start_tls);
   let is_passed = here().any(|stream| stream.pass_tls);
   if !has_tls && !is_passed {
-    let streams = &snapshot.config.streams;
+    let streams = &rooms.config().streams;
     let stream = select_stream(streams, Protocol::Tcp, address, None);
     let stream = stream.ok_or("no stream is here")?.clone();
-    let mut talk = Talk::new(Some(Arc::clone(gateway)), &stream, between(ends));
-    let Some(_inside) = talk.enter(&snapshot, &stream) else {
+    let mut talk = Talk::new(Some(house), &stream, between);
+    let Some(_inside) = talk.enter(&*rooms, &stream) else {
       return Ok(Door::Done);
     };
-    run(client, talk, ends, snapshot, &stream, &limits, None).await;
+    run(client, talk, outdated, rooms, &stream, &limits, None).await;
     return Ok(Door::Done);
   }
 
@@ -72,55 +72,46 @@ pub async fn let_in(
     .await
     .map_err(|_| "no TLS handshake in time".to_owned())??;
   let client = Rewind::new(head, client);
-  let streams = &snapshot.config.streams;
+  let streams = &rooms.config().streams;
   let host = hello.host.as_deref();
   let Some(stream) = select_stream(streams, Protocol::Tcp, address, host) else {
-    let mut servers = snapshot.config.virtual_servers.iter();
+    let mut servers = rooms.config().virtual_servers.iter();
     if servers.any(|server| server.enabled && server.listen.contains(&address)) {
       return Ok(Door::Http(client));
     }
     return Err(format!("no stream is for {}", host.unwrap_or("no host")));
   };
   let stream = stream.clone();
-  let mut talk = Talk::new(Some(Arc::clone(gateway)), &stream, between(ends));
+  let mut talk = Talk::new(Some(house), &stream, between);
   talk.hello = Some(hello);
   // Before the handshake, which costs more than all the rest.
-  let Some(_inside) = talk.enter(&snapshot, &stream) else {
+  let Some(_inside) = talk.enter(&*rooms, &stream) else {
     return Ok(Door::Done);
   };
   if stream.pass_tls {
-    run(client, talk, ends, snapshot, &stream, &limits, asked).await;
+    run(client, talk, outdated, rooms, &stream, &limits, asked).await;
     return Ok(Door::Done);
   }
-  end(client, talk, ends, snapshot, &stream, &limits).await?;
+  end(client, talk, outdated, rooms, &stream, &limits).await?;
   Ok(Door::Done)
-}
-
-fn between(ends: &Ends) -> Between {
-  Between {
-    listen: ends.listen,
-    local: ends.local,
-    client: ends.client,
-    private_link: ends.private_link.clone(),
-  }
 }
 
 /// The gateway speaks TLS with the client, and the server gets what was inside.
 async fn end(
   client: Rewind<TcpStream>,
   mut talk: Talk,
-  ends: &Ends,
-  snapshot: Arc<Snapshot>,
+  outdated: impl Future<Output = ()> + Send,
+  rooms: Arc<dyn Rooms>,
   stream: &Stream,
   limits: &Limits,
 ) -> Result<(), String> {
-  let config = snapshot.tls.for_stream(&stream.name, ends.listen);
-  let listener = snapshot.tls.get(ends.listen);
+  let config = rooms.tls().for_stream(&stream.name, talk.between.listen);
+  let listener = rooms.tls().get(talk.between.listen);
   let (config, listener) = config.zip(listener).ok_or("nobody can end TLS here")?;
-  let ended = end_tls(client, Arc::clone(config), listener, limits);
+  let ended = end_tls(client, Arc::clone(config), listener, limits.header_timeout);
   let (client, facts) = Box::pin(ended).await?;
   talk.tls = Some(facts);
-  run(client, talk, ends, snapshot, stream, limits, None).await;
+  run(client, talk, outdated, rooms, stream, limits, None).await;
   Ok(())
 }
 
@@ -128,15 +119,15 @@ async fn end(
 async fn run<S>(
   mut client: S,
   mut talk: Talk,
-  ends: &Ends,
-  snapshot: Arc<Snapshot>,
+  outdated: impl Future<Output = ()> + Send,
+  rooms: Arc<dyn Rooms>,
   stream: &Stream,
   limits: &Limits,
   asked: Option<StartTls>,
 ) where
   S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-  let (verdict, passes) = talk.decide(&snapshot, stream);
+  let (verdict, passes) = talk.decide(&*rooms, stream);
   let pool = match verdict {
     Verdict::Refuse => return,
     Verdict::Answer(answer) => {
@@ -151,22 +142,22 @@ async fn run<S>(
     Verdict::Pool(pool) => pool,
   };
   let mut plugins = Vec::new();
-  if let Some(gateway) = talk.gateway.as_ref().filter(|_| !passes.plugins.is_empty()) {
-    let open = open_for_stream(&passes.plugins, &talk, &snapshot, gateway, stream.idle);
-    let Some(opened) = Box::pin(open).await else {
+  if !passes.plugins.is_empty() {
+    let open = rooms.open_plugins(&passes.plugins, &talk, stream.idle);
+    let Some(opened) = open.await else {
       talk.status = StatusCode::INTERNAL_SERVER_ERROR;
       return;
     };
     plugins = opened;
   }
-  let connected = connect(&mut talk, &snapshot, stream, &pool, asked).await;
+  let connected = connect(&mut talk, &*rooms, stream, &pool, asked).await;
   let Some((wire, _taken)) = connected else {
     return;
   };
   // It may live long, and must not keep an old config alive.
-  drop(snapshot);
+  drop(rooms);
   let pace = |bytes| passes.limits.pace(bytes);
-  let (idle, stop) = (stream.idle, ends.is_outdated());
+  let (idle, stop) = (stream.idle, outdated);
   let carried = if plugins.is_empty() {
     carry(client, wire.stream, idle, pace, stop).await
   } else {
@@ -182,12 +173,12 @@ async fn run<S>(
 /// because nothing of it was sent yet.
 async fn connect(
   talk: &mut Talk,
-  snapshot: &Snapshot,
+  rooms: &dyn Rooms,
   stream: &Stream,
   pool: &limentin_base::Name,
   asked: Option<StartTls>,
 ) -> Option<(Wire, Taken)> {
-  let pool = snapshot.pools.get(pool)?;
+  let pool = rooms.pools().get(pool)?;
   let (client, local) = (talk.between.client, talk.between.local);
   let first = pool
     .send_proxy_protocol()

@@ -94,6 +94,7 @@ pub async fn open_session(
       tried: &tried,
       only: None,
       key: None,
+      scores: None,
     };
     let Ok(taken) = pool.take(&ask).await else {
       return Err(last);

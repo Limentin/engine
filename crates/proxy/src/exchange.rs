@@ -4,13 +4,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use http::request::Parts;
 use http::uri::PathAndQuery;
-use http::{Request, Response, StatusCode};
+use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::Either;
 use limentin_base::{Name, log};
 use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
 use limentin_quic::CallError;
-use limentin_upstream::{Ask, Pool, Purpose, Server, Taken, shape_http2};
+use limentin_upstream::{Ask, Pool, Purpose, Scores, Server, Taken, shape_http2};
 use tokio::time::{sleep, timeout};
 
 use crate::backend::{Backend, NoReply, Quic};
@@ -46,6 +46,17 @@ pub struct Exchange<'a> {
   way: Way,
   spans: &'a Spans,
   pool_name: Name,
+  pub choice: Choice<'a>,
+}
+
+/// What is special about a request, for those who know what is in it.
+#[derive(Default)]
+pub struct Choice<'a> {
+  /// Servers that already failed it.
+  pub avoid: &'a [SocketAddr],
+  pub scores: Option<&'a Scores<'a>>,
+  /// Whether another server can get it too, although its method doesn't promise that.
+  pub is_repeatable: bool,
 }
 
 /// Between whom a request travels, and how.
@@ -97,6 +108,7 @@ impl<'a> Exchange<'a> {
       way,
       spans: &snapshot.observer.spans,
       pool_name: pool.clone(),
+      choice: Choice::default(),
     })
   }
 
@@ -104,7 +116,7 @@ impl<'a> Exchange<'a> {
   pub async fn run(&self, nobody: Failure) -> Result<Answer, Failure> {
     let retry = self.pool.retry();
     let start = Instant::now();
-    let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut tried = self.choice.avoid.to_vec();
     let mut tries = 0;
     // What the client gets if no other server can do better.
     let mut last: Result<Answer, Failure> = Err(nobody);
@@ -129,7 +141,8 @@ impl<'a> Exchange<'a> {
       };
       let untouched = self.body.is_untouched();
       // A request that may have had an effect is never sent twice.
-      let repeatable = untouched && self.parts.method.is_idempotent();
+      let repeatable =
+        untouched && (self.choice.is_repeatable || self.parts.method.is_idempotent());
       match result {
         Ok(response) => {
           taken.answered(response.status());
@@ -167,6 +180,7 @@ impl<'a> Exchange<'a> {
       tried,
       only: self.way.only,
       key: None,
+      scores: self.choice.scores,
     };
     self.pool.take(&ask).await.ok()
   }
@@ -241,8 +255,19 @@ impl<'a> Exchange<'a> {
     result
   }
 
-  async fn send_once(&self, request: Request<Body>, taken: &Taken) -> Result<FromBackend, Trouble> {
+  async fn send_once(
+    &self,
+    mut request: Request<Body>,
+    taken: &Taken,
+  ) -> Result<FromBackend, Trouble> {
     let server = taken.server();
+    // Without the host of a client, the server is asked by its own name.
+    if request.uri().authority().is_none()
+      && !request.headers().contains_key(header::HOST)
+      && let Ok(host) = HeaderValue::from_str(&own_host(server))
+    {
+      request.headers_mut().insert(header::HOST, host);
+    }
     if let Some(quic) = &self.backend.quic
       && !self.way.websocket
     {
@@ -350,6 +375,13 @@ impl<'a> Exchange<'a> {
         Err(_) => return Err(Trouble::Silent),
       }
     }
+  }
+}
+
+fn own_host(server: Server<'_>) -> String {
+  match server.address.port() {
+    80 | 443 => server.host.to_owned(),
+    port => format!("{}:{port}", server.host),
   }
 }
 

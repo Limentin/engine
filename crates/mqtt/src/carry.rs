@@ -1,7 +1,9 @@
 //! The packets of one device on their way to its broker and back.
 
+use std::future::poll_fn;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -171,9 +173,17 @@ where
     hear: &hear,
   };
   let from_client = Packets::new(from_client, between.rest);
-  let end = tokio::select! {
-    end = way.up(from_client, leave) => end,
-    end = way.down(between.broker.packets) => end,
+  let end = {
+    let mut down = std::pin::pin!(way.down(between.broker.packets));
+    // The answer of the broker is here already. It takes its turn before a goodbye can, because a
+    // device may send something wrong before it has read that answer.
+    match poll_fn(|context| Poll::Ready(down.as_mut().poll(context))).await {
+      Poll::Ready(end) => end,
+      Poll::Pending => tokio::select! {
+        end = way.up(from_client, leave) => end,
+        end = down => end,
+      },
+    }
   };
   let goodbye = async {
     let _ = way.to_client.lock().await.shutdown().await;

@@ -1,6 +1,7 @@
 //! The config file as it is written, before any check. `config` checks it and makes a `Config`.
 
 pub mod access;
+pub mod ai;
 pub mod filter;
 pub mod forward;
 pub mod mqtt;
@@ -14,6 +15,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::ai::{Ai, Mcp, Provider};
 use crate::forward::ForwardProxy;
 use crate::mqtt::Mqtt;
 use crate::rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
@@ -57,6 +59,12 @@ pub struct File {
   pub forward_proxies: Vec<ForwardProxy>,
   #[serde(default)]
   pub mqtt: Vec<Mqtt>,
+  #[serde(default)]
+  pub ai_providers: Vec<Provider>,
+  #[serde(default)]
+  pub ai: Vec<Ai>,
+  #[serde(default)]
+  pub mcp: Vec<Mcp>,
   #[serde(default)]
   pub pools: Vec<Pool>,
   #[serde(default)]
@@ -349,6 +357,8 @@ pub struct Route {
   pub webtransport: WebTransport,
   pub webrtc: Option<String>,
   pub mqtt: Option<String>,
+  pub ai: Option<String>,
+  pub mcp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -547,6 +557,7 @@ pub struct Pool {
   pub resolve_seconds: u32,
   pub source: Option<OneOrMany>,
   pub agent: Option<Agent>,
+  pub picker: Option<ai::Picker>,
 }
 
 /// `true`, `false` or `"only"`.

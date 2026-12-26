@@ -425,6 +425,7 @@ fn page(gateway: &Gateway) -> String {
   limentin_calls::tell(&mut page, &status.webrtc);
   limentin_tunnels::tell(&mut page, &status.forward_proxies);
   limentin_devices::tell(&mut page, &status.mqtt);
+  limentin_models::tell(&mut page, &snapshot.models);
   plugins(&mut page, &snapshot);
   caches(&mut page, &snapshot);
   access(&mut page, &snapshot, &status.sign_ins);

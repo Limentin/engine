@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::{HeaderName, HeaderValue, Method, Uri};
-use limentin_base::Name;
+use limentin_base::{Name, Utc};
 use limentin_expression::{Moment, Template};
 
 use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
@@ -168,6 +168,52 @@ pub enum Period {
   Month,
 }
 
+const DAY: u64 = 24 * 60 * 60;
+
+impl Period {
+  pub(crate) fn parse(place: &str, text: &str) -> Result<Self> {
+    Ok(match text {
+      "minute" => Self::Minute,
+      "hour" => Self::Hour,
+      "day" => Self::Day,
+      "month" => Self::Month,
+      other => {
+        return wrong(format!(
+          "{place}: per is minute, hour, day or month, not {other:?}"
+        ));
+      }
+    })
+  }
+
+  /// The first second of the period around `now`, and the first one after it, since 1970.
+  #[must_use]
+  pub fn around(self, now: SystemTime) -> (u64, u64) {
+    let seconds = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let every = |length: u64| {
+      let start = seconds - seconds % length;
+      (start, start + length)
+    };
+    match self {
+      Self::Minute => every(60),
+      Self::Hour => every(60 * 60),
+      Self::Day => every(DAY),
+      Self::Month => {
+        let day = |day: u64| {
+          let date = Utc::from(UNIX_EPOCH + Duration::from_secs(day * DAY)).date();
+          date
+            .rsplit('-')
+            .next()
+            .and_then(|day| day.parse::<u64>().ok())
+        };
+        let today = seconds / DAY;
+        let start = (today + 1).saturating_sub(day(today).unwrap_or(1));
+        let end = (start + 28..=start + 31).find(|next| day(*next) == Some(1));
+        (start * DAY, end.unwrap_or(start + 31) * DAY)
+      }
+    }
+  }
+}
+
 /// What the gateway shows to a backend.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Credentials {
@@ -265,7 +311,7 @@ impl Origin {
 }
 
 /// `${...}` that is known when the head of the request is there.
-fn early(names: &Names, what: &str, text: Option<&String>) -> Result<Option<Template>> {
+pub fn early(names: &Names, what: &str, text: Option<&String>) -> Result<Option<Template>> {
   let Some(text) = text else { return Ok(None) };
   let template = names.template(what, text)?;
   if template.moment() != Moment::Request || template.uses_found() {
@@ -450,17 +496,7 @@ pub fn check_api_keys(keys: file::ApiKeys, names: &Names) -> Result<ApiKeys> {
   let mut plans = BTreeMap::new();
   for (plan, quota) in keys.plans {
     let place = format!("{what}: plan {plan}");
-    let per = match quota.per.as_str() {
-      "minute" => Period::Minute,
-      "hour" => Period::Hour,
-      "day" => Period::Day,
-      "month" => Period::Month,
-      other => {
-        return wrong(format!(
-          "{place}: per is minute, hour, day or month, not {other:?}"
-        ));
-      }
-    };
+    let per = Period::parse(&place, &quota.per)?;
     let requests = above_zero(&format!("{place}: requests"), quota.requests)?;
     plans.insert(plan, Quota { requests, per });
   }
@@ -776,5 +812,18 @@ mod tests {
       "it needs one of",
     );
     refused(rule, &more("token_url = \"https://x\"\n"), "client_id");
+  }
+
+  #[test]
+  fn knows_when_periods_begin() {
+    // 2024-02-29T23:59:59
+    let at = |seconds| UNIX_EPOCH + Duration::from_secs(seconds);
+    let now = at(1_709_251_199);
+    assert_eq!(Period::Minute.around(now), (1_709_251_140, 1_709_251_200));
+    assert_eq!(Period::Day.around(now), (1_709_164_800, 1_709_251_200));
+    // 2024-02-01 and 2024-03-01
+    assert_eq!(Period::Month.around(now), (1_706_745_600, 1_709_251_200));
+    let next = Period::Month.around(at(1_709_251_200));
+    assert_eq!(next, (1_709_251_200, 1_709_251_200 + 31 * DAY));
   }
 }
