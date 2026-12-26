@@ -79,7 +79,11 @@ mod tests {
   }
 
   async fn ask(address: SocketAddr, line: &str, headers: &str) -> Got {
-    let mut stream = TcpStream::connect(address).await.expect("a connection");
+    let stream = TcpStream::connect(address).await.expect("a connection");
+    ask_over(stream, line, headers).await
+  }
+
+  async fn ask_over(mut stream: TcpStream, line: &str, headers: &str) -> Got {
     let request = format!("{line} HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n{headers}\r\n");
     stream.write_all(request.as_bytes()).await.expect("sent");
     let head = timeout(SOON, read_head(&mut stream)).await;
@@ -180,8 +184,15 @@ mod tests {
     let line = "GET /a?cache-control=max-age=1";
     ask(web, line, "").await;
     sleep(Duration::from_millis(1100)).await;
-    let clients: Vec<_> = (0..1000)
-      .map(|_| tokio::spawn(ask(web, line, "")))
+    // macOS resets connections when more than 128 wait to be accepted, so they open one by one. The
+    // requests still come together.
+    let mut streams = Vec::new();
+    for _ in 0..1000 {
+      streams.push(TcpStream::connect(web).await.expect("a connection"));
+    }
+    let clients = streams.into_iter();
+    let clients: Vec<_> = clients
+      .map(|stream| tokio::spawn(ask_over(stream, line, "")))
       .collect();
     let mut ways: HashMap<String, usize> = HashMap::new();
     for client in clients {
