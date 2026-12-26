@@ -71,6 +71,7 @@ limentin-admin = { path = "crates/admin" }
 limentin-authority = { path = "crates/authority" }
 limentin-base = { path = "crates/base" }
 limentin-cache = { path = "crates/cache" }
+limentin-calls = { path = "crates/calls" }
 limentin-client = { path = "crates/client" }
 limentin-config = { path = "crates/config" }
 limentin-expression = { path = "crates/expression" }

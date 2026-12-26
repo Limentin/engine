@@ -90,6 +90,16 @@ pub fn text(status: &Status, version: u64) -> String {
 
   calls(&mut out, &status.webrtc);
   caches(&mut out, &status.caches);
+  if !status.sign_ins.is_empty() {
+    let head = ["SIGN-IN", "PROVIDER", "SESSIONS"];
+    let mut rows = vec![head.map(str::to_owned).to_vec()];
+    for one in &status.sign_ins {
+      let sessions = one.sessions.to_string();
+      rows.push(vec![one.name.clone(), one.issuer.clone(), sessions]);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+  }
 
   let mut rows = vec![
     [

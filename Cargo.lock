@@ -1459,6 +1459,7 @@ name = "limentin"
 version = "0.1.0"
 dependencies = [
  "http",
+ "limentin-access",
  "limentin-admin",
  "limentin-authority",
  "limentin-base",
@@ -1472,10 +1473,17 @@ dependencies = [
 name = "limentin-access"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "bcrypt",
+ "bytes",
  "getrandom 0.4.4",
  "hmac",
+ "http",
+ "limentin-base",
+ "limentin-config",
+ "limentin-request",
+ "serde_json",
  "sha-crypt",
  "sha2 0.11.3",
  "tokio",
@@ -1542,6 +1550,20 @@ dependencies = [
  "lru",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "limentin-calls"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "limentin-base",
+ "limentin-config",
+ "limentin-quic",
+ "limentin-stream",
+ "limentin-webrtc",
+ "serde",
  "tokio",
 ]
 
@@ -1674,6 +1696,7 @@ dependencies = [
  "limentin-authority",
  "limentin-base",
  "limentin-cache",
+ "limentin-calls",
  "limentin-client",
  "limentin-config",
  "limentin-expression",

@@ -7,14 +7,15 @@ use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use limentin_base::{Name, QuietLog};
+use limentin_calls::{Door, RelayOffer};
 use limentin_http::{Direction, full, hold, limit_idle, read_ahead};
 use limentin_upstream::Taken;
 use limentin_webrtc::{Call, Description, End, Full, Json, Messages, Place, messages};
 
 use crate::exchange::Exchange;
+use crate::over::{Keeper, Start};
 use crate::reply::{Failure, From, Reply};
 use crate::visit::Visit;
-use crate::webrtc::{Door, Keeper, RelayOffer, Start};
 
 /// The longest message, in bytes.
 const LONGEST: usize = 1024 * 1024;
@@ -44,7 +45,7 @@ impl Announcer {
     };
     let snapshot = visit.snapshot;
     let dial = snapshot.pools.get(pool)?.dial().clone();
-    let gateway = snapshot.doors.gateway();
+    let gateway = snapshot.gateway.get().cloned().unwrap_or_default();
     let (held, begin) = (Arc::clone(&taken), start.clone());
     let keeper = move || Keeper {
       gateway: gateway.clone(),

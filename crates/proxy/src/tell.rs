@@ -23,10 +23,10 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::exchange::{Exchange, Way};
-use crate::gateway::Gateway;
+use crate::gateway::{Gateway, SignInStatus};
 use crate::reply::Failure;
 use crate::snapshot::Snapshot;
-use crate::webrtc::{CallStatus, StreamStatus, Sum, WebRtcStatus};
+use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};
 
 const EVERY: Duration = Duration::from_secs(1);
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -385,6 +385,27 @@ fn caches(page: &mut Page, snapshot: &Snapshot) {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn access(page: &mut Page, snapshot: &Snapshot, sign_ins: &[SignInStatus]) {
+  for (kind, name, counts) in snapshot.access.counts() {
+    for (result, count) in [
+      ("good", &counts.good),
+      ("refused", &counts.refused),
+      ("unable", &counts.unable),
+    ] {
+      let labels = [("kind", kind), ("name", name), ("result", result)];
+      let help = "Requests whose token, key or session was checked.";
+      let count = count.load(Ordering::Relaxed) as f64;
+      page.add("access_checks_total", "counter", help, &labels, count);
+    }
+  }
+  for one in sign_ins {
+    let labels = [("sign_in", one.name.as_str())];
+    let help = "Browsers that are signed in.";
+    page.add("sessions", "gauge", help, &labels, one.sessions as f64);
+  }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
 fn page(gateway: &Gateway) -> String {
   let (snapshot, status) = (gateway.snapshot(), gateway.status());
   let mut page = Page::default();
@@ -451,6 +472,7 @@ fn page(gateway: &Gateway) -> String {
   calls(&mut page, &status.webrtc);
   plugins(&mut page, &snapshot);
   caches(&mut page, &snapshot);
+  access(&mut page, &snapshot, &status.sign_ins);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];
     let help = "Requests that it refused, or would have refused.";

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 
 use crate::file::{OneOrMany, TextOr};
+use crate::file_access::{Cors, Csrf, SecurityHeaders, SignedLink, UseSignIn};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -12,6 +13,14 @@ pub struct Rule {
   pub when: Option<String>,
   pub limit: Option<OneOrMany>,
   pub password: Option<Password>,
+  pub cors: Option<Cors>,
+  pub csrf: Option<Csrf>,
+  pub token: Option<String>,
+  pub sign_in: Option<TextOr<UseSignIn>>,
+  pub api_key: Option<String>,
+  pub signed_link: Option<SignedLink>,
+  pub credentials: Option<String>,
+  pub security_headers: Option<SecurityHeaders>,
   pub ask: Option<Ask>,
   pub count: Option<OneOrMany>,
   pub headers: Headers,

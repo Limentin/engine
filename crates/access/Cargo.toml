@@ -6,6 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+aws-lc-rs.workspace = true
+bytes.workspace = true
+http.workspace = true
+limentin-base.workspace = true
+limentin-config.workspace = true
+limentin-request.workspace = true
+serde_json.workspace = true
 base64.workspace = true
 bcrypt.workspace = true
 getrandom.workspace = true

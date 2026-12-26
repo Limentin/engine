@@ -379,6 +379,15 @@ impl Story {
           ask.path.text()
         )
       }
+      Action::Cors(_) => "tell browsers which websites may read the answer".to_owned(),
+      Action::Csrf(_) => "refuse what another website sends".to_owned(),
+      Action::Token(name) => format!("let it pass only with a token that is good for {name}"),
+      Action::SignIn(name, false) => format!("ask people to sign in at {name}"),
+      Action::SignIn(name, true) => format!("look who signed in at {name}, if anybody did"),
+      Action::ApiKey(name) => format!("let it pass only with a key of {name}"),
+      Action::SignedLink(_) => "let it pass only with a signed link".to_owned(),
+      Action::Credentials(name) => format!("show the credentials {name} to the backend"),
+      Action::SecurityHeaders(_) => "add the usual headers for security".to_owned(),
       Action::Refuse => "close it without a word".to_owned(),
       Action::Count(name) => format!("count it in counter {name}"),
       Action::Header(one) => change(one, "request"),

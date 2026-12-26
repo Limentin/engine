@@ -44,6 +44,10 @@ pub struct Known {
   pub trusted: bool,
   pub scheme: &'static str,
   pub user: Option<String>,
+  /// Of somebody who signed in.
+  pub identity: Option<Arc<Value>>,
+  /// Of an API key.
+  pub plan: Option<String>,
   pub visitor: Option<String>,
   /// The body, if a rule asked for it and it is JSON.
   pub json: Option<Value>,
@@ -61,7 +65,7 @@ pub struct Known {
   pub is_question: bool,
   request_id: OnceLock<String>,
   random: OnceLock<u32>,
-  token: OnceLock<Option<Value>>,
+  token: OnceLock<Option<Arc<Value>>>,
   trace: OnceLock<(TraceContext, u64)>,
 }
 
@@ -110,6 +114,8 @@ impl Known {
       trusted: client.trusted,
       scheme: scheme(&parts.headers, client, ends.tls.is_some()),
       user: None,
+      identity: None,
+      plan: None,
       visitor: None,
       json: None,
       answer: None,
@@ -180,6 +186,11 @@ impl Known {
     })
   }
 
+  /// What a token says whose signature is good. Before, rules only see what it claims.
+  pub fn believe(&mut self, claims: Arc<Value>) {
+    self.token = OnceLock::from(Some(claims));
+  }
+
   fn token(&self) -> Option<&Value> {
     let read = || {
       let value = self.headers.get(header::AUTHORIZATION)?.to_str().ok()?;
@@ -187,9 +198,12 @@ impl Known {
       let claims = token.trim().split('.').nth(1)?;
       let claims = BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?;
       let is_token = scheme.eq_ignore_ascii_case("bearer");
-      serde_json::from_slice(&claims).ok().filter(|_| is_token)
+      serde_json::from_slice(&claims)
+        .ok()
+        .filter(|_| is_token)
+        .map(Arc::new)
     };
-    self.token.get_or_init(read).as_ref()
+    self.token.get_or_init(read).as_deref()
   }
 }
 
@@ -256,6 +270,8 @@ impl Facts for Known {
         look_up(&self.snapshot, field, self)?
       }
       Field::Json(path) => inside(self.json.as_ref()?, path)?,
+      Field::Identity(path) => inside(self.identity.as_ref()?, path)?,
+      Field::ApiPlan => Cow::Borrowed(self.plan.as_deref()?),
       Field::Token(path) => inside(self.token()?, path)?,
       Field::Status => match &self.answer {
         Some(answer) => Cow::Owned(answer.status.as_u16().to_string()),

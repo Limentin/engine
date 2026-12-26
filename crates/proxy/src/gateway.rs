@@ -7,6 +7,7 @@ use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
 use limentin_cache::{CacheStatus, Purge};
+use limentin_calls::{Gate, Source, WebRtcStatus};
 use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::Endpoint;
 use limentin_upstream::PoolStatus;
@@ -22,8 +23,7 @@ use crate::listen::{Places, Running};
 use crate::open::{open_quic, open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
-use crate::webrtc::{Gate, Source, WebRtcStatus};
-use crate::{quic, udp, webrtc};
+use crate::{quic, udp};
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -51,7 +51,7 @@ struct Addresses {
   open: HashMap<SocketAddr, Running>,
   open_udp: HashMap<SocketAddr, udp::Running>,
   open_quic: HashMap<SocketAddr, quic::Running>,
-  open_webrtc: HashMap<SocketAddr, webrtc::Running>,
+  open_webrtc: HashMap<SocketAddr, limentin_calls::Running>,
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
   metrics: Option<Metrics>,
@@ -65,8 +65,17 @@ pub struct Status {
   pub virtual_servers: Vec<VirtualServerStatus>,
   pub pools: Vec<PoolStatus>,
   pub caches: Vec<CacheStatus>,
+  pub sign_ins: Vec<SignInStatus>,
   /// Addresses for calls.
   pub webrtc: Vec<WebRtcStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SignInStatus {
+  pub name: String,
+  pub issuer: String,
+  /// How many people are signed in, counting each browser.
+  pub sessions: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -123,7 +132,8 @@ impl Gateway {
       quic_traces: limentin_quic::Traces::default(),
       alt_svc: RwLock::default(),
     });
-    gateway.snapshot().doors.belong_to(Arc::downgrade(&gateway));
+    // There is no other one yet.
+    let _ = gateway.snapshot().gateway.set(Arc::downgrade(&gateway));
     gateway.apply(config).await?;
     tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
     tokio::spawn(look_after_files(Arc::downgrade(&gateway)));
@@ -397,7 +407,20 @@ impl Gateway {
     let mut notes = Vec::new();
     for (options, source) in opened {
       let address = options.listen;
-      match webrtc::Running::start(&options, source, self) {
+      let gateway = Arc::downgrade(self);
+      // Nobody can tell the two ends that the gateway leaves, so they get the time to finish. The
+      // rest is for the logs.
+      let rest = move || {
+        let gateway = gateway.upgrade();
+        let limit = gateway.map(|gateway| gateway.snapshot().config.limits.shutdown_timeout);
+        limit.unwrap_or_default() / 3
+      };
+      match limentin_calls::Running::start(
+        &options,
+        source,
+        new.relay_secret(&options).as_deref(),
+        rest,
+      ) {
         Ok(running) => {
           log(&format!("listening on {} (WebRTC)", running.local()));
           addresses.open_webrtc.insert(address, running);
@@ -419,7 +442,7 @@ impl Gateway {
     }
     let doors = all.iter().filter_map(|options| {
       let door = &addresses.open_webrtc.get(&options.listen)?.door;
-      door.change(options, new);
+      door.change(options, new.relay_secret(options).as_deref());
       Some((options.name.clone(), Arc::clone(door)))
     });
     new.doors.set(doors.collect());
@@ -430,7 +453,7 @@ impl Gateway {
   pub async fn webrtc_addresses(&self) -> Vec<SocketAddr> {
     let addresses = self.addresses.lock().await;
     let open = addresses.open_webrtc.values();
-    let mut all: Vec<_> = open.map(webrtc::Running::local).collect();
+    let mut all: Vec<_> = open.map(limentin_calls::Running::local).collect();
     all.sort_unstable();
     all
   }
@@ -507,6 +530,27 @@ impl Gateway {
     count.map_err(|error| error.to_string())
   }
 
+  /// Ends the sessions of somebody who signed in, and returns how many there were.
+  ///
+  /// # Errors
+  /// When there is no such sign-in.
+  pub fn sign_out(&self, sign_in: &str, user: &str) -> Result<usize, String> {
+    let snapshot = self.snapshot();
+    let mut all = snapshot.access.sign_ins.iter();
+    let found = all.find(|(name, _)| name.as_str() == sign_in);
+    let (_, found) = found.ok_or_else(|| format!("there is no sign-in named {sign_in}"))?;
+    Ok(found.it.end_user(user))
+  }
+
+  /// Writes down how much of the quotas of API keys is used up.
+  async fn save_usage(&self) {
+    let access = Arc::clone(&self.snapshot().access);
+    let wrong = spawn_blocking(move || access.save()).await;
+    for error in wrong.unwrap_or_default() {
+      log(&format!("the usage of API keys was not saved: {error}"));
+    }
+  }
+
   /// Closes every address and lets open requests finish, for as long as the config allows.
   pub async fn stop(&self) {
     let limit = self.snapshot().config.limits.shutdown_timeout;
@@ -532,6 +576,7 @@ impl Gateway {
     if timeout(limit, all).await.is_err() {
       log("some requests did not finish in time and were cut");
     }
+    self.save_usage().await;
     let snapshot = self.snapshot();
     let _ = send_spans(&snapshot).await;
     let _ = spawn_blocking(move || snapshot.observer.logs.finish()).await;
@@ -624,7 +669,15 @@ impl Gateway {
       })
       .chain(streams)
       .collect();
+    let sign_ins = snapshot.config.sign_ins.iter().filter_map(|one| {
+      Some(SignInStatus {
+        name: one.name.to_string(),
+        issuer: one.issuer.address.clone(),
+        sessions: snapshot.access.sign_ins.get(&one.name)?.it.count(),
+      })
+    });
     Status {
+      sign_ins: sign_ins.collect(),
       caches: snapshot.caches().map(|cache| cache.status()).collect(),
       webrtc: snapshot.doors.status(),
       certificates: certificates.collect(),
@@ -642,6 +695,7 @@ async fn look_after_files(gateway: Weak<Gateway>) {
       return;
     };
     gateway.read_new_files().await;
+    gateway.save_usage().await;
     if warned.is_none_or(|warned| warned.elapsed() > WARN_AGAIN) {
       for certificate in gateway.snapshot().tls.status() {
         if certificate.ends_soon {
@@ -741,7 +795,7 @@ fn to_open(config: &Config) -> Vec<Listener> {
 fn open_webrtc(
   options: &WebRtc,
   quic: Option<&quic::Beside>,
-  open: &HashMap<SocketAddr, webrtc::Running>,
+  open: &HashMap<SocketAddr, limentin_calls::Running>,
 ) -> Result<Option<Source>, String> {
   let address = options.listen;
   if let Some(running) = open.get(&address) {

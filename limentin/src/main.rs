@@ -3,8 +3,10 @@
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Method;
+use limentin_access::{new_api_key, read_secret, sign_link};
 use limentin_admin::{Admin, call, open};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
@@ -27,12 +29,17 @@ certificates of your own, for backends, clients and tests:
        limentin authority sign <folder> <name> <host>...
        limentin authority revoke <folder> <name>
 
+keys and links, for the rules api_key and signed_link:
+       limentin key <name> [<plan>]
+       limentin sign <secret file> <address> <minutes> [<whom it is for>]
+
 with a running gateway, by the socket that its config names under [admin]:
        limentin status <socket>
        limentin reload <socket>
        limentin server <socket> <pool> <address> enabled|drain|offline
        limentin table <socket> <table> [<key> <value>|<key> --remove]
        limentin purge <socket> <cache> <address>|<beginning>*|--tag <tag>|--all
+       limentin sign-out <socket> <sign-in> <user>
        limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
        limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
        limentin history <socket>
@@ -52,6 +59,15 @@ fn main() -> ExitCode {
       sign(Path::new(folder), name, hosts)
     }
     ["authority", "revoke", folder, name] => revoke(Path::new(folder), name),
+    ["key", name] => key(name, None),
+    ["key", name, plan] => key(name, Some(plan)),
+    ["sign", secret, address, minutes] => link(secret, address, minutes, ""),
+    ["sign", secret, address, minutes, whom] => link(secret, address, minutes, whom),
+    ["sign-out", socket, sign_in, user] => {
+      let path = format!("/sign-ins/{sign_in}/sign-out");
+      let who = json!({ "user": user }).to_string();
+      ask(socket, Method::POST, &path, &who)
+    }
     ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
     ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
     ["save", socket] => ask(socket, Method::POST, "/config/save", ""),
@@ -141,6 +157,23 @@ fn capture(words: &[&str]) -> Result<Value, String> {
     }
   }
   Ok(options.into())
+}
+
+fn key(name: &str, plan: Option<&str>) -> Result<(), String> {
+  let (key, line) = new_api_key(name, plan)?;
+  say(&format!(
+    "the key, which is shown only now:\n{key}\n\nthe line for the file of the keys:\n{line}"
+  ))
+}
+
+fn link(secret: &str, address: &str, minutes: &str, whom: &str) -> Result<(), String> {
+  let minutes: u32 = minutes
+    .parse()
+    .map_err(|_| "how many minutes?".to_owned())?;
+  let secret = read_secret(Path::new(secret))?;
+  let end = SystemTime::now() + Duration::from_secs(u64::from(minutes) * 60);
+  let end = end.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+  say(&sign_link(secret.as_bytes(), address, end, whom)?)
 }
 
 fn say(text: &str) -> Result<(), String> {

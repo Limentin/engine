@@ -142,6 +142,11 @@ enum What {
   Tag(String),
 }
 
+#[derive(Deserialize)]
+struct Who {
+  user: String,
+}
+
 async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
   let (parts, body) = request.into_parts();
   let expected = expected_version(&parts.headers)?;
@@ -260,6 +265,13 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
       let purged = admin.gateway().purge(cache, purge).await;
       purged
         .map(|count| as_json(&json!({ "purged": count })))
+        .map_err(|error| (StatusCode::NOT_FOUND, error))
+    }
+    (Method::POST, ["sign-ins", sign_in, "sign-out"]) => {
+      let who: Who = from_json(&body().await?)?;
+      let ended = admin.gateway().sign_out(sign_in, &who.user);
+      ended
+        .map(|count| as_json(&json!({ "ended": count })))
         .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
     (Method::POST, ["explain"]) => {

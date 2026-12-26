@@ -30,7 +30,7 @@ use tokio_rustls::server::TlsStream;
 use crate::forward::{Ends, Guard, TlsFacts, answer, certificate_header};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
-use crate::{relay, tcp, webrtc};
+use crate::tcp;
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -361,12 +361,12 @@ async fn speak_http_or_relay<S>(
   limits: &Limits,
   gateway: Arc<Gateway>,
   ends: Ends,
-  door: Arc<webrtc::Door>,
+  door: Arc<limentin_calls::Door>,
 ) -> Result<(), String>
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  let (is_relay, first, stream) = relay::knock(stream, limits.header_timeout).await?;
+  let (is_relay, first, stream) = limentin_calls::knock(stream, limits.header_timeout).await?;
   if !is_relay {
     // No request starts like HTTP/2 does.
     let http2 = http2 && first == *b"PRI";
@@ -379,7 +379,7 @@ where
     have_to_leave.await;
     sleep(grace).await;
   };
-  let carry = relay::carry(stream, ends.client, door, limits.header_timeout, leave);
+  let carry = limentin_calls::carry(stream, ends.client, door, limits.header_timeout, leave);
   // A client that is gone is no trouble.
   let _ = Box::pin(carry).await;
   Ok(())

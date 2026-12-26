@@ -6,6 +6,7 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Condition, Moment, Network, Template};
 
+use crate::access::{Cors, Origin, SecurityHeaders, SignedLink};
 use crate::cache::Caching;
 
 /// What to do with some requests. Rules run in their order, and every one whose condition is true
@@ -30,6 +31,18 @@ pub enum Action {
   Limit(Name),
   Password(Password),
   Ask(Ask),
+  Cors(Arc<Cors>),
+  /// Refuses what the forms and scripts of other websites send, except for these.
+  Csrf(Vec<Origin>),
+  /// Wants a good token of this name.
+  Token(Name),
+  /// Wants somebody who signed in. With `true`, everybody may pass, and it only looks who it is.
+  SignIn(Name, bool),
+  ApiKey(Name),
+  SignedLink(SignedLink),
+  /// Shows these to the backend.
+  Credentials(Name),
+  SecurityHeaders(Arc<SecurityHeaders>),
   /// Adds one to a counter.
   Count(Name),
   /// The headers that the backend gets. Conditions still see those that the client sent.

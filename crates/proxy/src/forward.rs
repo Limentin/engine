@@ -16,6 +16,7 @@ use http::{
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use limentin_base::Name;
+use limentin_calls::Door;
 use limentin_client::resolve;
 use limentin_config::{Route, VirtualServer};
 use limentin_http::{
@@ -41,7 +42,6 @@ use crate::reply::{Failure, From, Reply, without_body};
 use crate::session::open_session;
 use crate::snapshot::Snapshot;
 use crate::visit::{Next, Visit, address_of_client, join};
-use crate::webrtc::Door;
 
 const CLIENT_CERT: HeaderName = HeaderName::from_static("client-cert");
 const CLIENT_CERT_CHAIN: HeaderName = HeaderName::from_static("client-cert-chain");
@@ -336,6 +336,9 @@ impl<'a> Trip<'a> {
         caps::Full::TooFast => Failure::new(StatusCode::TOO_MANY_REQUESTS, "too many requests"),
       })?;
     visit.guards.push(Arc::new(inside));
+    if let Some(page) = Box::pin(visit.sign_in_page(self.server)).await {
+      return page;
+    }
     let next = visit.run(&self.server.rules).await?;
     if let Next::Answer(reply) = next {
       return Ok(reply);
@@ -397,10 +400,12 @@ impl<'a> Trip<'a> {
       })?;
       let unavailable = &self.server.unavailable;
       let nobody = Failure::new(unavailable.status, unavailable.text.clone());
+      visit.show_credentials().await?;
       Box::pin(open_session(visit, pool, &path, &offer, options, nobody)).await
     } else if let Some(door) = self.door.clone().filter(|_| self.websocket.is_none()) {
       let unavailable = &self.server.unavailable;
       let nobody = Failure::new(unavailable.status, unavailable.text.clone());
+      visit.show_credentials().await?;
       Box::pin(calls::send(visit, pool, &path, door, nobody)).await
     } else if visit.caching.is_some() && !self.grpc && self.websocket.is_none() {
       Box::pin(self.send_cached(visit, pool, &path)).await
@@ -437,6 +442,9 @@ impl<'a> Trip<'a> {
     path: &PathAndQuery,
   ) -> Result<Reply, Failure> {
     let snapshot = visit.snapshot;
+    if visit.credentials.is_some() {
+      Box::pin(visit.show_credentials()).await?;
+    }
     let body = std::mem::replace(&mut visit.body, full(""));
     let exchange = Exchange::new(snapshot, pool, &visit.parts, path, body, visit.way);
     let exchange = exchange.ok_or_else(nothing)?;

@@ -1,0 +1,109 @@
+# People sign in at an identity provider, programs come with tokens or keys, and backends get
+# secrets that are in no config. Only the user of the gateway should be able to read the files with
+# secrets.
+
+[[virtual_servers]]
+name = "wiki"
+hosts = ["wiki.example.com"]
+listen = "127.0.0.1:18473"
+rules = [
+  # Headers that every page should have. An answer that has one already keeps its own.
+  { security_headers = {
+    https_only_days = 365,                        # 0: leaves it out
+    frames = "SAMEORIGIN",                        # who may show the page in a frame
+    referrer = "strict-origin-when-cross-origin",
+    content = "default-src 'self'",               # Content-Security-Policy, left out by itself
+    features = "camera=()",                       # Permissions-Policy, left out by itself
+  } },
+  # Refuses forms and WebSockets of other websites.
+  { csrf = { trusted = ["https://shop.example.com"] } },
+  # The name of the sign-in is enough. An application behind it needs no sign-in of its own.
+  { sign_in = "staff", headers = { set = {
+    X-User = "${user}",
+    X-Team = "${identity.team}",                  # any value that the provider sends
+  } } },
+  { when = "path starts_with '/admin' and identity.team != 'it'",
+    answer = { status = 403, text = "only for the IT team" } },
+  # Looks who it is, but lets everybody in:
+  # { sign_in = { in = "staff", optional = true } },
+  { credentials = "wiki" },
+]
+routes = [{ path = "/", pool = "wiki" }]
+
+[[virtual_servers]]
+name = "api"
+hosts = ["api.example.com"]
+listen = "127.0.0.1:18473"
+rules = [
+  # Which websites may read the answers in a browser. It comes before everything that asks who it is.
+  { cors = {
+    origins = ["https://app.example.com", "https://*.example.org"],
+    methods = ["GET", "POST", "PUT", "PATCH", "DELETE"],
+    headers = ["Authorization", "Content-Type"],
+    show_headers = ["RateLimit"],
+    credentials = false,                          # true: with the cookies of the visitor
+    seconds = 600,                                # how long a browser remembers it
+  } },
+  { when = "path starts_with '/partners/'", api_key = "partners" },
+  { when = "path starts_with '/v1/'", token = "api" },
+  { when = "path starts_with '/v1/orders' and token.role != 'buyer'",
+    answer = { status = 403, text = "only for buyers" } },
+  # `limentin sign <secret file> <address> <minutes>` makes a link.
+  { when = "path starts_with '/files/'", signed_link = {
+    secret_file = "/etc/limentin/links",
+    # for = "${client}",                          # only good from one address
+  } },
+]
+routes = [{ path = "/", pool = "wiki" }]
+
+[[pools]]
+name = "wiki"
+servers = ["127.0.0.1:18474"]
+
+[[sign_ins]]
+name = "staff"
+issuer = "https://id.example.com"                 # letter by letter as the provider writes it
+client_id = "wiki"
+client_secret_file = "/etc/limentin/wiki-client"
+scopes = ["openid", "profile", "email"]
+user = "email"                                    # the value that is ${user}
+user_info = false                                 # true: asks the provider for more values
+path = "/.sign-in"                                # /.sign-in/done is the address for the provider
+cookie = "sign-in"
+idle_minutes = 480                                # a session that nobody uses
+longest_hours = 24                                # any session
+sessions = 100000
+pass_token = false                                # true: the backend gets the user's token
+# ask = { prompt = "login" }                      # more words for the page of the provider
+# authorities = "/etc/limentin/our-ca.pem"        # who signs its certificate
+
+[[tokens]]
+name = "api"
+issuer = "https://id.example.com"                 # its keys are fetched, and again when they change
+audience = "https://api.example.com"              # refuses tokens for other services
+user = "sub"
+leeway_seconds = 30
+# algorithms = ["ML-DSA-65"]                      # only signatures that a quantum computer can't fake
+# type = "at+jwt"
+# from = "${cookie.token}"
+# keys_url = "https://id.example.com/keys"        # or keys_file, or secret_file for HS256
+
+[[api_keys]]
+name = "partners"
+file = "/etc/limentin/partners"                   # lines of `limentin key <name> <plan>`
+usage_file = "/var/lib/limentin/partners.json"    # quotas go on after a restart
+# from = "${query.key}"                           # instead of the header X-API-Key
+[api_keys.plans]
+small = { requests = 1000, per = "day" }
+large = { requests = 1000000, per = "month" }
+
+[[credentials]]
+name = "wiki"
+token_url = "https://id.example.com/token"        # a token that the gateway gets and renews itself
+client_id = "gateway"
+client_secret_file = "/etc/limentin/gateway-client"
+scopes = ["wiki"]
+# value_file = "/etc/limentin/wiki-key"           # or a fixed value,
+# header = "X-API-Key"
+# user = "gateway"                                # or a name and a password
+# password_file = "/etc/limentin/wiki-password"

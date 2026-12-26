@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::SystemTime;
 
 use bytes::Bytes;
-use limentin_access::Passwords;
+use limentin_access::{Access, Passwords};
 use limentin_base::Name;
-use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream};
+use limentin_calls::Doors;
+use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream, WebRtc};
 use limentin_files::Folder;
 use limentin_limits::Limiters;
 use limentin_plugin_host::Plugins;
@@ -20,8 +21,9 @@ use tokio::task::spawn_blocking;
 use crate::backend::{Backend, Quic};
 use crate::cached::Answers;
 use crate::caps::Counters;
+use crate::gateway::Gateway;
 use crate::record::Observer;
-use crate::webrtc::Doors;
+use crate::web::outside;
 
 /// Copies of requests that may be on their way at the same time. They are never worth a request that
 /// somebody waits for.
@@ -36,6 +38,7 @@ pub struct Snapshot {
   pub pools: Pools,
   files: Arc<Files>,
   pub plugins: Arc<Plugins>,
+  pub access: Arc<Access>,
   /// How often something happened, for rules.
   pub counts: limentin_limits::Counters,
   pub limiters: Limiters,
@@ -50,6 +53,8 @@ pub struct Snapshot {
   caches: HashMap<Name, Arc<Answers>>,
   /// For calls. They stay when the config changes.
   pub doors: Arc<Doors>,
+  /// Whoever uses it. Calls need that when they are over.
+  pub gateway: Arc<OnceLock<Weak<Gateway>>>,
 }
 
 /// What rules need from files.
@@ -128,22 +133,29 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files, plugins) = {
+    let (tls, files, plugins, access) = {
       let config = config.clone();
       let plugins = before.map(|before| Arc::clone(&before.plugins));
-      let before = before.map(|before| (Arc::clone(&before.tls), Arc::clone(&before.files)));
+      let before = before.map(|before| {
+        (
+          Arc::clone(&before.tls),
+          Arc::clone(&before.files),
+          Arc::clone(&before.access),
+        )
+      });
       // It reads files.
       spawn_blocking(move || {
         // An address with TLS can't open without any certificate.
         limentin_acme::fill_in(&config)?;
-        let (tls, files) = before
-          .as_ref()
-          .map(|(tls, files)| (&**tls, &**files))
-          .unzip();
+        let before = before.as_ref();
+        let tls = before.map(|(tls, ..)| &**tls);
+        let files = before.map(|(_, files, _)| &**files);
+        let access = before.map(|(.., access)| &**access);
         Ok::<_, String>((
           Tls::load(&config, tls)?,
           Files::load(&config, files)?,
           Plugins::load(&config.plugins, plugins.as_deref())?,
+          Access::load(&config, access, outside)?,
         ))
       })
       .await
@@ -209,6 +221,9 @@ impl Snapshot {
       doors: before
         .map(|before| Arc::clone(&before.doors))
         .unwrap_or_default(),
+      gateway: before
+        .map(|before| Arc::clone(&before.gateway))
+        .unwrap_or_default(),
       observer,
       counts: limentin_limits::Counters::new(&config.counters, before.map(|before| &before.counts)),
       limiters: Limiters::new(&config.limiters, before.map(|before| &before.limiters)),
@@ -220,6 +235,7 @@ impl Snapshot {
       tls: Arc::new(tls),
       files: Arc::new(files),
       plugins: Arc::new(plugins),
+      access: Arc::new(access),
       pools,
       backends,
       counters,
@@ -268,7 +284,10 @@ impl Snapshot {
 
   /// Whether a file that the config names is no longer the one that was read.
   pub fn have_new_files(&self) -> bool {
-    self.tls.have_new_files() || self.files.have_changed() || self.plugins.have_new_files()
+    self.tls.have_new_files()
+      || self.files.have_changed()
+      || self.plugins.have_new_files()
+      || self.access.have_new_files()
   }
 
   pub fn tables(&self) -> &Tables {
@@ -300,6 +319,10 @@ impl Snapshot {
       .answers
       .get(file)
       .map(|(_, content)| content.clone())
+  }
+
+  pub fn relay_secret(&self, calls: &WebRtc) -> Option<Bytes> {
+    self.answer_file(calls.relay.as_ref()?.secret_file.as_ref()?)
   }
 
   pub fn backend(&self, pool: &Name) -> Option<&Backend> {

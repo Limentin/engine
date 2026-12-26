@@ -1,6 +1,7 @@
 //! The config: its file format, and the checks that turn it into something the gateway can trust.
 //! A [`Config`] that exists is valid.
 
+mod access;
 mod cache;
 mod check;
 mod check_health;
@@ -11,6 +12,7 @@ mod check_rule;
 mod check_stream;
 mod check_webrtc;
 mod file;
+mod file_access;
 mod file_rule;
 mod files;
 mod observe;
@@ -28,6 +30,10 @@ use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
+pub use access::{
+  Algorithm, ApiKeys, Cors, CredentialKind, Credentials, Issuer, Origin, Period, Quota,
+  SecurityHeaders, SignIn, SignedLink, TokenKeys, Tokens,
+};
 pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
 pub use files::Files;
@@ -95,6 +101,10 @@ pub struct Config {
   pub limiters: Vec<Limiter>,
   pub plugins: Vec<Plugin>,
   pub caches: Vec<Cache>,
+  pub tokens: Vec<Tokens>,
+  pub sign_ins: Vec<SignIn>,
+  pub api_keys: Vec<ApiKeys>,
+  pub credentials: Vec<Credentials>,
   pub access_logs: Vec<AccessLog>,
   /// Where Prometheus finds the metrics.
   pub metrics: Option<SocketAddr>,

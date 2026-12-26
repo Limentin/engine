@@ -1,34 +1,30 @@
 //! The packets of `WebRTC` calls: which of them get in, and their way to the server of their call.
+//! `webrtc` decides, `stream` carries, and `proxy` announces the calls.
 
-use std::borrow::Cow;
+mod relay;
+
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use limentin_base::{Name, QuietLog};
-use limentin_config::{Field, WebRtc};
-use limentin_expression::Facts;
+use limentin_config::WebRtc;
 use limentin_quic::{Stranger, Strangers};
 use limentin_stream::{Datagram, Gathered, Room, Sessions, Socket};
-use limentin_upstream::{Dial, Taken};
 use limentin_webrtc::{
-  Call, Calls, Direction, End, Host, Limits, NotLetIn, Path, Report, Secret, Sender, StreamReport,
-  Terms,
+  Call, Calls, Direction, Limits, NotLetIn, Path, Secret, Sender, StreamReport, Terms,
 };
 use serde::Serialize;
-use tokio::net::UdpSocket;
 use tokio::sync::mpsc::{self, Receiver, unbounded_channel};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval, sleep, sleep_until};
 
-use crate::facts::{look_up, milliseconds};
-use crate::gateway::Gateway;
-use crate::snapshot::Snapshot;
+pub use relay::{carry, knock};
 
 /// Clients whose datagrams are read with one call.
 const BATCHES: usize = 32;
@@ -45,19 +41,9 @@ const TIDY_EVERY: Duration = Duration::from_secs(1);
 
 /// All addresses for calls, by their names.
 #[derive(Default)]
-pub struct Doors(RwLock<HashMap<Name, Arc<Door>>>, OnceLock<Weak<Gateway>>);
+pub struct Doors(RwLock<HashMap<Name, Arc<Door>>>);
 
 impl Doors {
-  /// Says to whom they belong.
-  pub fn belong_to(&self, gateway: Weak<Gateway>) {
-    // It is always the same.
-    let _ = self.1.set(gateway);
-  }
-
-  pub fn gateway(&self) -> Weak<Gateway> {
-    self.1.get().cloned().unwrap_or_default()
-  }
-
   pub fn get(&self, name: &Name) -> Option<Arc<Door>> {
     let doors = self.0.read().unwrap_or_else(PoisonError::into_inner);
     doors.get(name).cloned()
@@ -155,7 +141,7 @@ fn limits(options: &WebRtc) -> Limits {
 }
 
 impl Door {
-  fn new(options: &WebRtc, local: SocketAddr, snapshot: &Snapshot) -> io::Result<Self> {
+  fn new(options: &WebRtc, local: SocketAddr, secret: Option<&[u8]>) -> io::Result<Self> {
     let own_secret = Secret::random();
     let own_secret = own_secret.ok_or_else(|| io::Error::other("no random numbers"))?;
     let door = Self {
@@ -166,12 +152,12 @@ impl Door {
       dropped: Dropped::default(),
       relays: AtomicU64::new(0),
     };
-    door.change(options, snapshot);
+    door.change(options, secret);
     Ok(door)
   }
 
-  /// Takes over what a new config says.
-  pub fn change(&self, options: &WebRtc, snapshot: &Snapshot) {
+  /// Takes over what a new config says. The secret is for the passwords of the relay.
+  pub fn change(&self, options: &WebRtc, secret: Option<&[u8]>) {
     self.calls.set_limits(limits(options));
     let public = options.public.iter();
     let port = |port: &Option<u16>| port.unwrap_or(self.local.port());
@@ -179,8 +165,6 @@ impl Door {
       .map(|(ip, own)| SocketAddr::new(*ip, port(own)))
       .collect();
     let relay = options.relay.as_ref().map(|relay| {
-      let secret = relay.secret_file.as_ref();
-      let secret = secret.and_then(|file| snapshot.answer_file(file));
       let secret = secret.map(|secret| Secret::new(secret.trim_ascii()));
       Arc::new(RelayOffer {
         listen: relay.listen.clone(),
@@ -271,21 +255,28 @@ pub struct Running {
 }
 
 impl Running {
-  pub fn start(options: &WebRtc, source: Source, gateway: &Arc<Gateway>) -> io::Result<Self> {
+  /// `rest` says how long open calls may go on after the stop.
+  ///
+  /// # Errors
+  /// When the system has no address or no random numbers for it.
+  pub fn start(
+    options: &WebRtc,
+    source: Source,
+    secret: Option<&[u8]>,
+    rest: impl FnOnce() -> Duration + Send + 'static,
+  ) -> io::Result<Self> {
     let (is_shared, socket, room) = match source {
       Source::Own(socket) => (false, socket, Incoming::Own(Room::new(BATCHES))),
       Source::Shared(gate, socket) => (true, socket, Incoming::Shared(gate.open())),
     };
-    let snapshot = gateway.snapshot();
-    let door = Arc::new(Door::new(options, socket.local_addr()?, &snapshot)?);
+    let door = Arc::new(Door::new(options, socket.local_addr()?, secret)?);
     let (stop, stopped) = oneshot::channel();
     let entrance = Entrance {
       door: Arc::clone(&door),
       socket: Arc::new(socket),
       quiet: Arc::default(),
-      gateway: Arc::downgrade(gateway),
     };
-    let task = tokio::spawn(entrance.run(room, stopped));
+    let task = tokio::spawn(entrance.run(room, stopped, rest));
     Ok(Self {
       is_shared,
       door,
@@ -314,7 +305,6 @@ struct Entrance {
   door: Arc<Door>,
   socket: Arc<Socket>,
   quiet: Arc<QuietLog>,
-  gateway: Weak<Gateway>,
 }
 
 /// The address of a client, and the one of ours that it sends to.
@@ -330,16 +320,16 @@ struct Known {
 }
 
 impl Entrance {
-  async fn run(self, mut incoming: Incoming, stopped: oneshot::Receiver<()>) {
+  async fn run(
+    self,
+    mut incoming: Incoming,
+    stopped: oneshot::Receiver<()>,
+    rest: impl FnOnce() -> Duration,
+  ) {
     let door = Arc::clone(&self.door);
-    let gateway = Weak::clone(&self.gateway);
     let end = async {
       let _ = stopped.await;
-      let gateway = gateway.upgrade();
-      let limit = gateway.map(|gateway| gateway.snapshot().config.limits.shutdown_timeout);
-      // Nobody can tell the two ends that the gateway leaves, so they get the time to finish. The
-      // rest is for the logs.
-      let until = Instant::now() + limit.unwrap_or_default() / 3;
+      let until = Instant::now() + rest();
       while !door.calls.all().is_empty() && Instant::now() < until {
         sleep(PAUSE).await;
       }
@@ -551,112 +541,10 @@ impl Flow {
   }
 }
 
-/// How a call began, for the end of it.
-#[derive(Clone)]
-pub struct Start {
-  pub virtual_server: Option<Name>,
-  pub route: Option<String>,
-  pub request_id: String,
-  pub client: IpAddr,
-  pub port: u16,
-}
-
-/// Whoever is responsible for a call while it lasts.
-pub struct Keeper {
-  pub gateway: Weak<Gateway>,
-  /// Its place on the server, which can't leave before.
-  pub _taken: Arc<Taken>,
-  pub dial: Dial,
-  pub start: Start,
-}
-
-impl Host for Keeper {
-  fn dial(&self, server: SocketAddr, client: SocketAddr) -> io::Result<UdpSocket> {
-    self.dial.open_udp(server, Some(client))
-  }
-
-  fn is_over(&self, report: &Report) {
-    let Some(gateway) = self.gateway.upgrade() else {
-      return;
-    };
-    let snapshot = gateway.snapshot();
-    let logs = &snapshot.observer.logs;
-    if !logs.is_empty() {
-      let over = Over {
-        start: &self.start,
-        report,
-        snapshot: &snapshot,
-      };
-      logs.write(&over, self.start.virtual_server.as_ref());
-    }
-  }
-}
-
-/// A call as the logs see it.
-struct Over<'a> {
-  start: &'a Start,
-  report: &'a Report,
-  snapshot: &'a Snapshot,
-}
-
 /// The first half is enough to find it. The other one stays secret, because the whole number leads
 /// to the call.
 pub fn label(id: u128) -> String {
   format!("{:016x}", id >> 64)
-}
-
-fn end_name(end: Option<End>) -> &'static str {
-  match end {
-    None => "",
-    Some(End::Closed) => "closed",
-    Some(End::Silent) => "silent",
-    Some(End::Left) => "left",
-  }
-}
-
-fn worst_jitter(report: &Report) -> Option<Duration> {
-  let streams = report.from_client.iter().chain(&report.to_client);
-  streams.filter_map(|stream| stream.jitter).max()
-}
-
-impl Facts for Over<'_> {
-  fn get(&self, field: &Field) -> Option<Cow<'_, str>> {
-    let (start, report) = (self.start, self.report);
-    let [from_client, to_client] = report.sums();
-    let number = |number: u64| Cow::Owned(number.to_string());
-    let time = |time: Duration| Cow::Owned(milliseconds(time));
-    Some(match field {
-      Field::VirtualServer => Cow::Borrowed(start.virtual_server.as_ref()?.as_str()),
-      Field::Route => Cow::Borrowed(start.route.as_deref()?),
-      Field::Protocol => Cow::Borrowed("webrtc"),
-      Field::Client => Cow::Owned(start.client.to_string()),
-      Field::Port => Cow::Owned(start.port.to_string()),
-      Field::RequestId => Cow::Borrowed(&start.request_id),
-      Field::Server => Cow::Borrowed(&report.server),
-      Field::Duration => time(report.time),
-      Field::BytesReceived => number(from_client.bytes),
-      Field::BytesSent => number(to_client.bytes),
-      Field::Finished => Cow::Borrowed(if report.end == Some(End::Left) {
-        "no"
-      } else {
-        "yes"
-      }),
-      // A call has none, but one log can be for requests too. Without any way it never began.
-      Field::Status => Cow::Borrowed(if report.paths > 0 { "200" } else { "499" }),
-      Field::CallId => Cow::Owned(label(report.id)),
-      Field::CallPackets => number(from_client.packets + to_client.packets),
-      Field::CallLost => number(from_client.lost + to_client.lost),
-      Field::CallLate => number(from_client.late + to_client.late),
-      Field::CallJitter => time(worst_jitter(report)?),
-      Field::CallClientTime => time(report.time_to_client?),
-      Field::CallServerTime => time(report.time_to_server?),
-      Field::CallEnd => Cow::Borrowed(end_name(report.end)),
-      Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
-        look_up(self.snapshot, field, self)?
-      }
-      _ => return None,
-    })
-  }
 }
 
 /// One address for calls, for people and programs that look.

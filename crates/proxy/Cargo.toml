@@ -18,6 +18,7 @@ limentin-access.workspace = true
 limentin-acme.workspace = true
 limentin-base.workspace = true
 limentin-cache.workspace = true
+limentin-calls.workspace = true
 limentin-client.workspace = true
 limentin-config.workspace = true
 limentin-files.workspace = true

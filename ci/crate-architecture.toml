@@ -194,8 +194,20 @@ allowed_external_dependencies = ["http"]
 name = "limentin-access"
 path = "crates/access"
 layer = "part"
-allowed_internal_dependencies = []
-allowed_external_dependencies = ["base64", "bcrypt", "getrandom", "hmac", "sha-crypt", "sha2", "tokio"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-request"]
+allowed_external_dependencies = [
+  "aws-lc-rs",
+  "base64",
+  "bcrypt",
+  "bytes",
+  "getrandom",
+  "hmac",
+  "http",
+  "serde_json",
+  "sha-crypt",
+  "sha2",
+  "tokio",
+]
 
 [[packages]]
 name = "limentin-observe"
@@ -238,6 +250,19 @@ allowed_external_dependencies = [
 ]
 
 [[packages]]
+name = "limentin-calls"
+path = "crates/calls"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-base",
+  "limentin-config",
+  "limentin-quic",
+  "limentin-stream",
+  "limentin-webrtc",
+]
+allowed_external_dependencies = ["bytes", "serde", "tokio"]
+
+[[packages]]
 name = "limentin-proxy"
 path = "crates/proxy"
 layer = "assembly"
@@ -247,6 +272,7 @@ allowed_internal_dependencies = [
   "limentin-authority",
   "limentin-base",
   "limentin-cache",
+  "limentin-calls",
   "limentin-client",
   "limentin-config",
   "limentin-expression",
@@ -310,6 +336,7 @@ name = "limentin"
 path = "limentin"
 layer = "composition"
 allowed_internal_dependencies = [
+  "limentin-access",
   "limentin-admin",
   "limentin-authority",
   "limentin-base",

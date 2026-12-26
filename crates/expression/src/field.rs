@@ -65,6 +65,10 @@ pub enum Field {
   Json(Vec<String>),
   /// A value of the token in `Authorization`. Nobody checked its signature.
   Token(Vec<String>),
+  /// What an identity provider said about who signed in.
+  Identity(Vec<String>),
+  /// Of the API key.
+  ApiPlan,
   /// Of the answer.
   Status,
   /// One header of the answer.
@@ -129,7 +133,8 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 49] = [
+const PLAIN: [(&str, Field); 50] = [
+  ("api_key.plan", Field::ApiPlan),
   ("random", Field::Random),
   ("method", Field::Method),
   ("host", Field::Host),
@@ -182,7 +187,7 @@ const PLAIN: [(&str, Field); 49] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -204,6 +209,7 @@ impl Field {
       Some(("cookie", name)) => Self::Cookie(name.to_owned()),
       Some(("json", path)) => Self::Json(steps(path)),
       Some(("token", path)) => Self::Token(steps(path)),
+      Some(("identity", path)) => Self::Identity(steps(path)),
       Some(("table", name)) => Self::Table(named(name)?),
       Some(("split", name)) => Self::Split(named(name)?),
       Some(("counter", name)) => Self::Counter(named(name)?),
@@ -226,6 +232,7 @@ impl Field {
       Self::Counter(name) => return format!("counter.{name}"),
       Self::Json(steps) => return path("json", steps),
       Self::Token(steps) => return path("token", steps),
+      Self::Identity(steps) => return path("identity", steps),
       other => PLAIN.iter().find(|(_, field)| field == other),
     };
     plain.map_or("?", |(name, _)| *name).to_owned()

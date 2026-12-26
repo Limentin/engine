@@ -19,6 +19,7 @@ use limentin_limits::{Refused, Speed};
 use limentin_request::{clean_path, merge_slashes};
 use tokio::time::{sleep, timeout};
 
+use crate::entry::{Extra, add_security};
 use crate::exchange::{Exchange, Way};
 use crate::facts::{Answered, Known};
 use crate::forward::Guard;
@@ -55,6 +56,9 @@ pub struct Visit<'a> {
   /// The headers before the first rule, if a cache may have to know what changed.
   pub before: Option<HeaderMap>,
   pub caching: Option<&'a Arc<Caching>>,
+  /// What the backend gets to see of ours.
+  pub credentials: Option<&'a Name>,
+  pub extra: Extra,
   copies: Vec<&'a Name>,
   /// What to do with the answer, and what the condition had found.
   for_answer: Vec<(&'a Action, Found)>,
@@ -89,6 +93,8 @@ impl<'a> Visit<'a> {
     Self {
       before: has_caches.then(|| parts.headers.clone()),
       caching: None,
+      credentials: None,
+      extra: Extra::default(),
       snapshot,
       known,
       parts,
@@ -203,6 +209,15 @@ impl<'a> Visit<'a> {
   async fn act(&mut self, action: &'a Action, found: &Found) -> Result<Option<Reply>, Failure> {
     match action {
       Action::Limit(name) => self.limit(name)?,
+      Action::Cors(rules) => return Ok(self.cors(rules)),
+      Action::Csrf(trusted) => self.csrf(trusted)?,
+      Action::SignedLink(link) => self.check_link(link, found)?,
+      Action::ApiKey(name) => self.check_api_key(name)?,
+      Action::Token(name) => Box::pin(self.check_token(name)).await?,
+      Action::SignIn(name, optional) => {
+        return Box::pin(self.check_sign_in(name, *optional)).await;
+      }
+      Action::Credentials(name) => self.credentials = Some(name),
       Action::Password(password) => Box::pin(self.ask_password(password)).await?,
       Action::Ask(ask) => return Box::pin(self.ask_service(ask, found)).await,
       Action::Count(name) => self.count(name),
@@ -237,7 +252,10 @@ impl<'a> Visit<'a> {
         }
       }
       Action::Fault(fault) => cause(fault).await?,
-      Action::AnswerHeader(_) | Action::FixRedirects | Action::Cookies(_) => {
+      Action::AnswerHeader(_)
+      | Action::FixRedirects
+      | Action::Cookies(_)
+      | Action::SecurityHeaders(_) => {
         self.for_answer.push((action, found.clone()));
       }
       Action::Redirect(to, status) => {
@@ -493,7 +511,11 @@ impl<'a> Visit<'a> {
   /// `prefix` is what the gateway took off the path.
   pub async fn finish(&mut self, lists: [&'a [Rule]; 2], prefix: &str, reply: Reply) -> Reply {
     let is_empty = |rules: &&[Rule]| rules.iter().all(|rule| rule.moment != Moment::Answer);
-    if self.for_answer.is_empty() && self.plugins.is_empty() && lists.iter().all(is_empty) {
+    if self.for_answer.is_empty()
+      && self.plugins.is_empty()
+      && self.extra.is_empty()
+      && lists.iter().all(is_empty)
+    {
       return reply;
     }
     self.known.answer = Some(Answered {
@@ -531,6 +553,7 @@ impl<'a> Visit<'a> {
       _ => reply,
     };
     let headers = reply.response.headers_mut();
+    std::mem::take(&mut self.extra).add_to(headers);
     let mut is_fixed = false;
     for (action, found) in &changes {
       match action {
@@ -551,6 +574,7 @@ impl<'a> Visit<'a> {
           }
         }
         Action::Cookies(change) => change_cookies(headers, change),
+        Action::SecurityHeaders(rules) => add_security(rules, self.known.scheme, headers),
         Action::AnswerHeader(change) => {
           let value = change.value().map(|value| value.fill(&self.known, found));
           if !change_header(headers, change, value.as_deref()) {

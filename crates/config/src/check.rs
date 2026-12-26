@@ -9,6 +9,7 @@ use http::{HeaderName, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Field, Template};
 
+use crate::access::{check_api_keys, check_credentials, check_sign_in, check_tokens};
 use crate::cache::{Cache, check_cache};
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
@@ -23,11 +24,12 @@ use crate::check_stream::{
 use crate::check_webrtc::check_webrtc;
 use crate::files::check_files;
 use crate::{
-  Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
-  Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
-  Plugin, PluginKind, Pool, PoolHttp3, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry,
-  Route, Rule, Server, ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion,
-  UdpListener, Unavailable, VirtualServer, file, file_rule,
+  Acme, Action, Adaptive, ApiKeys, Balance, Buffering, Certificate, ClientCertificates, Coding,
+  Compression, Config, Counter, Credentials, Failing, HostPattern, Http3, Key, Limiter, Limits,
+  Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls, PostQuantum, Protocol,
+  ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState, SignIn, Source, Split, Sticky,
+  StickyBy, Table, Tls, TlsVersion, Tokens, UdpListener, Unavailable, VirtualServer, file,
+  file_access, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -82,6 +84,10 @@ pub fn check(file: file::File) -> Result<Config> {
       limiters: file.limiters,
       plugins: file.plugins,
       caches: file.caches,
+      tokens: file.tokens,
+      sign_ins: file.sign_ins,
+      api_keys: file.api_keys,
+      credentials: file.credentials,
       signers: file.plugin_signers.iter().map(PathBuf::from).collect(),
     },
   )?;
@@ -93,6 +99,10 @@ pub fn check(file: file::File) -> Result<Config> {
     limiters,
     plugins,
     caches,
+    tokens,
+    sign_ins,
+    api_keys,
+    credentials,
   } = names;
 
   let mut names = HashSet::new();
@@ -257,6 +267,10 @@ pub fn check(file: file::File) -> Result<Config> {
     limiters,
     plugins,
     caches,
+    tokens,
+    sign_ins,
+    api_keys,
+    credentials,
     admin_socket: file.admin.socket.map(PathBuf::from),
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
@@ -270,6 +284,10 @@ struct Named {
   limiters: Vec<Limiter>,
   plugins: Vec<Plugin>,
   caches: Vec<Cache>,
+  tokens: Vec<Tokens>,
+  sign_ins: Vec<SignIn>,
+  api_keys: Vec<ApiKeys>,
+  credentials: Vec<Credentials>,
 }
 
 /// What of the file has a name that rules use.
@@ -281,6 +299,10 @@ struct Parts {
   limiters: Vec<file_rule::Limiter>,
   plugins: Vec<file_rule::Plugin>,
   caches: Vec<file_rule::Cache>,
+  tokens: Vec<file_access::Tokens>,
+  sign_ins: Vec<file_access::SignIn>,
+  api_keys: Vec<file_access::ApiKeys>,
+  credentials: Vec<file_access::Credentials>,
   signers: Vec<PathBuf>,
 }
 
@@ -294,6 +316,10 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     limiters,
     plugins,
     caches,
+    tokens,
+    sign_ins,
+    api_keys,
+    credentials,
     signers,
   } = parts;
   let mut names = Names {
@@ -364,6 +390,45 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
       ));
     }
   }
+  let tokens: Vec<Tokens> = tokens
+    .into_iter()
+    .map(|one| check_tokens(one, &names))
+    .collect::<Result<_>>()?;
+  for one in &tokens {
+    let new = names.tokens.insert(one.name.clone());
+    once("tokens", new, &one.name)?;
+  }
+  let sign_ins: Vec<SignIn> = sign_ins
+    .into_iter()
+    .map(check_sign_in)
+    .collect::<Result<_>>()?;
+  let (mut paths, mut cookies) = (HashSet::new(), HashSet::new());
+  for one in &sign_ins {
+    let new = names.sign_ins.insert(one.name.clone());
+    once("sign-ins", new, &one.name)?;
+    if !paths.insert(&one.path) {
+      return wrong(format!("two sign-ins have the same path {}", one.path));
+    }
+    if !cookies.insert(&one.cookie) {
+      return wrong(format!("two sign-ins have the same cookie {}", one.cookie));
+    }
+  }
+  let api_keys: Vec<ApiKeys> = api_keys
+    .into_iter()
+    .map(|one| check_api_keys(one, &names))
+    .collect::<Result<_>>()?;
+  for one in &api_keys {
+    let new = names.api_keys.insert(one.name.clone());
+    once("api_keys", new, &one.name)?;
+  }
+  let credentials: Vec<Credentials> = credentials
+    .into_iter()
+    .map(check_credentials)
+    .collect::<Result<_>>()?;
+  for one in &credentials {
+    let new = names.credentials.insert(one.name.clone());
+    once("credentials", new, &one.name)?;
+  }
   for policy in policies {
     let name = check_name("policy", &policy.name)?;
     let new = names.policies.iter().all(|(other, _)| *other != name);
@@ -413,6 +478,10 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     limiters,
     plugins,
     caches,
+    tokens,
+    sign_ins,
+    api_keys,
+    credentials,
   })
 }
 

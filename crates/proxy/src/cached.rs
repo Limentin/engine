@@ -13,6 +13,7 @@ use limentin_expression::Found;
 use limentin_http::{full, hold, limit_idle};
 use tokio::time::timeout_at;
 
+use crate::entry::add_credentials;
 use crate::exchange::{Exchange, Way};
 use crate::reply::{Failure, From, Reply};
 use crate::snapshot::Snapshot;
@@ -31,6 +32,7 @@ struct Pool {
   path: PathAndQuery,
   way: Way,
   nobody: Failure,
+  credentials: Option<Name>,
 }
 
 impl Source for Pool {
@@ -41,6 +43,9 @@ impl Source for Pool {
   async fn ask(&self, headers: HeaderMap) -> Result<Fetched<Self::More>, Failure> {
     let mut parts = Parts::clone(&self.parts);
     parts.headers = headers;
+    if let Some(name) = &self.credentials {
+      add_credentials(&self.snapshot, name, &mut parts.headers).await?;
+    }
     let way = self.way;
     let exchange = Exchange::new(
       &self.snapshot,
@@ -92,6 +97,8 @@ impl Visit<'_> {
     let rules = &plan.rules;
     let more = rules.key.iter();
     let more = more.map(|text| text.fill(known, &Found::default()).into_owned());
+    // An answer for one user of the backend isn't for another. Their secret stays out of the key.
+    let more = more.chain(self.credentials.map(ToString::to_string));
     let seen = Seen {
       scheme: known.scheme,
       path: &known.sent_path,
@@ -121,6 +128,7 @@ impl Visit<'_> {
         path,
         way: self.way,
         nobody,
+        credentials: self.credentials.cloned(),
       }
     };
     let answer = plan.cache.answer(source, request);

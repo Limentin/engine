@@ -9,6 +9,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::SECRETS;
+use crate::file_access;
 use crate::file_rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
 
 #[derive(Deserialize)]
@@ -50,6 +51,14 @@ pub struct File {
   pub plugins: Vec<Plugin>,
   #[serde(default)]
   pub caches: Vec<Cache>,
+  #[serde(default)]
+  pub tokens: Vec<file_access::Tokens>,
+  #[serde(default)]
+  pub sign_ins: Vec<file_access::SignIn>,
+  #[serde(default)]
+  pub api_keys: Vec<file_access::ApiKeys>,
+  #[serde(default)]
+  pub credentials: Vec<file_access::Credentials>,
   /// Public keys. With them, every plugin needs a signature.
   #[serde(default)]
   pub plugin_signers: Vec<String>,

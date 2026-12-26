@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use http::{HeaderValue, Request};
 use limentin_base::QuietLog;
+use limentin_calls::Gate;
 use limentin_client::is_trusted;
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
 use limentin_quic::{Connection, Endpoint, Facts, Knock, Numbers, Terms, WantsWebSocket};
@@ -20,7 +21,6 @@ use tokio::time::interval;
 use crate::forward::{Ends, TlsFacts, certificate_header};
 use crate::gateway::Gateway;
 use crate::listen::{Held, respond};
-use crate::webrtc::Gate;
 
 /// With so many open handshakes, every new client has to show its address first. An attacker who
 /// invents addresses doesn't get further than that.

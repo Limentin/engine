@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Condition, Field, Moment, Template};
 
+use crate::access::{check_cors, check_csrf, check_security_headers, check_signed_link};
 use crate::cache::check_caching;
 use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::file::TextOr;
@@ -36,6 +38,10 @@ pub struct Names {
   pub counters: HashSet<Name>,
   pub limiters: HashSet<Name>,
   pub plugins: HashSet<Name>,
+  pub tokens: HashSet<Name>,
+  pub sign_ins: HashSet<Name>,
+  pub api_keys: HashSet<Name>,
+  pub credentials: HashSet<Name>,
   pub caches: HashSet<Name>,
   /// The most that an answer in a cache can have, in bytes.
   pub largest: HashMap<Name, u64>,
@@ -160,6 +166,32 @@ impl Names {
       let name = known(place, "limiter", &name, &self.limiters)?;
       actions.push(Action::Limit(name));
     }
+    // A browser asks first whether it may, and that question never has a password with it.
+    if let Some(cors) = rule.cors {
+      actions.push(Action::Cors(Arc::new(check_cors(place, cors)?)));
+    }
+    if let Some(csrf) = &rule.csrf {
+      actions.push(Action::Csrf(check_csrf(place, csrf)?));
+    }
+    if let Some(link) = &rule.signed_link {
+      let link = check_signed_link(self, &format!("{place}: signed_link"), link)?;
+      actions.push(Action::SignedLink(link));
+    }
+    if let Some(name) = &rule.api_key {
+      let name = known(place, "api_keys", name, &self.api_keys)?;
+      actions.push(Action::ApiKey(name));
+    }
+    if let Some(name) = &rule.token {
+      actions.push(Action::Token(known(place, "tokens", name, &self.tokens)?));
+    }
+    if let Some(sign_in) = rule.sign_in {
+      let (name, optional) = match sign_in {
+        TextOr::Text(name) => (name, false),
+        TextOr::Table(table) => (table.sign_in, table.optional),
+      };
+      let name = known(place, "sign-in", &name, &self.sign_ins)?;
+      actions.push(Action::SignIn(name, optional));
+    }
     if let Some(password) = rule.password {
       let quoted = format!("Basic realm=\"{}\"", password.realm);
       actions.push(Action::Password(Password {
@@ -208,6 +240,10 @@ impl Names {
       }
       actions.push(Action::Timeouts(Timeouts { answer, one_try }));
     }
+    if let Some(name) = &rule.credentials {
+      let name = known(place, "credentials", name, &self.credentials)?;
+      actions.push(Action::Credentials(name));
+    }
     for name in rule.plugin.into_iter().flat_map(|names| names.0) {
       actions.push(Action::Plugin(known(
         place,
@@ -238,6 +274,10 @@ impl Names {
         delay: Duration::from_millis(u64::from(fault.delay_ms)),
         status: fault.status.map(|code| status(place, code)).transpose()?,
       }));
+    }
+    if let Some(headers) = &rule.security_headers {
+      let headers = check_security_headers(place, headers)?;
+      actions.push(Action::SecurityHeaders(Arc::new(headers)));
     }
     if rule.fix_redirects {
       actions.push(Action::FixRedirects);
@@ -405,6 +445,13 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
   match action {
     Action::Limit(_)
     | Action::Password(_)
+    | Action::Cors(_)
+    | Action::Csrf(_)
+    | Action::Token(_)
+    | Action::SignIn(..)
+    | Action::ApiKey(_)
+    | Action::SignedLink(_)
+    | Action::Credentials(_)
     | Action::Pool(_)
     | Action::Timeouts(_)
     | Action::CopyTo(_)
@@ -414,9 +461,11 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
     Action::Rewrite(to) => (Moment::Request, Some(to)),
     Action::Header(change) => (Moment::Request, change.value()),
-    Action::Count(_) | Action::Plugin(_) | Action::FixRedirects | Action::Cookies(_) => {
-      (Moment::Answer, None)
-    }
+    Action::SecurityHeaders(_)
+    | Action::Count(_)
+    | Action::Plugin(_)
+    | Action::FixRedirects
+    | Action::Cookies(_) => (Moment::Answer, None),
     Action::AnswerHeader(one) => (Moment::Answer, one.value()),
     Action::Redirect(to, _) => (Moment::Answer, Some(to)),
     Action::Fetch(fetch) => (Moment::Answer, Some(&fetch.path)),
