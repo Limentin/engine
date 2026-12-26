@@ -4,6 +4,7 @@
 mod check;
 mod check_health;
 mod check_observe;
+mod check_quic;
 mod check_rule;
 mod check_stream;
 mod file;
@@ -66,6 +67,7 @@ pub struct Config {
   pub listeners: Vec<Listener>,
   /// The same for UDP.
   pub udp_listeners: Vec<UdpListener>,
+  pub quic: Quic,
   /// Those that a listener uses.
   pub certificates: Vec<Certificate>,
   pub acme: Option<Acme>,
@@ -128,7 +130,43 @@ pub struct Listener {
   pub send_buffer: Option<u32>,
   /// With TLS the client chooses, without it the client has to know.
   pub http2: bool,
+  pub http3: Http3,
+  /// The port that clients use for HTTP/3, if something in front changes it.
+  pub http3_port: Option<u16>,
   pub tls: Option<Tls>,
+}
+
+/// HTTP/3 needs the same port with UDP.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Http3 {
+  Off,
+  /// Nobody asked for it, so without the port there is none.
+  IfPossible,
+  On,
+}
+
+/// What all HTTP/3 connections have in common.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Quic {
+  /// Every new client has to show first that it gets what we send to its address. That costs it one
+  /// round trip. Otherwise it only has to when many handshakes are open.
+  pub always_check_address: bool,
+  /// From one address, or from one network of IPv6. More of them have to use TCP.
+  pub connections_per_client: usize,
+  pub server_id: Option<ServerId>,
+  /// Where each connection writes what happened to it, as qlog.
+  pub debug_folder: Option<PathBuf>,
+}
+
+/// Lets a load balancer in front read from every connection to which gateway it belongs, also after
+/// the client changed its address (draft-ietf-quic-load-balancers).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerId {
+  pub id: Vec<u8>,
+  /// Hides the id from everybody else.
+  pub key: Option<[u8; 16]>,
+  /// Which of up to seven configurations of the load balancer this is.
+  pub rotation: u8,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -177,6 +215,8 @@ pub struct Tls {
   pub min_version: TlsVersion,
   pub post_quantum: PostQuantum,
   pub client_certificates: Option<ClientCertificates>,
+  /// A client that comes back sends its first request without waiting. Only with HTTP/3.
+  pub early_data: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

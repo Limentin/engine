@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -204,6 +205,60 @@ fn page(gateway: &Gateway) -> String {
     &[],
     gateway.udp_places.refused() as f64,
   );
+  let quic = &gateway.quic;
+  for (name, kind, help, number) in [
+    (
+      "http3_connections_active",
+      "gauge",
+      "Connections that are open.",
+      &quic.active,
+    ),
+    (
+      "http3_connections_total",
+      "counter",
+      "Connections since the start.",
+      &quic.connections,
+    ),
+    (
+      "http3_connections_refused_total",
+      "counter",
+      "Clients that were turned away because of a limit.",
+      &quic.refused,
+    ),
+    (
+      "http3_addresses_checked_total",
+      "counter",
+      "Clients that had to show their address first.",
+      &quic.checked,
+    ),
+    (
+      "http3_early_requests_total",
+      "counter",
+      "Requests that came with the first packet.",
+      &quic.early_requests,
+    ),
+    (
+      "http3_moves_total",
+      "counter",
+      "Times that a client went on from another address.",
+      &quic.moves,
+    ),
+    (
+      "http3_packets_sent_total",
+      "counter",
+      "Packets to clients.",
+      &quic.sent_packets,
+    ),
+    (
+      "http3_packets_lost_total",
+      "counter",
+      "Packets to clients that didn't arrive.",
+      &quic.lost_packets,
+    ),
+  ] {
+    let number = number.load(Ordering::Relaxed) as f64;
+    page.add(name, kind, help, &[], number);
+  }
   let lost = snapshot.observer.logs.lost();
   page.add(
     "log_lines_lost_total",

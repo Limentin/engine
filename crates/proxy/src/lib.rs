@@ -10,6 +10,7 @@ mod forward;
 mod gateway;
 mod listen;
 mod open;
+mod quic;
 mod record;
 mod reply;
 mod snapshot;

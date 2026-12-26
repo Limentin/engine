@@ -66,7 +66,8 @@ servers = ["127.0.0.1:1", "127.0.0.1:2"]
 
     let server = "/pools/web/servers/127.0.0.1:1";
     let done = ask(&socket, "PATCH", server, r#"{"state":"drain"}"#).await;
-    assert_eq!(done.as_deref(), Ok(r#"{"notes":[],"version":2}"#));
+    let done: serde_json::Value = serde_json::from_str(&done.expect("an answer")).expect("JSON");
+    assert_eq!(done, serde_json::json!({"notes": [], "version": 2}));
     let status = ask(&socket, "GET", "/status?format=text", "")
       .await
       .expect("one");

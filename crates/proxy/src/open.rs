@@ -40,6 +40,20 @@ pub fn open_udp(options: &UdpListener) -> io::Result<limentin_stream::Socket> {
   open().map_err(|error| at(address, " (UDP)", &error))
 }
 
+/// For HTTP/3 on the address of a TCP listener. `port` is the one that TCP has.
+pub fn open_quic(options: &Listener, port: u16) -> io::Result<std::net::UdpSocket> {
+  let address = SocketAddr::new(options.address.ip(), port);
+  let open = || {
+    let socket = socket(address, Type::DGRAM, options.interface.as_deref())?;
+    // Some systems don't allow so much, and then their usual size has to do.
+    let _ = socket.set_recv_buffer_size(UDP_BUFFER);
+    let _ = socket.set_send_buffer_size(UDP_BUFFER);
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+  };
+  open().map_err(|error| at(address, " (UDP, for HTTP/3)", &error))
+}
+
 fn at(address: SocketAddr, what: &str, error: &io::Error) -> io::Error {
   io::Error::new(error.kind(), format!("{address}{what}: {error}"))
 }

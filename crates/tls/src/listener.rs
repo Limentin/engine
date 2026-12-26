@@ -5,12 +5,15 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use limentin_base::Name;
-use limentin_config::{self as config, ClientCertificates, Config};
+use limentin_config::{self as config, ClientCertificates, Config, Http3, TlsVersion};
 use rustls::crypto::aws_lc_rs::{Ticketer, default_provider};
 use rustls::pki_types::CertificateRevocationListDer;
 use rustls::pki_types::pem::PemObject;
 use rustls::server::danger::ClientCertVerifier;
-use rustls::server::{ClientHello, ProducesTickets, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::server::{
+  ClientHello, ProducesTickets, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
+  WebPkiClientVerifier,
+};
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, SignatureScheme};
 
@@ -33,6 +36,8 @@ pub struct Tls {
 /// The TLS side of one address.
 pub struct Listener {
   pub config: Arc<ServerConfig>,
+  /// The same for HTTP/3, which always is TLS 1.3.
+  pub http3: Option<Arc<ServerConfig>>,
   pub counts: Arc<Counts>,
   chooser: Arc<Chooser>,
   sessions: Sessions,
@@ -47,7 +52,13 @@ struct Sessions {
   clients: Option<(ClientCertificates, Option<Stamp>, Option<Stamp>)>,
   /// Encrypts tickets with keys that change every few hours.
   tickets: Arc<dyn ProducesTickets>,
+  /// Early data needs sessions that can be used only once: a copy of the same bytes, sent again by
+  /// somebody else, doesn't get through.
+  once: Arc<dyn StoresServerSessions>,
 }
+
+/// How many clients of one address can come back with early data. The oldest are forgotten.
+const EARLY_SESSIONS: usize = 10_000;
 
 impl Tls {
   /// Reads all files, so not for a thread that serves requests.
@@ -65,7 +76,7 @@ impl Tls {
     for listener in &config.listeners {
       let Some(tls) = &listener.tls else { continue };
       let before = before.and_then(|before| before.all.get(&listener.address));
-      let loaded = Listener::load(listener.http2, tls, &certificates, before)
+      let loaded = Listener::load(listener, tls, &certificates, before)
         .map_err(|error| format!("{}: {error}", listener.address))?;
       all.insert(listener.address, Arc::new(loaded));
     }
@@ -169,7 +180,7 @@ pub fn stamp(file: &PathBuf) -> Option<Stamp> {
 
 impl Listener {
   fn load(
-    http2: bool,
+    listener: &config::Listener,
     tls: &config::Tls,
     certificates: &HashMap<Name, Arc<Certificate>>,
     before: Option<&Arc<Self>>,
@@ -181,15 +192,19 @@ impl Listener {
         .filter_map(|name| certificates.get(name).cloned())
         .collect(),
     ));
-    let builder = ServerConfig::builder_with_provider(provider(tls.post_quantum))
-      .with_protocol_versions(versions(tls.min_version))
-      .map_err(|error| error.to_string())?;
-    let builder = match &tls.client_certificates {
-      Some(clients) => builder.with_client_cert_verifier(verifier(clients)?),
-      None => builder.with_no_client_auth(),
+    let verifier = tls.client_certificates.as_ref().map(verifier).transpose()?;
+    let build = |min_version| {
+      let builder = ServerConfig::builder_with_provider(provider(tls.post_quantum))
+        .with_protocol_versions(versions(min_version))
+        .map_err(|error| error.to_string())?;
+      let builder = match &verifier {
+        Some(verifier) => builder.with_client_cert_verifier(Arc::clone(verifier)),
+        None => builder.with_no_client_auth(),
+      };
+      Ok::<_, String>(builder.with_cert_resolver(Arc::clone(&chooser) as Arc<_>))
     };
-    let mut config = builder.with_cert_resolver(Arc::clone(&chooser) as Arc<_>);
-    config.alpn_protocols = if http2 {
+    let mut config = build(tls.min_version)?;
+    config.alpn_protocols = if listener.http2 {
       vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
       vec![b"http/1.1".to_vec()]
@@ -206,11 +221,27 @@ impl Listener {
       None => Sessions {
         clients,
         tickets: Ticketer::new().map_err(|error| error.to_string())?,
+        once: ServerSessionMemoryCache::new(EARLY_SESSIONS),
       },
     };
     config.ticketer = Arc::clone(&sessions.tickets);
+    let http3 = if listener.http3 == Http3::Off {
+      None
+    } else {
+      let mut config = build(TlsVersion::V1_3)?;
+      config.alpn_protocols = vec![b"h3".to_vec()];
+      if tls.early_data {
+        config.session_storage = Arc::clone(&sessions.once);
+        // QUIC has its own limit, so here it is this or nothing (RFC 9001, section 4.6.1).
+        config.max_early_data_size = u32::MAX;
+      } else {
+        config.ticketer = Arc::clone(&sessions.tickets);
+      }
+      Some(Arc::new(config))
+    };
     Ok(Self {
       config: Arc::new(config),
+      http3,
       counts: before
         .map(|before| Arc::clone(&before.counts))
         .unwrap_or_default(),

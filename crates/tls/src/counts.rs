@@ -21,9 +21,14 @@ pub struct Handshakes {
 impl Counts {
   /// Counts a connection whose handshake is done.
   pub fn add(&self, connection: &CommonState) {
-    self.all.fetch_add(1, Ordering::Relaxed);
     let group = connection.negotiated_key_exchange_group();
-    if group.is_some_and(|group| is_post_quantum(group.name())) {
+    self.add_one(group.is_some_and(|group| is_post_quantum(group.name())));
+  }
+
+  /// The same for a connection of QUIC.
+  pub fn add_one(&self, post_quantum: bool) {
+    self.all.fetch_add(1, Ordering::Relaxed);
+    if post_quantum {
       self.post_quantum.fetch_add(1, Ordering::Relaxed);
     }
   }

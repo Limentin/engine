@@ -1,0 +1,37 @@
+# HTTP/3. A listener with TLS has it by itself: only [[listeners]] with `tls` is needed. The rest
+# here is for special cases.
+
+[[certificates]]
+name = "shop"
+certificate = "/etc/limentin/shop.pem"
+key = "/etc/limentin/shop.key"
+
+[[listeners]]
+address = "0.0.0.0:8443"
+# An error if it can't work. Without this line the gateway goes on without HTTP/3 then.
+http3 = true
+# Clients are told this port, because a container maps 443 to 8443.
+http3_port = 443
+# Who comes back sends its first GET without waiting. Somebody else could send a copy of it.
+tls = { certificates = ["shop"], early_data = true }
+
+[quic]
+# "always" makes every new client show that its address is its own. That costs one round trip.
+address_check = "under-load"
+connections_per_client = 256
+# Behind a load balancer for UDP: each gateway has its own id, and all have the same key.
+server_id = "0a01"
+# Make your own with: openssl rand -hex 16
+server_id_key = "00112233445566778899aabbccddeeff"
+# One file for each connection, for finding a problem. Turn it off afterwards.
+# debug_folder = "/var/log/limentin/quic"
+
+[[virtual_servers]]
+name = "shop"
+listen = "0.0.0.0:8443"
+rules = [{ answer_headers = { set = { X-Version = "${version}" } } }]
+routes = [{ path = "/", pool = "shop" }]
+
+[[pools]]
+name = "shop"
+servers = ["127.0.0.1:9001"]

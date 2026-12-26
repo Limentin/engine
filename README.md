@@ -1,6 +1,6 @@
 # Engine
 
-Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 5 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, and TCP and UDP for everything that isn't HTTP. No HTTP/3 yet.
+Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 6 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, and TCP and UDP for everything that isn't HTTP. No HTTP/3 to backends yet.
 
 ```bash
 ./check.sh                    # everything that must pass before a push
@@ -12,6 +12,7 @@ cargo run -- explain /tmp/limentin-shop.sock http://shop.test/old/x   # with exa
 python3 demos/step_2.py       # servers die, drain and get replaced under load, 100 reloads
 python3 demos/step_4.py       # rules, limits, an overloaded backend, and logs that add up
 python3 demos/step_5.py       # PostgreSQL and DNS go on while a server of each stops
+python3 demos/step_6.py       # a browser moves to HTTP/3, a download goes on in another network
 python3 comparison/compare.py  # the same answers as NGINX for the same requests
 python3 demos/step_3b.py      # certificates that a quantum computer can't fake
 python3 demos/step_3.py       # chats and gRPC calls go on while the certificate is replaced

@@ -3,11 +3,14 @@ use std::net::SocketAddr;
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_config::{Condition, Config, Listener, UdpListener, is_behind};
+use limentin_config::{Condition, Config, Http3, Listener, UdpListener, is_behind};
+use limentin_quic::Endpoint;
 use limentin_upstream::PoolStatus;
 use serde::Serialize;
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{JoinHandle, spawn_blocking};
@@ -15,10 +18,10 @@ use tokio::time::{sleep, timeout};
 
 use crate::explain::{Question, explain};
 use crate::listen::{Places, Running};
-use crate::open::{open_tcp, open_udp};
+use crate::open::{open_quic, open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
-use crate::udp;
+use crate::{quic, udp};
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -35,12 +38,17 @@ pub struct Gateway {
   /// of connections.
   pub(crate) udp_places: Places,
   pub(crate) challenges: Challenges,
+  pub(crate) quic: quic::Counts,
+  quic_traces: limentin_quic::Traces,
+  /// How each address tells its clients about HTTP/3.
+  alt_svc: RwLock<HashMap<SocketAddr, HeaderValue>>,
 }
 
 #[derive(Default)]
 struct Addresses {
   open: HashMap<SocketAddr, Running>,
   open_udp: HashMap<SocketAddr, udp::Running>,
+  open_quic: HashMap<SocketAddr, quic::Running>,
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
   metrics: Option<Metrics>,
@@ -73,6 +81,8 @@ pub struct TlsStatus {
   pub connections: u64,
   /// Those whose keys a quantum computer can't find.
   pub post_quantum: u64,
+  /// Whether clients can use HTTP/3 here.
+  pub http3: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -103,6 +113,9 @@ impl Gateway {
       places,
       udp_places,
       challenges: Challenges::default(),
+      quic: quic::Counts::default(),
+      quic_traces: limentin_quic::Traces::default(),
+      alt_svc: RwLock::default(),
     });
     gateway.apply(config).await?;
     tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
@@ -113,6 +126,11 @@ impl Gateway {
 
   pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
     Arc::clone(&self.snapshot.read().unwrap_or_else(PoisonError::into_inner))
+  }
+
+  pub(crate) fn alt_svc(&self, address: SocketAddr) -> Option<HeaderValue> {
+    let all = self.alt_svc.read().unwrap_or_else(PoisonError::into_inner);
+    all.get(&address).cloned()
   }
 
   /// Changes to another config, all of it or nothing. Open requests finish with the config they
@@ -193,6 +211,29 @@ impl Gateway {
       }
     }
 
+    let mut opened_quic = Vec::new();
+    for options in quic::to_open(&new.config) {
+      let address = options.address;
+      if let Some(running) = addresses.open_quic.get(&address) {
+        if running.server_id != new.config.quic.server_id {
+          notes.push(format!(
+            "{address} (HTTP/3): its new server_id starts with the next start of the gateway"
+          ));
+        }
+        continue;
+      }
+      let port = port_of(&addresses.open, &opened, address);
+      match self.open_quic(&options, port, &new).await {
+        Ok(endpoint) => opened_quic.push((address, endpoint)),
+        Err(error) if options.http3 == Http3::On => return Err(error),
+        Err(error) => {
+          let note = format!("{error}, so its clients get no HTTP/3");
+          log(&note);
+          notes.push(note);
+        }
+      }
+    }
+
     // The old one stays open if the address is the same.
     let metrics = match new.config.metrics {
       Some(address) if addresses.metrics.as_ref().map(|open| open.address) != Some(address) => {
@@ -237,6 +278,29 @@ impl Gateway {
         Err(error) => notes.push(format!("{address} (UDP): {error}")),
       }
     }
+    for (address, endpoint) in opened_quic {
+      match quic::Running::start(address, endpoint, Arc::clone(self)) {
+        Ok(running) => {
+          log(&format!("listening on {} (HTTP/3)", running.local));
+          addresses.open_quic.insert(address, running);
+        }
+        Err(error) => notes.push(format!("{address} (HTTP/3): {error}")),
+      }
+    }
+    let stays = quic::to_open(&new.config);
+    let is_gone = |address: &&SocketAddr| stays.iter().all(|one| one.address != **address);
+    let gone = addresses.open_quic.keys().filter(is_gone).copied();
+    for address in gone.collect::<Vec<_>>() {
+      if let Some(running) = addresses.open_quic.remove(&address) {
+        log(&format!(
+          "no longer listening on {} (HTTP/3)",
+          running.local
+        ));
+        addresses.closing.push(running.stop());
+      }
+    }
+    let announcements = quic::announcements(&new.config, &addresses.open_quic);
+    *self.alt_svc.write().unwrap_or_else(PoisonError::into_inner) = announcements;
     let is_gone = |address: &&SocketAddr| listeners.iter().all(|one| one.address != **address);
     let gone: Vec<SocketAddr> = addresses.open.keys().filter(is_gone).copied().collect();
     addresses.closing.retain(|task| !task.is_finished());
@@ -271,6 +335,29 @@ impl Gateway {
     let mut all: Vec<_> = addresses.open.values().map(|open| open.local).collect();
     all.sort_unstable();
     all
+  }
+
+  async fn open_quic(
+    &self,
+    options: &Listener,
+    port: u16,
+    new: &Snapshot,
+  ) -> Result<Endpoint, String> {
+    let listener = new.tls.get(options.address);
+    let tls = listener.and_then(|listener| listener.http3.clone());
+    let tls = tls.ok_or("no TLS for HTTP/3")?;
+    let secret = match new.config.cookie_secret_file.clone() {
+      None => None,
+      Some(file) => {
+        let bytes = spawn_blocking(move || std::fs::read(file)).await;
+        bytes.map_err(|error| error.to_string())?.ok()
+      }
+    };
+    let id = new.config.quic.server_id.as_ref();
+    let traces = self.quic_traces.clone();
+    let socket = open_quic(options, port).map_err(|error| error.to_string())?;
+    Endpoint::open(socket, tls, id, secret.as_deref(), traces)
+      .map_err(|error| format!("{} (HTTP/3): {error}", options.address))
   }
 
   /// The same for UDP.
@@ -337,6 +424,8 @@ impl Gateway {
     let mut addresses = self.addresses.lock().await;
     let mut tasks = std::mem::take(&mut addresses.closing);
     tasks.extend(addresses.open.drain().map(|(_, running)| running.stop()));
+    let quic = addresses.open_quic.drain();
+    tasks.extend(quic.map(|(_, running)| running.stop()));
     tasks.extend(
       addresses
         .open_udp
@@ -380,6 +469,7 @@ impl Gateway {
         address: listener.address,
         connections: numbers.all,
         post_quantum: numbers.post_quantum,
+        http3: self.alt_svc(listener.address).is_some(),
       })
     });
     let has_server = |name: &str| {
@@ -529,6 +619,20 @@ async fn renew_certificates(gateway: Weak<Gateway>) {
     }
     sleep(LOOK_FOR_FILES).await;
   }
+}
+
+/// The port that an address really has, also when the config asks for port 0.
+fn port_of(
+  open: &HashMap<SocketAddr, Running>,
+  opened: &[(Listener, TcpListener)],
+  address: SocketAddr,
+) -> u16 {
+  let new = opened
+    .iter()
+    .find(|(options, _)| options.address == address);
+  let new = new.and_then(|(_, listener)| listener.local_addr().ok());
+  let local = new.or_else(|| open.get(&address).map(|running| running.local));
+  local.unwrap_or(address).port()
 }
 
 /// The addresses that need a socket. `0.0.0.0:80` also gets what is for `10.0.0.1:80`, and the

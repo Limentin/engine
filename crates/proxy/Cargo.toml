@@ -23,6 +23,7 @@ limentin-http.workspace = true
 limentin-expression.workspace = true
 limentin-limits.workspace = true
 limentin-observe.workspace = true
+limentin-quic.workspace = true
 limentin-request.workspace = true
 limentin-rules.workspace = true
 limentin-stream.workspace = true
@@ -36,6 +37,10 @@ tokio-io-timeout.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
+futures-core.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
+quinn.workspace = true
 rustls.workspace = true
 limentin-authority.workspace = true
 h2.workspace = true

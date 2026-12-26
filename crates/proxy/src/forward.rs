@@ -11,8 +11,6 @@ use http::uri::PathAndQuery;
 use http::{
   HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Version, header,
 };
-use http_body_util::BodyExt;
-use hyper::body::Incoming;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use limentin_base::Name;
@@ -52,12 +50,15 @@ pub struct Ends {
   /// The private connection of a cloud through which it came.
   pub private_link: Option<String>,
   pub tls: Option<TlsFacts>,
+  /// Tells the client that it can use HTTP/3.
+  pub alt_svc: Option<HeaderValue>,
   /// Turns true when the address lets in other clients than before.
   pub outdated: Option<watch::Receiver<bool>>,
   pub held: Arc<Held>,
 }
 
 /// What the TLS handshake said about a client.
+#[derive(Clone)]
 pub struct TlsFacts {
   /// The host it wanted to reach, lowercase.
   pub host: Option<String>,
@@ -100,7 +101,7 @@ pub type Guard = Arc<dyn Any + Send + Sync>;
 pub async fn answer(
   snapshot: Arc<Snapshot>,
   ends: Arc<Ends>,
-  mut request: Request<Incoming>,
+  mut request: Request<Body>,
   guard: Guard,
 ) -> Response<Body> {
   let grpc = is_grpc(request.headers());
@@ -122,7 +123,6 @@ pub async fn answer(
         deadline: None,
         grpc,
       };
-      let body = body.map_err(Into::into).boxed_unsync();
       trip.go(&snapshot, known, parts, body, guard).await
     }
   };

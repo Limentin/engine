@@ -82,10 +82,13 @@ while True:
 
 
 def find(name: str) -> str | None:
+    """The newest PostgreSQL. A package of only its clients has some of the programs too."""
     folders = ["/usr/lib/postgresql/*/bin", "/opt/homebrew/opt/postgresql*/bin"]
-    folders += ["/usr/local/opt/postgresql*/bin", "/opt/homebrew/opt/libpq/bin"]
-    found = [path for folder in folders for path in sorted(glob.glob(f"{folder}/{name}"))]
-    return found[-1] if found else shutil.which(name)
+    folders += ["/usr/local/opt/postgresql*/bin"]
+    servers = [path for folder in folders for path in sorted(glob.glob(f"{folder}/postgres"))]
+    server = servers[-1] if servers else shutil.which("postgres")
+    path = Path(server).with_name(name) if server else None
+    return str(path) if path and path.exists() else None
 
 
 class Postgres:

@@ -31,6 +31,8 @@ pub struct File {
   #[serde(default)]
   pub limits: Limits,
   #[serde(default)]
+  pub quic: Quic,
+  #[serde(default)]
   pub admin: Admin,
   #[serde(default)]
   pub policies: Vec<Policy>,
@@ -180,7 +182,33 @@ pub struct Listener {
   pub receive_buffer: Option<u32>,
   pub send_buffer: Option<u32>,
   pub http2: Option<bool>,
+  pub http3: Option<bool>,
+  pub http3_port: Option<u16>,
   pub tls: Option<Tls>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quic {
+  pub address_check: String,
+  pub connections_per_client: u32,
+  pub server_id: Option<String>,
+  pub server_id_key: Option<String>,
+  pub server_id_rotation: u8,
+  pub debug_folder: Option<String>,
+}
+
+impl Default for Quic {
+  fn default() -> Self {
+    Self {
+      address_check: "under-load".to_owned(),
+      connections_per_client: 256,
+      server_id: None,
+      server_id_key: None,
+      server_id_rotation: 0,
+      debug_folder: None,
+    }
+  }
 }
 
 #[derive(Deserialize)]
@@ -217,6 +245,8 @@ pub struct Tls {
   pub client_certificates: Option<ClientCertificates>,
   #[serde(default = "preferred")]
   pub post_quantum: String,
+  #[serde(default)]
+  pub early_data: bool,
 }
 
 #[derive(Deserialize)]

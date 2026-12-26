@@ -52,27 +52,37 @@ pub fn text(status: &Status, version: u64) -> String {
     out.push('\n');
     table(&mut out, &rows);
   }
-  let tls: Vec<(String, u64, u64)> = status
+  let tls: Vec<(String, u64, u64, &str)> = status
     .tls
     .iter()
-    .map(|one| (one.address.to_string(), one.connections, one.post_quantum))
+    .map(|one| {
+      let http3 = if one.http3 { "yes" } else { "no" };
+      let address = one.address.to_string();
+      (address, one.connections, one.post_quantum, http3)
+    })
     .chain(status.pools.iter().filter_map(|pool| {
       let tls = pool.tls.as_ref()?;
       Some((
         format!("to pool {}", pool.name),
         tls.connections,
         tls.post_quantum,
+        "",
       ))
     }))
     .collect();
   if !tls.is_empty() {
     let mut rows = vec![
-      ["TLS", "CONNECTIONS", "POST-QUANTUM"]
+      ["TLS", "CONNECTIONS", "POST-QUANTUM", "HTTP/3"]
         .map(str::to_owned)
         .to_vec(),
     ];
-    for (what, all, post_quantum) in tls {
-      rows.push(vec![what, all.to_string(), post_quantum.to_string()]);
+    for (what, all, post_quantum, http3) in tls {
+      rows.push(vec![
+        what,
+        all.to_string(),
+        post_quantum.to_string(),
+        http3.to_owned(),
+      ]);
     }
     out.push('\n');
     table(&mut out, &rows);

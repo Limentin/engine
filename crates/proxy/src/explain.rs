@@ -73,6 +73,7 @@ pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<Strin
       .tls
       .as_ref()
       .map(|_| TlsFacts::imagined(host.host())),
+    alt_svc: None,
     outdated: None,
     held: Arc::new(Held::nothing()),
   };

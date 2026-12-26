@@ -9,8 +9,12 @@ rust-version = "1.100"
 publish = false
 
 [workspace.dependencies]
+aws-lc-rs = "1"
 bytes = "1"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 http = "1"
+httpdate = "1"
 http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
@@ -25,6 +29,7 @@ zstd = { version = "0.14", default-features = false }
 mimalloc = { version = "3", default-features = false }
 maxminddb = "0.34"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
+futures-core = "0.3"
 getrandom = "0.4"
 h2 = "0.4"
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
@@ -32,6 +37,10 @@ hmac = "0.13"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 nix = { version = "0.32", features = ["net", "socket"] }
+quinn = { version = "0.11", default-features = false, features = ["qlog", "runtime-tokio", "rustls-aws-lc-rs"] }
+# Only this feature says which key exchange a connection has. `quinn` has it too, but there it also
+# brings a second library for cryptography.
+quinn-proto = { version = "0.11", default-features = false, features = ["__rustls-post-quantum-test"] }
 quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
 rustix = { version = "1", features = ["net"] }
@@ -59,6 +68,7 @@ limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }
 limentin-observe = { path = "crates/observe" }
 limentin-proxy = { path = "crates/proxy" }
+limentin-quic = { path = "crates/quic" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
 

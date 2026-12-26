@@ -11,16 +11,17 @@ use limentin_expression::{Field, Template};
 
 use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
+use crate::check_quic::{check_http3, check_quic};
 use crate::check_rule::{Names, check_counter, check_split, check_table};
 use crate::check_stream::{
   check_interfaces, check_neighbours, check_pools, check_start, check_stream,
 };
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
-  Config, Counter, Failing, HostPattern, Key, Limiter, Limits, Listener, Network, Passive, Pool,
-  PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState,
-  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener, Unavailable, VirtualServer,
-  file, file_rule,
+  Config, Counter, Failing, HostPattern, Http3, Key, Limiter, Limits, Listener, Network, Passive,
+  Pool, PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server,
+  ServerState, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener, Unavailable,
+  VirtualServer, file, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -180,13 +181,14 @@ pub fn check(file: file::File) -> Result<Config> {
     }
   }
   let udp_listeners = check_udp_listeners(udp_options, &udp_used, &udp_written)?;
-  let listeners = check_listeners(
+  let mut listeners = check_listeners(
     tcp_options,
     &used,
     &written,
     &certificates,
     !trusted_proxies.is_empty(),
   )?;
+  check_http3(&mut listeners, &virtual_servers, &udp_listeners)?;
   check_neighbours(&streams, &virtual_servers, &listeners)?;
   let tcp = listeners.iter();
   let tcp = tcp.map(|one| (one.address, one.interface.as_ref()));
@@ -225,6 +227,7 @@ pub fn check(file: file::File) -> Result<Config> {
     traces,
     listeners,
     udp_listeners,
+    quic: check_quic(file.quic)?,
     streams,
     certificates,
     acme,
@@ -386,6 +389,12 @@ fn check_listeners(
       .transpose()?;
     checked.push(Listener {
       http2: listener.http2.unwrap_or(tls.is_some()),
+      http3: match listener.http3 {
+        Some(true) => Http3::On,
+        Some(false) => Http3::Off,
+        None => Http3::IfPossible,
+      },
+      http3_port: listener.http3_port,
       tls,
       address,
       proxy_protocol: listener.proxy_protocol,
@@ -415,6 +424,8 @@ fn check_listeners(
     receive_buffer: None,
     send_buffer: None,
     http2: false,
+    http3: Http3::Off,
+    http3_port: None,
     tls: None,
   }));
   Ok(checked)
@@ -452,6 +463,8 @@ fn check_udp_listeners(
     let (what, address) = check_listener_address(&listener.address, written, &there)?;
     let only_tcp = listener.proxy_protocol
       || listener.http2.is_some()
+      || listener.http3.is_some()
+      || listener.http3_port.is_some()
       || listener.tls.is_some()
       || listener.backlog.is_some()
       || listener.keepalive.is_some();
@@ -611,6 +624,7 @@ fn check_tls(what: &str, tls: file::Tls, known: &[Certificate]) -> Result<Tls> {
       revoked: clients.revoked.map(PathBuf::from),
       post_quantum_certificates: clients.post_quantum_certificates,
     }),
+    early_data: tls.early_data,
   })
 }
 

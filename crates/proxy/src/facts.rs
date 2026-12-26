@@ -208,6 +208,7 @@ impl Facts for Known {
       // Nobody counts the body of a request.
       Field::BytesReceived => return None,
       Field::Version => Cow::Borrowed(match self.version {
+        Version::HTTP_3 => "3",
         Version::HTTP_2 => "2",
         Version::HTTP_10 => "1.0",
         _ => "1.1",

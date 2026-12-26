@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use http::{Request, Response, header};
+use http_body_util::BodyExt;
+use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use limentin_base::{QuietLog, log};
 use limentin_client::{is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
-use limentin_http::hold;
+use limentin_http::{Body, hold};
 use limentin_tls::{Identity, is_post_quantum};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,7 +27,7 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{ProtocolVersion, ServerConfig};
 use tokio_rustls::server::TlsStream;
 
-use crate::forward::{Ends, TlsFacts, answer, certificate_header};
+use crate::forward::{Ends, Guard, TlsFacts, answer, certificate_header};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
 use crate::tcp;
@@ -196,6 +199,13 @@ pub struct Held {
 }
 
 impl Held {
+  pub fn new(stopping: watch::Receiver<bool>, place: OwnedSemaphorePermit) -> Self {
+    Self {
+      stopping,
+      _place: Some(place),
+    }
+  }
+
   /// For a connection that doesn't exist.
   pub fn nothing() -> Self {
     let (_, stopping) = watch::channel(false);
@@ -265,6 +275,7 @@ async fn serve(
     client: peer,
     private_link: None,
     tls: None,
+    alt_svc: gateway.alt_svc(address),
     outdated: snapshot.outdated(address),
     held,
   };
@@ -438,19 +449,15 @@ where
   let (ends, work) = (Arc::new(ends), Arc::new(Work::default()));
   let service = {
     let work = Arc::clone(&work);
-    service_fn(move |request| {
-      let snapshot = gateway.snapshot();
-      let ends = Arc::clone(&ends);
+    service_fn(move |request: Request<Incoming>| {
+      let (gateway, ends) = (Arc::clone(&gateway), Arc::clone(&ends));
       let busy = Arc::new(Busy::new(&work));
-      let challenge = gateway.challenges.answer(request.uri().path());
       async move {
-        if let Some(text) = challenge {
-          return Ok::<_, Infallible>(plain_answer(text));
-        }
+        let request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         // hyper moves this future around, and in a box that is cheap.
-        let response = answer(snapshot, ends, request, Arc::clone(&busy) as Arc<_>);
+        let response = respond(&gateway, ends, request, Arc::clone(&busy) as Arc<_>);
         let response = Box::pin(response).await;
-        Ok(response.map(|body| hold(body, busy)))
+        Ok::<_, Infallible>(response.map(|body| hold(body, busy)))
       }
     })
   };
@@ -469,6 +476,25 @@ where
       connection.as_mut().graceful_shutdown();
     }
   }
+}
+
+/// Answers one request, whatever protocol it came with.
+pub async fn respond(
+  gateway: &Gateway,
+  ends: Arc<Ends>,
+  request: Request<Body>,
+  guard: Guard,
+) -> Response<Body> {
+  if let Some(text) = gateway.challenges.answer(request.uri().path()) {
+    return plain_answer(text);
+  }
+  let alt_svc = ends.alt_svc.clone().filter(|_| ends.tls.is_some());
+  let mut response = answer(gateway.snapshot(), ends, request, guard).await;
+  if let Some(alt_svc) = alt_svc {
+    let headers = response.headers_mut();
+    headers.entry(header::ALT_SVC).or_insert(alt_svc);
+  }
+  response
 }
 
 fn http_builder(http2: bool, limits: &Limits) -> Builder<TokioExecutor> {

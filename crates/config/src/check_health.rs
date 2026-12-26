@@ -152,7 +152,7 @@ fn check_bytes(what: &str, text: Option<&str>) -> Result<Vec<u8>> {
   }
 }
 
-fn read_hex(digits: &str) -> Option<Vec<u8>> {
+pub fn read_hex(digits: &str) -> Option<Vec<u8>> {
   let digits: Option<Vec<u32>> = digits.chars().map(|digit| digit.to_digit(16)).collect();
   let digits = digits?;
   let (pairs, rest) = digits.as_chunks::<2>();
