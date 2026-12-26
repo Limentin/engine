@@ -15,8 +15,9 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::body::{Body, Incoming, Source};
 use crate::connection::Connection;
+use crate::endpoint::DatagramsFor;
 use crate::reply;
-use crate::session::{Offer, Sessions};
+use crate::session::{MOST_SESSIONS, MOST_TUNNELS, Offer, Sessions, WantsUdp};
 use crate::transport::{Desk, Fresh, Sender, Transport};
 
 /// The largest head of a request, in bytes.
@@ -67,14 +68,24 @@ impl Connection {
     F: Future<Output = Response<Body>> + Send + 'static,
   {
     let desk = Desk::default();
-    let has_sessions = self.webtransport;
-    let sessions = has_sessions.then(|| Sessions::new(self.quic.clone()));
-    let transport = Transport::new(self.quic.clone(), desk.clone(), sessions.clone());
+    let has_datagrams = self.datagrams != DatagramsFor::Nothing;
+    let most = if self.datagrams == DatagramsFor::Tunnels {
+      MOST_TUNNELS
+    } else {
+      MOST_SESSIONS
+    };
+    let sessions = has_datagrams.then(|| Sessions::new(self.quic.clone(), most));
+    let transport = Transport::new(
+      self.quic.clone(),
+      desk.clone(),
+      sessions.clone(),
+      self.datagrams == DatagramsFor::Sessions,
+    );
     let mut builder = h3::server::builder();
     builder
       .max_field_section_size(LARGEST_HEAD)
       .enable_extended_connect(true)
-      .enable_datagram(has_sessions)
+      .enable_datagram(has_datagrams)
       .send_grease(false);
     let Ok(mut http) = builder.build::<_, Bytes>(transport).await else {
       return;
@@ -173,7 +184,7 @@ where
     line.has_to_finish();
     line.refill();
     let protocol = request.extensions_mut().remove::<Protocol>();
-    let length = match check(&request, protocol, self.sessions.is_some()) {
+    let length = match check(&request, protocol, self.connection.datagrams) {
       Ok(length) => length,
       Err(Malformed) => {
         stream.stop_sending(Code::H3_MESSAGE_ERROR);
@@ -223,6 +234,14 @@ where
       let offer = Offer::new(session, messages);
       request.extensions_mut().insert(offer);
     }
+    if protocol == Some(Protocol::CONNECT_UDP)
+      && let Some(sessions) = &self.sessions
+    {
+      let Some((session, _)) = sessions.open(id, nothing(), Box::new(())) else {
+        return send.stop_stream(Code::H3_REQUEST_REJECTED);
+      };
+      request.extensions_mut().insert(WantsUdp::new(session));
+    }
     let work = async {
       let response = (self.answer)(request).await;
       reply::send(&mut send, response, &method, self.limits.idle).await
@@ -266,12 +285,13 @@ pub struct Malformed;
 fn check(
   request: &Request<()>,
   protocol: Option<Protocol>,
-  has_sessions: bool,
+  datagrams: DatagramsFor,
 ) -> Result<Option<u64>, Malformed> {
   let (uri, headers) = (request.uri(), request.headers());
   let is_known = match protocol {
     Some(Protocol::WEBSOCKET) => true,
-    Some(Protocol::WEB_TRANSPORT) => has_sessions,
+    Some(Protocol::WEB_TRANSPORT) => datagrams == DatagramsFor::Sessions,
+    Some(Protocol::CONNECT_UDP) => datagrams == DatagramsFor::Tunnels,
     _ => false,
   };
   let opens = is_known && request.method() == Method::CONNECT;
@@ -332,6 +352,8 @@ fn urgency(value: &HeaderValue) -> Option<i32> {
 mod tests {
   use super::*;
 
+  const NOTHING: DatagramsFor = DatagramsFor::Nothing;
+
   fn request(method: Method, uri: &str, headers: &[(&str, &str)]) -> Request<()> {
     let mut request = Request::builder().method(method).uri(uri);
     for (name, value) in headers {
@@ -341,7 +363,11 @@ mod tests {
   }
 
   fn get(headers: &[(&str, &str)]) -> Result<Option<u64>, Malformed> {
-    check(&request(Method::GET, "https://a.com/", headers), None, true)
+    check(
+      &request(Method::GET, "https://a.com/", headers),
+      None,
+      NOTHING,
+    )
   }
 
   #[test]
@@ -373,7 +399,7 @@ mod tests {
 
   #[test]
   fn only_connect_comes_without_a_path() {
-    let check = |method, uri| check(&request(method, uri, &[]), None, true);
+    let check = |method, uri| check(&request(method, uri, &[]), None, NOTHING);
     assert_eq!(check(Method::GET, "a.com:1"), Err(Malformed));
     assert_eq!(check(Method::CONNECT, "a.com:1"), Ok(None));
     assert_eq!(check(Method::CONNECT, "https://a.com/"), Err(Malformed));
@@ -384,16 +410,23 @@ mod tests {
     let check = |method, uri, protocol, allowed| {
       super::check(&request(method, uri, &[]), Some(protocol), allowed)
     };
+    use DatagramsFor::{Sessions, Tunnels};
     let (whole, webtransport) = ("https://a.com/", Protocol::WEB_TRANSPORT);
-    assert_eq!(check(Method::CONNECT, whole, webtransport, true), Ok(None));
+    assert_eq!(
+      check(Method::CONNECT, whole, webtransport, Sessions),
+      Ok(None)
+    );
     for wrong in [
-      check(Method::CONNECT, whole, webtransport, false),
-      check(Method::CONNECT, "a.com:1", webtransport, true),
-      check(Method::GET, whole, webtransport, true),
-      check(Method::CONNECT, whole, Protocol::CONNECT_UDP, true),
+      check(Method::CONNECT, whole, webtransport, NOTHING),
+      check(Method::CONNECT, whole, webtransport, Tunnels),
+      check(Method::CONNECT, "a.com:1", webtransport, Sessions),
+      check(Method::GET, whole, webtransport, Sessions),
+      check(Method::CONNECT, whole, Protocol::CONNECT_UDP, Sessions),
     ] {
       assert_eq!(wrong, Err(Malformed));
     }
+    let udp = Protocol::CONNECT_UDP;
+    assert_eq!(check(Method::CONNECT, whole, udp, Tunnels), Ok(None));
   }
 
   #[test]

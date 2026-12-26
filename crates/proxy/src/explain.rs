@@ -7,7 +7,7 @@ use http::request::Parts;
 use http::uri::Uri;
 use http::{HeaderMap, Method, Request, header};
 use limentin_base::Name;
-use limentin_client::resolve;
+use limentin_client::{TlsFacts, resolve};
 use limentin_config::{
   Action, AnswerBody, Condition, Field, FilterMode, HeaderChange, HostPattern, Moment, Protocol,
   Rule, Template, VirtualServer,
@@ -18,7 +18,7 @@ use limentin_request::{clean_path, merge_slashes};
 use crate::explain_stream::explain_stream;
 use crate::facts::Known;
 use crate::filter::imagine;
-use crate::forward::{Ends, TlsFacts};
+use crate::forward::Ends;
 use crate::listen::Held;
 use crate::snapshot::Snapshot;
 

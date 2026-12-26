@@ -1,0 +1,86 @@
+# The gateway the other way round: programs and people inside use it to reach the internet. Nothing
+# is allowed until it is listed here.
+
+[admin]
+socket = "/run/limentin/admin.sock"
+
+[[forward_proxies]]
+name = "programs"
+listen = "0.0.0.0:3128"
+# http is CONNECT and plain requests, with HTTP/1 and HTTP/2. With TLS on the address, HTTP/3 too.
+protocols = ["http", "socks5"]
+# Who may ask at all. The whole internet only works together with a way to sign in.
+clients = ["10.0.0.0/8"]
+# Any of these is enough. Without all three, the address of the client is enough.
+passwords = "/etc/limentin/proxy-users" # as htpasswd -B writes it
+tokens = "machines"                     # one of [[tokens]], sent as Proxy-Authorization: Bearer
+# client_certificates = true            # needs a listener with TLS that asks for them
+# The address of this computer that connections leave from.
+source = "10.0.0.5"
+connections = 5000
+connections_per_second = 500
+connections_per_client = 200
+# A tunnel in which nothing moves for so long ends.
+idle_seconds = 600
+udp_idle_seconds = 120
+rules = [
+  { limit = "each-user" },
+  { when = "host == 'static.crates.io' and time.hour == '3'", refuse = true },
+]
+
+# Entries that fit add up. Without `ports` it is 80 and 443.
+[[forward_proxies.allow]]
+to = ["index.crates.io", "static.crates.io", "*.githubusercontent.com"]
+
+[[forward_proxies.allow]]
+to = "db.partner.example"
+ports = [5432, "6000-6010"]
+users = ["reports"]
+clients = ["10.1.0.0/16"]
+
+# Every name, also over UDP, for HTTP/3 and calls of browsers.
+[[forward_proxies.allow]]
+to = "*"
+users = ["ann"]
+udp = true
+direct = true
+
+# Addresses that aren't on the internet stay closed, wherever a name leads. This opens one network.
+[[forward_proxies.allow]]
+to = ["wiki.corp.example", "10.20.0.0/24"]
+private = ["10.20.0.0/24"]
+direct = true
+
+# Everything without `direct` goes to another proxy instead.
+[forward_proxies.next]
+address = "proxy.corp.example:8443"
+tls = { name = "proxy.corp.example" }
+user = "limentin"
+password_file = "/etc/limentin/next-proxy-password"
+
+# Clients that know nothing of a proxy. The network brings their connections here, on Linux:
+#   iptables -t nat -A PREROUTING -i lan0 -p tcp -m multiport --dports 80,443 \
+#     -j REDIRECT --to-ports 3129
+[[forward_proxies]]
+name = "devices"
+listen = "0.0.0.0:3129"
+transparent = "redirect" # or "tproxy", which needs CAP_NET_ADMIN
+clients = ["10.30.0.0/16"]
+[[forward_proxies.allow]]
+to = "updates.vendor.example"
+
+[[tokens]]
+name = "machines"
+issuer = "https://login.corp.example"
+audience = "proxy"
+
+[[limiters]]
+name = "each-user"
+by = "${user}"
+requests = 100
+seconds = 1
+
+[[access_logs]]
+virtual_servers = ["programs", "devices"]
+file = "/var/log/limentin/proxy.log"
+line = '${time.stamp} ${virtual_server} ${protocol} ${client} ${user} ${host}:${destination.port} ${server} ${status} ${refusal} ${bytes_received} ${bytes_sent}'

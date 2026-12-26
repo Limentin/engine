@@ -9,6 +9,7 @@ publish.workspace = true
 bytes.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
+limentin-observe.workspace = true
 limentin-quic.workspace = true
 limentin-stream.workspace = true
 limentin-webrtc.workspace = true

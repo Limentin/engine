@@ -5,8 +5,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use http::request::Parts;
 use http::uri::PathAndQuery;
@@ -17,7 +15,7 @@ use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::TokioIo;
 use limentin_base::Name;
 use limentin_calls::Door;
-use limentin_client::resolve;
+use limentin_client::{TlsFacts, resolve};
 use limentin_config::{Route, VirtualServer};
 use limentin_http::{
   Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
@@ -25,7 +23,6 @@ use limentin_http::{
   remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
 };
 use limentin_quic::Offer;
-use limentin_tls::{Certificate, Identity};
 use limentin_upstream::Taken;
 use tokio::sync::{oneshot, watch};
 use tokio::time::timeout_at;
@@ -62,44 +59,6 @@ pub struct Ends {
   /// Turns true when the address lets in other clients than before.
   pub outdated: Option<watch::Receiver<bool>>,
   pub held: Arc<Held>,
-}
-
-/// What the TLS handshake said about a client.
-#[derive(Clone)]
-pub struct TlsFacts {
-  /// The host it wanted to reach, lowercase.
-  pub host: Option<String>,
-  /// The certificates that it may have got for that.
-  pub certificates: Vec<Arc<Certificate>>,
-  /// `1.2` or `1.3`.
-  pub version: &'static str,
-  /// What both sides agreed to speak.
-  pub alpn: Option<String>,
-  /// Whether a quantum computer can't find its keys.
-  pub post_quantum: bool,
-  /// Its own certificate, ready for a header.
-  pub client: Option<HeaderValue>,
-  pub identity: Option<Identity>,
-}
-
-impl TlsFacts {
-  /// Of a client as they usually are.
-  pub fn imagined(host: &str) -> Self {
-    Self {
-      host: Some(host.to_ascii_lowercase()),
-      certificates: Vec::new(),
-      version: "1.3",
-      alpn: None,
-      post_quantum: true,
-      client: None,
-      identity: None,
-    }
-  }
-}
-
-/// The value of the `Client-Cert` header (RFC 9440).
-pub fn certificate_header(certificate: &[u8]) -> Option<HeaderValue> {
-  HeaderValue::from_str(&format!(":{}:", BASE64_STANDARD.encode(certificate))).ok()
 }
 
 /// Something that lasts as long as its request.

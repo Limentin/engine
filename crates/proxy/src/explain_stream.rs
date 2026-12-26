@@ -2,13 +2,13 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
+use limentin_client::TlsFacts;
 use limentin_config::{Action, Condition, Protocol, Rule};
 use limentin_expression::{Facts, Found};
 use limentin_rules::select_stream;
 use limentin_stream::Hello;
 
 use crate::explain::Question;
-use crate::forward::TlsFacts;
 use crate::snapshot::Snapshot;
 use crate::talk::{Between, Seen, Talk};
 

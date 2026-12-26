@@ -59,8 +59,8 @@ allowed_external_dependencies = ["http", "maxminddb", "serde_json"]
 name = "limentin-client"
 path = "crates/client"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config"]
-allowed_external_dependencies = ["http", "tokio"]
+allowed_internal_dependencies = ["limentin-config", "limentin-tls"]
+allowed_external_dependencies = ["base64", "http", "tokio"]
 
 [[packages]]
 name = "limentin-http"
@@ -122,6 +122,13 @@ allowed_external_dependencies = [
   "serde_json",
   "tokio",
 ]
+
+[[packages]]
+name = "limentin-forward"
+path = "crates/forward"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config", "limentin-request"]
+allowed_external_dependencies = ["base64", "bytes", "http", "serde", "tokio"]
 
 [[packages]]
 name = "limentin-cache"
@@ -187,7 +194,7 @@ allowed_external_dependencies = ["regex"]
 name = "limentin-limits"
 path = "crates/limits"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression"]
 allowed_external_dependencies = ["http", "tokio"]
 
 [[packages]]
@@ -276,11 +283,46 @@ layer = "assembly"
 allowed_internal_dependencies = [
   "limentin-base",
   "limentin-config",
+  "limentin-observe",
   "limentin-quic",
   "limentin-stream",
   "limentin-webrtc",
 ]
 allowed_external_dependencies = ["bytes", "serde", "tokio"]
+
+[[packages]]
+name = "limentin-tunnels"
+path = "crates/tunnels"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-access",
+  "limentin-base",
+  "limentin-client",
+  "limentin-config",
+  "limentin-expression",
+  "limentin-forward",
+  "limentin-http",
+  "limentin-limits",
+  "limentin-observe",
+  "limentin-quic",
+  "limentin-request",
+  "limentin-stream",
+  "limentin-tls",
+  "limentin-upstream",
+]
+allowed_external_dependencies = [
+  "bytes",
+  "fastrand",
+  "http",
+  "http-body",
+  "http-body-util",
+  "hyper",
+  "hyper-util",
+  "serde",
+  "serde_json",
+  "socket2",
+  "tokio",
+]
 
 [[packages]]
 name = "limentin-proxy"
@@ -306,6 +348,7 @@ allowed_internal_dependencies = [
   "limentin-rules",
   "limentin-stream",
   "limentin-tls",
+  "limentin-tunnels",
   "limentin-upstream",
   "limentin-waf",
   "limentin-webrtc",

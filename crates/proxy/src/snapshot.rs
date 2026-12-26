@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::SystemTime;
 
@@ -14,6 +14,7 @@ use limentin_limits::Limiters;
 use limentin_plugin_host::Plugins;
 use limentin_rules::Tables;
 use limentin_tls::Tls;
+use limentin_tunnels::ForwardProxies;
 use limentin_upstream::Pools;
 use limentin_waf::Waf;
 use tokio::sync::{Semaphore, watch};
@@ -39,6 +40,7 @@ pub struct Snapshot {
   pub pools: Pools,
   files: Arc<Files>,
   pub plugins: Arc<Plugins>,
+  pub proxies: ForwardProxies,
   pub access: Arc<Access>,
   pub waf: Arc<Waf>,
   /// Long requests that filters may look at, at the same time.
@@ -108,8 +110,16 @@ impl Files {
         _ => {}
       }
     }
+    let proxies = || config.forward_proxies.iter();
+    for file in proxies().filter_map(|proxy| proxy.sign_in.passwords.as_ref()) {
+      if !files.passwords.contains_key(file) {
+        files.passwords.insert(file.clone(), Passwords::load(file)?);
+      }
+    }
+    let next = proxies().filter_map(|proxy| proxy.next.as_ref()?.sign_in.as_ref());
     let relays = config.webrtc.iter().filter_map(|one| one.relay.as_ref());
-    for file in relays.filter_map(|relay| relay.secret_file.as_ref()) {
+    let relays = relays.filter_map(|relay| relay.secret_file.as_ref());
+    for file in relays.chain(next.map(|(_, file)| file)) {
       let stamp = stamp(file);
       let secret = std::fs::read(file).map_err(|error| format!("{}: {error}", file.display()))?;
       if secret.trim_ascii().is_empty() {
@@ -226,8 +236,12 @@ impl Snapshot {
       (cache.config.name.clone(), cache)
     });
     let caches = caches.collect();
+    let file = |file: &Path| Some(files.answers.get(file)?.1.clone());
+    let known = before.map(|before| &before.proxies);
+    let proxies = ForwardProxies::new(&config, &tls, file, known)?;
     let observer = Observer::new(&config, before.map(|before| &before.observer))?;
     Ok(Self {
+      proxies,
       caches,
       doors: before
         .map(|before| Arc::clone(&before.doors))
@@ -311,7 +325,7 @@ impl Snapshot {
     &self.files.tables
   }
 
-  pub fn passwords(&self, file: &PathBuf) -> Option<&Passwords> {
+  pub fn passwords(&self, file: &Path) -> Option<&Passwords> {
     self.files.passwords.get(file)
   }
 
@@ -330,7 +344,7 @@ impl Snapshot {
   }
 
   /// The content of a file that a rule answers with.
-  pub fn answer_file(&self, file: &PathBuf) -> Option<Bytes> {
+  pub fn answer_file(&self, file: &Path) -> Option<Bytes> {
     self
       .files
       .answers

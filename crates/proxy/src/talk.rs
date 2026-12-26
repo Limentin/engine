@@ -9,20 +9,17 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use limentin_base::{Name, QuietLog};
-use limentin_config::{Action, AnswerBody, Field, Protocol, Stream, Template};
+use limentin_client::TlsFacts;
+use limentin_config::{Action, AnswerBody, Field, Protocol, Stream};
 use limentin_expression::{Facts, Found};
-use limentin_limits::{Pass, Refused, Speed};
 use limentin_stream::Hello;
 use limentin_upstream::{Ask, NoServer, Pool, Taken};
 
 use crate::facts::{look_up, milliseconds};
-use crate::forward::TlsFacts;
 use crate::gateway::Gateway;
 use crate::record::talk_is_over;
 use crate::snapshot::Snapshot;
 use limentin_limits::caps::{Full, Inside};
-
-static DRY_RUNS: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
 
 /// The two ends of a client.
 #[derive(Clone, Debug)]
@@ -117,12 +114,6 @@ impl Facts for Seen<'_> {
   }
 }
 
-impl Seen<'_> {
-  fn key(&self, by: &Template) -> String {
-    by.fill(self, &Found::default()).into_owned()
-  }
-}
-
 /// What the rules want.
 pub enum Verdict {
   Pool(Name),
@@ -133,18 +124,8 @@ pub enum Verdict {
 /// What a connection has to keep while it lasts.
 #[derive(Default)]
 pub struct Passes {
-  _passes: Vec<Pass>,
-  speeds: Vec<Speed>,
+  pub limits: limentin_limits::Passes,
   pub plugins: Vec<Name>,
-}
-
-impl Passes {
-  /// How long to wait after the client got this many bytes.
-  pub fn pace(&self, bytes: usize) -> Duration {
-    let now = Instant::now();
-    let waits = self.speeds.iter().map(|speed| speed.sent(bytes, now));
-    waits.max().unwrap_or_default()
-  }
 }
 
 impl Talk {
@@ -213,12 +194,15 @@ impl Talk {
         };
         match action {
           Action::Limit(name) => {
-            if let Err(status) = limit(seen, name, &mut passes) {
+            if let Err(status) = passes.limits.ask(&snapshot.limiters, name, &seen) {
               self.status = status;
               return (Verdict::Refuse, passes);
             }
           }
-          Action::Count(name) => seen.count(name),
+          Action::Count(name) => {
+            let counters = &snapshot.config.counters;
+            snapshot.counts.count_for(counters, name, &seen);
+          }
           Action::Pool(chosen) => pool = Some(chosen),
           Action::Plugin(name) => passes.plugins.push(name.clone()),
           Action::Answer(answer) => {
@@ -296,37 +280,4 @@ pub fn may_try_again(pool: &Pool, tried: &[SocketAddr], since: Instant) -> bool 
   u32::try_from(tried.len()).is_ok_and(|count| count < retry.attempts)
     && since.elapsed() < retry.within
     && pool.may_try_again()
-}
-
-impl Seen<'_> {
-  fn count(&self, name: &Name) {
-    let mut counters = self.snapshot.config.counters.iter();
-    if let Some(counter) = counters.find(|counter| counter.name == *name) {
-      let key = self.key(&counter.by);
-      self.snapshot.counts.count(name, &key, Instant::now());
-    }
-  }
-}
-
-fn limit(seen: Seen<'_>, name: &Name, passes: &mut Passes) -> Result<(), StatusCode> {
-  let limiters = &seen.snapshot.limiters;
-  let Some(by) = limiters.key(name) else {
-    return Ok(());
-  };
-  let key = seen.key(by);
-  let Some((result, pass)) = limiters.enter(name, &key, Instant::now()) else {
-    return Ok(());
-  };
-  match result {
-    Err(Refused {
-      status,
-      dry_run: false,
-      ..
-    }) => return Err(status),
-    Err(_) => DRY_RUNS.log(&format!("limiter {name} would refuse {key:?}")),
-    Ok(()) => {}
-  }
-  passes.speeds.extend(pass.speed());
-  passes._passes.push(pass);
-  Ok(())
 }

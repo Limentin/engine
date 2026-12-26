@@ -10,18 +10,18 @@ use std::time::Duration;
 use http::{HeaderValue, Request};
 use limentin_base::QuietLog;
 use limentin_calls::Gate;
-use limentin_client::is_trusted;
+use limentin_client::{TlsFacts, certificate_header, is_trusted};
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
 use limentin_quic::{
-  Attempt, Clients, Connection, Endpoint, Facts, Knock, Numbers, Recent, Terms, Verdict,
-  WantsWebSocket, judge,
+  Attempt, Clients, Connection, DatagramsFor, Endpoint, Facts, Knock, Numbers, Recent, Terms,
+  Verdict, WantsWebSocket, judge,
 };
 use limentin_tls::Identity;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 
-use crate::forward::{Ends, TlsFacts, certificate_header};
+use crate::forward::Ends;
 use crate::gateway::Gateway;
 use crate::listen::{Held, respond};
 
@@ -235,14 +235,24 @@ impl Door {
   }
 }
 
-fn takes_sessions(config: &Config, address: SocketAddr) -> bool {
+fn datagrams_for(config: &Config, address: SocketAddr) -> DatagramsFor {
   let mut servers = config.virtual_servers.iter();
-  servers.any(|server| {
+  let mut proxies = config.forward_proxies.iter();
+  if servers.any(|server| {
     let mut routes = server.routes.iter();
     server.enabled
       && server.listen.contains(&address)
       && routes.any(|route| route.webtransport.is_some())
-  })
+  }) {
+    DatagramsFor::Sessions
+  } else if proxies.any(|proxy| {
+    let mut allow = proxy.allow.iter();
+    proxy.enabled && proxy.listen.contains(&address) && allow.any(|one| one.udp)
+  }) {
+    DatagramsFor::Tunnels
+  } else {
+    DatagramsFor::Nothing
+  }
 }
 
 async fn serve(
@@ -268,7 +278,7 @@ async fn serve(
     tls: config,
     early_data,
     handshake: limits.header_timeout,
-    webtransport: takes_sessions(&snapshot.config, address),
+    datagrams: datagrams_for(&snapshot.config, address),
     trace_folder: snapshot.config.quic.debug_folder.clone(),
   };
   let outdated = snapshot.outdated(address);

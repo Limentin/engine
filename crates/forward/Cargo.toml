@@ -1,0 +1,18 @@
+[package]
+name = "limentin-forward"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+limentin-config.workspace = true
+limentin-request.workspace = true
+serde.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

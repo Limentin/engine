@@ -245,7 +245,7 @@ impl Facts for Known {
       Field::SessionDatagrams => number(&self.session.as_ref()?.numbers.datagrams),
       Field::SessionLost => number(&self.session.as_ref()?.numbers.lost_datagrams),
       Field::SessionEnd => Cow::Borrowed(self.session.as_ref()?.reason()),
-      // They come with the end of the call, which has its own line.
+      // They come with the end of a call, or are about forward proxies.
       Field::CallId
       | Field::CallPackets
       | Field::CallLost
@@ -253,7 +253,9 @@ impl Facts for Known {
       | Field::CallJitter
       | Field::CallClientTime
       | Field::CallServerTime
-      | Field::CallEnd => return None,
+      | Field::CallEnd
+      | Field::DestinationPort
+      | Field::Refusal => return None,
       Field::Version => Cow::Borrowed(match self.version {
         Version::HTTP_3 => "3",
         Version::HTTP_2 => "2",

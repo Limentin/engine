@@ -132,17 +132,19 @@ fn first_ready(all: &mut [Looking], context: &mut Context<'_>) -> Option<(usize,
 }
 
 impl Transport {
-  /// With `sessions`, their streams and datagrams go there.
-  pub fn new(connection: quinn::Connection, desk: Desk, sessions: Option<Sessions>) -> Self {
+  /// With `sessions`, their streams and datagrams go there. `with_streams` tells the other end that
+  /// it can use both.
+  pub fn new(
+    connection: quinn::Connection,
+    desk: Desk,
+    sessions: Option<Sessions>,
+    with_streams: bool,
+  ) -> Self {
     let mut tasks = JoinSet::new();
     if let Some(sessions) = sessions.clone() {
       tasks.spawn(sessions.take_datagrams());
     }
-    let settings = if sessions.is_some() {
-      &SETTINGS[..]
-    } else {
-      &[]
-    };
+    let settings = if with_streams { &SETTINGS[..] } else { &[] };
     Self {
       opener: Opener::new(connection.clone(), settings),
       connection,
@@ -159,7 +161,12 @@ impl Transport {
 
   /// The same for our own connections, on which the library doesn't expect streams both ways.
   pub fn to_server(connection: quinn::Connection, sessions: Option<Sessions>) -> Self {
-    let mut transport = Self::new(connection.clone(), Desk::default(), sessions.clone());
+    let mut transport = Self::new(
+      connection.clone(),
+      Desk::default(),
+      sessions.clone(),
+      sessions.is_some(),
+    );
     if let Some(sessions) = sessions {
       transport._tasks.spawn(sessions.take_streams());
     }

@@ -31,6 +31,8 @@ pub struct Tls {
   /// The same as for the address, but with what the stream speaks.
   streams: HashMap<(Name, SocketAddr), Arc<ServerConfig>>,
   backends: HashMap<Name, Arc<BackendTls>>,
+  /// Of the proxies that a forward proxy asks.
+  next_proxies: HashMap<Name, Arc<BackendTls>>,
   certificates: Vec<Arc<Certificate>>,
   /// Every file that was read, with its state at that time.
   files: Vec<(PathBuf, Option<Stamp>)>,
@@ -102,6 +104,17 @@ impl Tls {
         .map_err(|error| format!("pool {}: {error}", pool.name))?;
       backends.insert(pool.name.clone(), Arc::new(loaded));
     }
+    let mut next_proxies = HashMap::new();
+    for proxy in &config.forward_proxies {
+      let next = proxy.next.as_ref();
+      let Some(tls) = next.and_then(|next| next.tls.as_ref()) else {
+        continue;
+      };
+      let before = before.and_then(|before| before.next_proxies.get(&proxy.name));
+      let loaded = BackendTls::load(tls, before.map(AsRef::as_ref))
+        .map_err(|error| format!("forward proxy {}: {error}", proxy.name))?;
+      next_proxies.insert(proxy.name.clone(), Arc::new(loaded));
+    }
     let certificates = config
       .certificates
       .iter()
@@ -111,6 +124,7 @@ impl Tls {
       all,
       streams,
       backends,
+      next_proxies,
       certificates,
       files: files
         .into_iter()
@@ -133,6 +147,12 @@ impl Tls {
   #[must_use]
   pub fn backend(&self, pool: &Name) -> Option<&Arc<BackendTls>> {
     self.backends.get(pool)
+  }
+
+  /// For the way from a forward proxy to the next one.
+  #[must_use]
+  pub fn next_proxy(&self, proxy: &Name) -> Option<&Arc<BackendTls>> {
+    self.next_proxies.get(proxy)
   }
 
   /// Whether a file is no longer the one that was read.
@@ -167,7 +187,12 @@ fn files(config: &Config) -> Vec<PathBuf> {
       files.extend(clients.revoked.clone());
     }
   }
-  for tls in config.pools.iter().filter_map(|pool| pool.tls.as_ref()) {
+  let pools = config.pools.iter().filter_map(|pool| pool.tls.as_ref());
+  let proxies = config
+    .forward_proxies
+    .iter()
+    .filter_map(|proxy| proxy.next.as_ref()?.tls.as_ref());
+  for tls in pools.chain(proxies) {
     files.extend(tls.authorities.clone());
     if let Some((certificate, key)) = &tls.client {
       files.extend([certificate.clone(), key.clone()]);

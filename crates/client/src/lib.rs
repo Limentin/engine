@@ -2,6 +2,8 @@
 
 mod forwarded;
 mod proxy_protocol;
+mod tls_facts;
 
 pub use forwarded::{Client, is_trusted, resolve};
 pub use proxy_protocol::{HeaderError, Named, read_header, write_header, write_udp_header};
+pub use tls_facts::{TlsFacts, certificate_header};

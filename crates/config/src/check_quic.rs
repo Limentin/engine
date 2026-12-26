@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -143,9 +144,10 @@ pub fn check_sessions(
 }
 
 /// Turns HTTP/3 off where nobody asked for it and it can't work, and says why where somebody did.
+/// `of_http` are the addresses with something that speaks HTTP.
 pub fn check_http3(
   listeners: &mut [Listener],
-  virtual_servers: &[VirtualServer],
+  of_http: &HashSet<SocketAddr>,
   udp: &[UdpListener],
 ) -> Result<()> {
   let overlap = |one: SocketAddr, other: SocketAddr| {
@@ -156,14 +158,13 @@ pub fn check_http3(
   };
   for listener in listeners {
     let address = listener.address;
-    let mut servers = virtual_servers.iter();
-    let has_http = servers.any(|server| server.enabled && server.listen.contains(&address));
+    let has_http = of_http.contains(&address);
     let problem = match &listener.tls {
       None => Some("needs tls".to_owned()),
       Some(_) if listener.proxy_protocol => {
         Some("can't be used with proxy_protocol, which is only for TCP".to_owned())
       }
-      Some(_) if !has_http => Some("needs a virtual server there".to_owned()),
+      Some(_) if !has_http => Some("needs a virtual server or a forward proxy there".to_owned()),
       Some(_) => {
         let mut udp = udp.iter().map(|udp| udp.address);
         let taken = udp.find(|other| overlap(address, *other));

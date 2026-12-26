@@ -100,6 +100,10 @@ pub enum Field {
   SessionDatagrams,
   SessionLost,
   SessionEnd,
+  /// Of what goes through a forward proxy: the port that the client wants to reach, and why it may
+  /// not.
+  DestinationPort,
+  Refusal,
   /// Of a `WebRTC` call: which one it was, the media packets that came, didn't come, or came after
   /// a later one, the most uneven stream, the way there and back to the client and to the server,
   /// and why it ended.
@@ -140,7 +144,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 54] = [
+const PLAIN: [(&str, Field); 56] = [
   ("bot", Field::Bot),
   ("filter.result", Field::FilterResult),
   ("filter.score", Field::FilterScore),
@@ -166,6 +170,8 @@ const PLAIN: [(&str, Field); 54] = [
   ("session.datagrams", Field::SessionDatagrams),
   ("session.lost", Field::SessionLost),
   ("session.end", Field::SessionEnd),
+  ("destination.port", Field::DestinationPort),
+  ("refusal", Field::Refusal),
   ("call.id", Field::CallId),
   ("call.packets", Field::CallPackets),
   ("call.lost", Field::CallLost),
@@ -198,7 +204,7 @@ const PLAIN: [(&str, Field); 54] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -255,6 +261,7 @@ impl Field {
     matches!(
       self,
       Self::Port
+        | Self::DestinationPort
         | Self::Status
         | Self::ServerTime
         | Self::Duration
@@ -308,6 +315,16 @@ impl Field {
     )
   }
 
+  /// The same for what goes through a forward proxy.
+  #[must_use]
+  pub fn is_for_forward_proxies(&self) -> bool {
+    self.is_for_streams()
+      || matches!(
+        self,
+        Self::Host | Self::User | Self::DestinationPort | Self::Refusal
+      )
+  }
+
   /// When its value is known. Tables, splits and counters have a key of their own, which the config
   /// keeps to what is known from the start.
   #[must_use]
@@ -320,6 +337,7 @@ impl Field {
       | Self::ServerTime
       | Self::FilterResult
       | Self::FilterScore
+      | Self::Refusal
       | Self::FilterRules => Moment::Answer,
       Self::Duration
       | Self::BytesSent

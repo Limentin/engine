@@ -13,6 +13,7 @@ use limentin_config::{
   Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
 };
 use limentin_quic::Endpoint;
+use limentin_tunnels::ForwardProxyStatus;
 use limentin_upstream::PoolStatus;
 use limentin_waf::Suggestion;
 use serde::Serialize;
@@ -74,6 +75,7 @@ pub struct Status {
   pub filters: Vec<FilterStatus>,
   /// Addresses for calls.
   pub webrtc: Vec<WebRtcStatus>,
+  pub forward_proxies: Vec<ForwardProxyStatus>,
 }
 
 #[derive(Debug, Serialize)]
@@ -223,7 +225,13 @@ impl Gateway {
         Some(running) => {
           let fixed = |o: &Listener| {
             let buffers = (o.receive_buffer, o.send_buffer);
-            (o.backlog, o.keepalive, buffers, o.interface.clone())
+            (
+              o.backlog,
+              o.keepalive,
+              buffers,
+              o.interface.clone(),
+              o.any_address,
+            )
           };
           if fixed(&running.options) != fixed(options) {
             notes.push(format!(
@@ -734,6 +742,7 @@ impl Gateway {
       sign_ins: sign_ins.collect(),
       caches: snapshot.caches().map(|cache| cache.status()).collect(),
       webrtc: snapshot.doors.status(),
+      forward_proxies: snapshot.proxies.status(),
       certificates: certificates.collect(),
       tls: tls.collect(),
       virtual_servers,

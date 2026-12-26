@@ -32,6 +32,7 @@ limentin-request.workspace = true
 limentin-rules.workspace = true
 limentin-stream.workspace = true
 limentin-tls.workspace = true
+limentin-tunnels.workspace = true
 limentin-upstream.workspace = true
 limentin-waf.workspace = true
 limentin-webrtc.workspace = true

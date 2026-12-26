@@ -318,11 +318,8 @@ impl<'a> Visit<'a> {
   }
 
   fn count(&self, name: &Name) {
-    let mut counters = self.snapshot.config.counters.iter();
-    if let Some(counter) = counters.find(|counter| counter.name == *name) {
-      let key = self.known.key(&counter.by);
-      self.snapshot.counts.count(name, &key, Instant::now());
-    }
+    let counters = &self.snapshot.config.counters;
+    self.snapshot.counts.count_for(counters, name, &self.known);
   }
 
   async fn ask_password(&mut self, password: &Password) -> Result<(), Failure> {

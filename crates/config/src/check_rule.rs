@@ -52,6 +52,8 @@ pub struct Names {
   /// The tables, splits, counters and limiters whose key only a request has. For a connection it
   /// would be empty, and an empty key is one without a limit.
   pub only_http: HashSet<(&'static str, Name)>,
+  /// The same for what goes through a forward proxy, which has a host and a user.
+  pub not_for_forward_proxies: HashSet<(&'static str, Name)>,
 }
 
 impl Names {

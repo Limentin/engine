@@ -2,6 +2,7 @@
 //! `webrtc` decides, `stream` carries, and `proxy` announces the calls.
 
 mod relay;
+mod tell;
 
 use std::collections::HashMap;
 use std::io;
@@ -25,6 +26,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, interval, sleep, sleep_until};
 
 pub use relay::{carry, knock};
+pub use tell::tell;
 
 /// Clients whose datagrams are read with one call.
 const BATCHES: usize = 32;

@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use limentin_base::Name;
 use limentin_config::Counter;
+use limentin_expression::{Facts, Found};
 
 use crate::keys::Keys;
 
@@ -47,6 +48,14 @@ impl Counters {
       (counter.name.clone(), one)
     };
     Self(counters.iter().map(one).collect())
+  }
+
+  /// Counts what `facts` say about one of the counters of the config.
+  pub fn count_for(&self, all: &[Counter], name: &Name, facts: &impl Facts) {
+    if let Some(counter) = all.iter().find(|counter| counter.name == *name) {
+      let key = counter.by.fill(facts, &Found::default()).into_owned();
+      self.count(name, &key, Instant::now());
+    }
   }
 
   pub fn count(&self, name: &Name, key: &str, now: Instant) {

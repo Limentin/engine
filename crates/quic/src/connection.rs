@@ -6,14 +6,15 @@ use quinn_proto::crypto::rustls::HandshakeData;
 use rustls::pki_types::CertificateDer;
 use tokio::sync::watch;
 
+use crate::endpoint::DatagramsFor;
+
 /// The connection of one client. It lives until this is dropped or [`Connection::serve`] ends.
 #[derive(Clone)]
 pub struct Connection {
   pub(crate) quic: quinn::Connection,
   /// Turns true at the end of the handshake.
   confirmed: watch::Receiver<bool>,
-  /// Whether it may have `WebTransport` sessions.
-  pub(crate) webtransport: bool,
+  pub(crate) datagrams: DatagramsFor,
 }
 
 /// What the handshake said about a client.
@@ -38,12 +39,12 @@ impl Connection {
   pub(crate) fn new(
     quic: quinn::Connection,
     confirmed: watch::Receiver<bool>,
-    webtransport: bool,
+    datagrams: DatagramsFor,
   ) -> Self {
     Self {
       quic,
       confirmed,
-      webtransport,
+      datagrams,
     }
   }
 

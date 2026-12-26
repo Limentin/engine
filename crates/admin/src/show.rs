@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use limentin_proxy::{CacheStatus, Status, Sum, WebRtcStatus};
+use limentin_proxy::{CacheStatus, ForwardProxyStatus, Status, Sum, WebRtcStatus};
 
 pub fn text(status: &Status, version: u64) -> String {
   let mut out = format!("config {version}\n");
@@ -117,6 +117,8 @@ pub fn text(status: &Status, version: u64) -> String {
     table(&mut out, &rows);
   }
 
+  proxies(&mut out, &status.forward_proxies);
+
   let mut rows = vec![
     [
       "POOL", "SERVER", "STATE", "GROUP", "WEIGHT", "ACTIVE", "REQUESTS", "FAILED", "MS", "WHY",
@@ -143,6 +145,29 @@ pub fn text(status: &Status, version: u64) -> String {
   out.push('\n');
   table(&mut out, &rows);
   out
+}
+
+/// How the forward proxies are used. The status in JSON also has the clients.
+fn proxies(out: &mut String, all: &[ForwardProxyStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = ["PROXY", "TO", "CONNECTIONS", "RECEIVED", "SENT"];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  for proxy in all {
+    for to in &proxy.destinations {
+      let mut row = vec![proxy.name.clone(), to.listed_as.clone()];
+      row.extend([to.connections, to.received, to.sent].map(|one| one.to_string()));
+      rows.push(row);
+    }
+    for (why, count) in proxy.refused.iter().filter(|(_, count)| *count > 0) {
+      let mut row = vec![proxy.name.clone(), format!("refused: {why}")];
+      row.extend([count.to_string(), String::new(), String::new()]);
+      rows.push(row);
+    }
+  }
+  out.push('\n');
+  table(out, &rows);
 }
 
 fn caches(out: &mut String, all: &[CacheStatus]) {

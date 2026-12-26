@@ -14,9 +14,11 @@ mod check_webrtc;
 mod file;
 mod file_access;
 mod file_filter;
+mod file_forward;
 mod file_rule;
 mod files;
 mod filter;
+mod forward;
 mod observe;
 mod plugin;
 mod rule;
@@ -43,7 +45,8 @@ pub use filter::{
   AnswerCheck, Api, Attacks, Bots, Challenge, Exception, Filter, FilterField, FilterMode, KnownBot,
   Longer, RuleChoice,
 };
-pub use limentin_expression::{Condition, Field, Moment, Network, Template};
+pub use forward::{Allow, ForwardProxy, NextProxy, ProxySignIn, Transparent};
+pub use limentin_expression::{Condition, Field, Moment, Network, Template, is_public};
 pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
 pub use rule::{
@@ -87,8 +90,9 @@ pub const SECRETS: [&str; 23] = [
 pub struct Config {
   pub virtual_servers: Vec<VirtualServer>,
   pub streams: Vec<Stream>,
+  pub forward_proxies: Vec<ForwardProxy>,
   pub pools: Vec<Pool>,
-  /// One for every TCP address that an enabled virtual server or stream listens on.
+  /// One for every TCP address that an enabled virtual server, stream or forward proxy listens on.
   pub listeners: Vec<Listener>,
   /// The same for UDP.
   pub udp_listeners: Vec<UdpListener>,
@@ -168,6 +172,8 @@ pub struct Listener {
   pub http3: Http3,
   /// The port that clients use for HTTP/3, if something in front changes it.
   pub http3_port: Option<u16>,
+  /// Takes connections to any address, if the system sends them here.
+  pub any_address: bool,
   pub tls: Option<Tls>,
 }
 

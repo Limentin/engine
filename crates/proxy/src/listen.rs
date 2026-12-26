@@ -13,7 +13,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use limentin_base::{QuietLog, log};
-use limentin_client::{is_trusted, read_header};
+use limentin_client::{TlsFacts, certificate_header, is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
 use limentin_http::{Body, hold};
 use limentin_tls::{Identity, is_post_quantum};
@@ -27,10 +27,10 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls::{ProtocolVersion, ServerConfig};
 use tokio_rustls::server::TlsStream;
 
-use crate::forward::{Ends, Guard, TlsFacts, answer, certificate_header};
+use crate::forward::{Ends, Guard, answer};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
-use crate::tcp;
+use crate::{tcp, tunnels};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -257,6 +257,17 @@ async fn serve(
       _ => Ok(()),
     };
   }
+  if let Some(proxy) = snapshot
+    .proxies
+    .at(address)
+    .filter(|one| one.needs_a_look())
+  {
+    let let_in = tunnels::let_in(stream, Arc::clone(&snapshot), Arc::clone(proxy), &ends);
+    match Box::pin(let_in).await? {
+      Some(speaks_http) => stream = speaks_http,
+      None => return Ok(()),
+    }
+  }
   let relay = snapshot.doors.with_relay(address);
   // The connection may live long. It must not keep an old config alive.
   drop(snapshot);
@@ -473,11 +484,15 @@ pub async fn respond(
   request: Request<Body>,
   guard: Guard,
 ) -> Response<Body> {
+  let snapshot = gateway.snapshot();
+  if let Some(proxy) = snapshot.proxies.at(ends.listen) {
+    return Box::pin(tunnels::answer(&snapshot, proxy, ends, request, guard)).await;
+  }
   if let Some(text) = gateway.challenges.answer(request.uri().path()) {
     return plain_answer(text);
   }
   let alt_svc = ends.alt_svc.clone().filter(|_| ends.tls.is_some());
-  let mut response = answer(gateway.snapshot(), ends, request, guard).await;
+  let mut response = answer(snapshot, ends, request, guard).await;
   if let Some(alt_svc) = alt_svc {
     let headers = response.headers_mut();
     headers.entry(header::ALT_SVC).or_insert(alt_svc);

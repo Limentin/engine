@@ -165,7 +165,7 @@ async fn run<S>(
   };
   // It may live long, and must not keep an old config alive.
   drop(snapshot);
-  let pace = |bytes| passes.pace(bytes);
+  let pace = |bytes| passes.limits.pace(bytes);
   let (idle, stop) = (stream.idle, ends.is_outdated());
   let carried = if plugins.is_empty() {
     carry(client, wire.stream, idle, pace, stop).await

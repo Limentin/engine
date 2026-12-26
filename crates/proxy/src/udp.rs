@@ -332,7 +332,7 @@ impl Session {
             let _ = self.socket.answer(&answers, client, from).await;
           }
           talk.sent += u64::try_from(sent).unwrap_or(0);
-          pause = last + passes.pace(sent);
+          pause = last + passes.limits.pace(sent);
           if expected.is_some() && !count.waits_for_answers(expected) {
             // What came until now still belongs to this session, and the rest to the next one.
             self.receiver.close();

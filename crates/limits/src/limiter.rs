@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use http::StatusCode;
-use limentin_base::Name;
+use limentin_base::{Name, QuietLog};
 use limentin_config::{Limiter, Rate, Template};
+use limentin_expression::{Facts, Found};
 
 use crate::keys::Keys;
 
@@ -189,6 +190,52 @@ impl Speed {
 }
 
 const LONGEST: Duration = Duration::from_secs(60);
+
+static DRY_RUNS: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
+
+/// What a connection has to keep of its limiters while it lasts.
+#[derive(Default)]
+pub struct Passes {
+  passes: Vec<Pass>,
+  speeds: Vec<Speed>,
+}
+
+impl Passes {
+  /// Asks one more limiter, which finds its key in `facts`.
+  ///
+  /// # Errors
+  /// When it refuses.
+  pub fn ask(
+    &mut self,
+    limiters: &Limiters,
+    name: &Name,
+    facts: &impl Facts,
+  ) -> Result<(), StatusCode> {
+    let Some(by) = limiters.key(name) else {
+      return Ok(());
+    };
+    let key = by.fill(facts, &Found::default()).into_owned();
+    let Some((result, pass)) = limiters.enter(name, &key, Instant::now()) else {
+      return Ok(());
+    };
+    match result {
+      Err(refused) if !refused.dry_run => return Err(refused.status),
+      Err(_) => DRY_RUNS.log(&format!("limiter {name} would refuse {key:?}")),
+      Ok(()) => {}
+    }
+    self.speeds.extend(pass.speed());
+    self.passes.push(pass);
+    Ok(())
+  }
+
+  /// How long to wait after the client got this many bytes.
+  #[must_use]
+  pub fn pace(&self, bytes: usize) -> Duration {
+    let now = Instant::now();
+    let waits = self.speeds.iter().map(|speed| speed.sent(bytes, now));
+    waits.max().unwrap_or_default()
+  }
+}
 
 #[cfg(test)]
 mod tests {

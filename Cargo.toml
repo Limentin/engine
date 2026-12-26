@@ -83,6 +83,7 @@ limentin-calls = { path = "crates/calls" }
 limentin-client = { path = "crates/client" }
 limentin-config = { path = "crates/config" }
 limentin-expression = { path = "crates/expression" }
+limentin-forward = { path = "crates/forward" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }
@@ -94,6 +95,7 @@ limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
 limentin-stream = { path = "crates/stream" }
 limentin-tls = { path = "crates/tls" }
+limentin-tunnels = { path = "crates/tunnels" }
 limentin-upstream = { path = "crates/upstream" }
 limentin-waf = { path = "crates/waf" }
 limentin-webrtc = { path = "crates/webrtc" }

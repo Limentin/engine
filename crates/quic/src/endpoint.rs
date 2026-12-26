@@ -15,7 +15,7 @@ use tokio::time::timeout;
 
 use crate::connection::Connection;
 use crate::id::Ids;
-use crate::session::allow_sessions;
+use crate::session::{allow_datagrams, allow_sessions};
 use crate::shared::{SharedSocket, Strangers};
 use crate::trace::Traces;
 use crate::transport::var_int;
@@ -45,7 +45,18 @@ pub struct Endpoint {
   template: ServerConfig,
   transport: Arc<TransportConfig>,
   with_sessions: Arc<TransportConfig>,
+  with_tunnels: Arc<TransportConfig>,
   traces: Traces,
+}
+
+/// What a client may use datagrams for, beside its requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DatagramsFor {
+  Nothing,
+  /// `WebTransport` sessions, which also have streams.
+  Sessions,
+  /// Tunnels for UDP (RFC 9298).
+  Tunnels,
 }
 
 /// How a new connection is let in.
@@ -53,8 +64,7 @@ pub struct Terms {
   pub tls: Arc<rustls::ServerConfig>,
   /// Takes requests that come with the first packet of a client who was here before.
   pub early_data: bool,
-  /// Takes `WebTransport` sessions.
-  pub webtransport: bool,
+  pub datagrams: DatagramsFor,
   /// How long the handshake may take.
   pub handshake: Duration,
   pub trace_folder: Option<PathBuf>,
@@ -87,7 +97,7 @@ impl Endpoint {
     }
     // Otherwise some packets would look like those of a call.
     config.grease_quic_bit(false);
-    let transport = Arc::new(transport_config(false));
+    let transport = Arc::new(transport_config(DatagramsFor::Nothing));
     let mut template = ServerConfig::with_crypto(crypto(tls)?);
     template
       .transport_config(Arc::clone(&transport))
@@ -107,7 +117,8 @@ impl Endpoint {
       quic,
       template,
       transport,
-      with_sessions: Arc::new(transport_config(true)),
+      with_sessions: Arc::new(transport_config(DatagramsFor::Sessions)),
+      with_tunnels: Arc::new(transport_config(DatagramsFor::Tunnels)),
       traces,
     })
   }
@@ -138,7 +149,7 @@ fn crypto(tls: Arc<rustls::ServerConfig>) -> io::Result<Arc<QuicServerConfig>> {
   Ok(Arc::new(crypto))
 }
 
-fn transport_config(webtransport: bool) -> TransportConfig {
+fn transport_config(datagrams: DatagramsFor) -> TransportConfig {
   let mut transport = TransportConfig::default();
   transport
     .max_concurrent_bidi_streams(MOST_REQUESTS.into())
@@ -150,8 +161,10 @@ fn transport_config(webtransport: bool) -> TransportConfig {
     .keep_alive_interval(Some(PING_EVERY))
     .max_idle_timeout(Some(IdleTimeout::from(quinn::VarInt::from_u32(GONE_AFTER))))
     .datagram_receive_buffer_size(None);
-  if webtransport {
-    allow_sessions(&mut transport);
+  match datagrams {
+    DatagramsFor::Nothing => {}
+    DatagramsFor::Sessions => allow_sessions(&mut transport),
+    DatagramsFor::Tunnels => allow_datagrams(&mut transport),
   }
   transport
 }
@@ -214,14 +227,14 @@ impl Knock {
     config.crypto = crypto(Arc::clone(&terms.tls)).map_err(|error| error.to_string())?;
     if let Some(folder) = &terms.trace_folder {
       let id = self.incoming.orig_dst_cid().to_string();
-      let mut transport = transport_config(terms.webtransport);
+      let mut transport = transport_config(terms.datagrams);
       transport.qlog_stream(endpoint.traces.open(folder, &id));
       config.transport_config(Arc::new(transport));
     } else {
-      config.transport_config(Arc::clone(if terms.webtransport {
-        &endpoint.with_sessions
-      } else {
-        &endpoint.transport
+      config.transport_config(Arc::clone(match terms.datagrams {
+        DatagramsFor::Nothing => &endpoint.transport,
+        DatagramsFor::Sessions => &endpoint.with_sessions,
+        DatagramsFor::Tunnels => &endpoint.with_tunnels,
       }));
     }
     let connecting = self
@@ -236,7 +249,7 @@ impl Knock {
         .map_err(|_| "no handshake in time".to_owned())?
         .map_err(|error| error.to_string())?;
       let _ = done.send(true);
-      return Ok(Connection::new(connection, confirmed, terms.webtransport));
+      return Ok(Connection::new(connection, confirmed, terms.datagrams));
     }
     let (connection, handshake) = match connecting.into_0rtt() {
       Ok(both) => both,
@@ -251,6 +264,6 @@ impl Knock {
       }
       drop(until_done);
     });
-    Ok(Connection::new(connection, confirmed, terms.webtransport))
+    Ok(Connection::new(connection, confirmed, terms.datagrams))
   }
 }

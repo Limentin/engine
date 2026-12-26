@@ -517,7 +517,7 @@ mod tests {
       (
         "protocol = \"udp\"\n    receive",
         "receive",
-        "no virtual server and no stream",
+        "nothing listens there",
       ),
     ] {
       assert!(GOOD.contains(from), "{from:?} is not in the good config");

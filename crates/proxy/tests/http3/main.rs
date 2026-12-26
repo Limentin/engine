@@ -5,6 +5,7 @@
 mod tests {
   mod backends;
   mod clients;
+  mod forward;
   mod raw;
   mod sessions;
   mod tools;

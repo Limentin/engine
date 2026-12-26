@@ -28,6 +28,23 @@ impl Clients {
     clients.get(&network(client)).copied().unwrap_or(0)
   }
 
+  /// Counts one more if the client has fewer than `most`.
+  #[must_use]
+  pub fn enter_below(self: &Arc<Self>, client: IpAddr, most: usize) -> Option<Counted> {
+    let client = network(client);
+    let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let number = clients.entry(client).or_default();
+    // Nobody has an entry with zero, so nothing is left behind here.
+    if *number >= most.max(1) {
+      return None;
+    }
+    *number += 1;
+    Some(Counted {
+      clients: Arc::clone(self),
+      client,
+    })
+  }
+
   /// Counts one more, until what it returns is dropped.
   #[must_use]
   pub fn enter(self: &Arc<Self>, client: IpAddr) -> Counted {

@@ -25,6 +25,7 @@ mod snapshot;
 mod talk;
 mod tcp;
 mod tell;
+mod tunnels;
 mod udp;
 mod visit;
 mod web;
@@ -35,3 +36,4 @@ pub use gateway::{
 };
 pub use limentin_cache::{CacheStatus, Purge, address as address_in_cache};
 pub use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};
+pub use limentin_tunnels::ForwardProxyStatus;

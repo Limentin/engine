@@ -24,13 +24,14 @@ use crate::check_stream::{
 use crate::check_webrtc::check_webrtc;
 use crate::files::check_files;
 use crate::filter::{check_bots, check_filter};
+use crate::forward::{check_forward_proxy, check_places};
 use crate::{
   Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
   Coding, Compression, Config, Counter, Credentials, Failing, Filter, HostPattern, Http3, Key,
   Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
   PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState, SignIn,
-  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, UdpListener, Unavailable,
-  VirtualServer, file, file_access, file_filter, file_rule,
+  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, Transparent, UdpListener,
+  Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -61,8 +62,10 @@ pub fn wrong<T>(message: String) -> Result<T> {
 }
 
 pub fn check(file: file::File) -> Result<Config> {
-  if file.virtual_servers.is_empty() && file.streams.is_empty() {
-    return wrong("the config needs at least one virtual server or stream".to_owned());
+  if file.virtual_servers.is_empty() && file.streams.is_empty() && file.forward_proxies.is_empty() {
+    return wrong(
+      "the config needs at least one virtual server, stream or forward proxy".to_owned(),
+    );
   }
 
   let mut pool_names = HashSet::new();
@@ -170,6 +173,18 @@ pub fn check(file: file::File) -> Result<Config> {
     streams.push(stream);
   }
 
+  let mut forward_proxies = Vec::new();
+  for proxy in file.forward_proxies {
+    let proxy = check_forward_proxy(proxy, &known)?;
+    if !names.insert(proxy.name.clone()) {
+      return wrong(format!(
+        "forward proxy {}: something else has this name",
+        proxy.name
+      ));
+    }
+    forward_proxies.push(proxy);
+  }
+
   let mut trusted_proxies = Vec::new();
   for text in &file.trusted_proxies {
     let Some(network) = Network::parse(text) else {
@@ -180,7 +195,10 @@ pub fn check(file: file::File) -> Result<Config> {
     trusted_proxies.push(network);
   }
 
-  let used: HashSet<SocketAddr> = taken.iter().map(|(listen, _)| *listen).collect();
+  let others: HashSet<SocketAddr> = taken.iter().map(|(listen, _)| *listen).collect();
+  let mut used = others.clone();
+  let enabled = forward_proxies.iter().filter(|proxy| proxy.enabled);
+  used.extend(enabled.flat_map(|proxy| &proxy.listen));
   let of_streams = |protocol: Protocol| {
     let streams = streams.iter().filter(move |one| one.protocol == protocol);
     streams.flat_map(|stream| stream.listen.iter().copied())
@@ -189,6 +207,11 @@ pub fn check(file: file::File) -> Result<Config> {
     .iter()
     .flat_map(|server| server.listen.iter().copied())
     .chain(of_streams(Protocol::Tcp))
+    .chain(
+      forward_proxies
+        .iter()
+        .flat_map(|proxy| proxy.listen.iter().copied()),
+    )
     .collect();
   let udp_written = of_streams(Protocol::Udp).collect();
   let acme = file.acme.map(check_acme).transpose()?;
@@ -216,7 +239,22 @@ pub fn check(file: file::File) -> Result<Config> {
     &certificates,
     !trusted_proxies.is_empty(),
   )?;
-  check_http3(&mut listeners, &virtual_servers, &udp_listeners)?;
+  check_places(&forward_proxies, &others, &listeners)?;
+  let of_http = virtual_servers.iter().filter(|server| server.enabled);
+  let of_http = of_http.flat_map(|server| &server.listen).chain(
+    forward_proxies
+      .iter()
+      .filter(|proxy| proxy.enabled && proxy.http)
+      .flat_map(|proxy| &proxy.listen),
+  );
+  let of_http: HashSet<SocketAddr> = of_http.copied().collect();
+  for listener in &mut listeners {
+    let mut proxies = forward_proxies.iter();
+    listener.any_address = proxies.any(|proxy| {
+      proxy.transparent == Some(Transparent::Tproxy) && proxy.listen.contains(&listener.address)
+    });
+  }
+  check_http3(&mut listeners, &of_http, &udp_listeners)?;
   check_neighbours(&streams, &virtual_servers, &listeners)?;
   let tcp = listeners.iter();
   let tcp = tcp.map(|one| (one.address, one.interface.as_ref()));
@@ -260,6 +298,7 @@ pub fn check(file: file::File) -> Result<Config> {
     webrtc,
     quic: check_quic(file.quic)?,
     streams,
+    forward_proxies,
     certificates,
     acme,
     virtual_servers,
@@ -346,7 +385,6 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
       wrong(format!("two {what} are named {name}"))
     }
   };
-  let mut only_http = HashSet::new();
   let tables: Vec<Table> = tables.into_iter().map(check_table).collect::<Result<_>>()?;
   for table in &tables {
     once(
@@ -462,35 +500,43 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     let rules = names.rules(&format!("policy {name}"), &[], policy.rules)?;
     names.policies.push((name, rules));
   }
-  let mut note = |what: &'static str, name: &Name, by: &Template| {
-    let is_unknown = |field: &Field| match field {
-      Field::Table(name) => only_http.contains(&("table", name.clone())),
-      Field::Split(name) => only_http.contains(&("split", name.clone())),
-      Field::Counter(name) => only_http.contains(&("counter", name.clone())),
-      other => !other.is_for_streams(),
+  // What a stream or a forward proxy can't use, because the key needs something that it doesn't
+  // have.
+  let lacking = |has: fn(&Field) -> bool| {
+    let mut lacking = HashSet::new();
+    let mut note = |what: &'static str, name: &Name, by: &Template| {
+      let is_unknown = |field: &Field| match field {
+        Field::Table(name) => lacking.contains(&("table", name.clone())),
+        Field::Split(name) => lacking.contains(&("split", name.clone())),
+        Field::Counter(name) => lacking.contains(&("counter", name.clone())),
+        other => !has(other),
+      };
+      if by.fields().any(is_unknown) {
+        lacking.insert((what, name.clone()));
+      }
     };
-    if by.fields().any(is_unknown) {
-      only_http.insert((what, name.clone()));
+    for table in &tables {
+      note("table", &table.name, &table.by);
     }
+    for split in &splits {
+      note("split", &split.name, &split.by);
+    }
+    for counter in &counters {
+      note("counter", &counter.name, &counter.by);
+    }
+    // They come last, because their keys can use the others.
+    for limiter in &limiters {
+      note("limiter", &limiter.name, &limiter.by);
+    }
+    for plugin in &plugins {
+      for (_, fact) in &plugin.facts {
+        note("plugin", &plugin.name, fact);
+      }
+    }
+    lacking
   };
-  for table in &tables {
-    note("table", &table.name, &table.by);
-  }
-  for split in &splits {
-    note("split", &split.name, &split.by);
-  }
-  for counter in &counters {
-    note("counter", &counter.name, &counter.by);
-  }
-  // They come last, because their keys can use the others.
-  for limiter in &limiters {
-    note("limiter", &limiter.name, &limiter.by);
-  }
-  for plugin in &plugins {
-    for (_, fact) in &plugin.facts {
-      note("plugin", &plugin.name, fact);
-    }
-  }
+  let mut only_http = lacking(Field::is_for_streams);
+  names.not_for_forward_proxies = lacking(Field::is_for_forward_proxies);
   // A service is asked about requests and answers, never about bytes.
   let services = plugins.iter();
   let services = services.filter(|one| matches!(one.kind, PluginKind::Service(_)));
@@ -562,6 +608,7 @@ fn check_listeners(
         None => Http3::IfPossible,
       },
       http3_port: listener.http3_port,
+      any_address: false,
       tls,
       address,
       proxy_protocol: listener.proxy_protocol,
@@ -593,6 +640,7 @@ fn check_listeners(
     http2: false,
     http3: Http3::Off,
     http3_port: None,
+    any_address: false,
     tls: None,
   }));
   Ok(checked)
@@ -609,9 +657,7 @@ fn check_listener_address(
     return wrong(format!("{what}: write an address, for example 0.0.0.0:80"));
   };
   if !written.contains(&address) {
-    return wrong(format!(
-      "{what}: no virtual server and no stream listens there"
-    ));
+    return wrong(format!("{what}: nothing listens there"));
   }
   if there.contains(&address) {
     return wrong(format!("{what}: it is there twice"));
@@ -826,7 +872,7 @@ fn check_post_quantum(what: &str, text: &str, min_version: &str) -> Result<PostQ
   }
 }
 
-fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
+pub fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
   let what = format!("{what}: tls");
   let name = match tls.name {
     None => None,
@@ -888,7 +934,7 @@ pub fn check_alpn(what: &str, names: Vec<String>) -> Result<Vec<String>> {
   }
 }
 
-fn check_source(what: &str, source: Option<file::OneOrMany>) -> Result<Source> {
+pub fn check_source(what: &str, source: Option<file::OneOrMany>) -> Result<Source> {
   let Some(file::OneOrMany(names)) = source else {
     return Ok(Source::System);
   };
@@ -1590,7 +1636,7 @@ mod tests {
       (
         "address = \"127.0.0.1:80\"",
         "address = \"127.0.0.1:81\"",
-        "no virtual server and no stream listens",
+        "nothing listens there",
       ),
       ("header:X-User", "header:", "is not a key"),
       ("hash = \"header:X-User\"", "", "needs hash ="),

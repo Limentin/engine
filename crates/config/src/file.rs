@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer};
 use crate::SECRETS;
 use crate::file_access;
 use crate::file_filter;
+use crate::file_forward::ForwardProxy;
 use crate::file_rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
 
 #[derive(Deserialize)]
@@ -20,6 +21,8 @@ pub struct File {
   pub virtual_servers: Vec<VirtualServer>,
   #[serde(default)]
   pub streams: Vec<Stream>,
+  #[serde(default)]
+  pub forward_proxies: Vec<ForwardProxy>,
   #[serde(default)]
   pub pools: Vec<Pool>,
   #[serde(default)]

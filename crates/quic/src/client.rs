@@ -23,7 +23,7 @@ use tokio::task::AbortHandle;
 use crate::body::{Body, Incoming};
 use crate::reply::FOR_HTTP1;
 use crate::serve::length;
-use crate::session::{Session, Sessions, allow_sessions};
+use crate::session::{MOST_SESSIONS, Session, Sessions, allow_sessions};
 use crate::transport::{Both, Opener, Receiver, Sender, Transport};
 
 /// The largest head of an answer, in bytes.
@@ -141,7 +141,9 @@ impl Peer {
       .map_err(|error| error.to_string())?
       .await
       .map_err(|error| error.to_string())?;
-    let sessions = way.webtransport.then(|| Sessions::new(quic.clone()));
+    let sessions = way
+      .webtransport
+      .then(|| Sessions::new(quic.clone(), MOST_SESSIONS));
     let transport = Transport::to_server(quic.clone(), sessions.clone());
     let (mut driver, requests) = h3::client::builder()
       .max_field_section_size(LARGEST_HEAD)

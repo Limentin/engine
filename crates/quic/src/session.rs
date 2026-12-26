@@ -22,6 +22,8 @@ pub const BOTH_WAYS: u64 = 0x41;
 pub const ONE_WAY: u64 = 0x54;
 /// Sessions at the same time on one connection.
 pub const MOST_SESSIONS: usize = 16;
+/// The same for UDP tunnels, which are much smaller. A browser opens one for each server.
+pub const MOST_TUNNELS: usize = 256;
 /// Streams and datagrams that came before their session, because packets overtake each other.
 const MOST_EARLY: usize = 16;
 /// Streams and datagrams of one session that nobody has taken yet.
@@ -40,13 +42,19 @@ const MOST_STREAMS: u32 = 128 + 8;
 /// Datagrams that wait for us or for the network, in bytes.
 const DATAGRAMS: usize = 256 * 1024;
 
-/// Lets the other end open streams and send datagrams.
-pub fn allow_sessions(transport: &mut TransportConfig) {
+/// Lets the other end send datagrams.
+pub fn allow_datagrams(transport: &mut TransportConfig) {
   transport
-    .max_concurrent_bidi_streams(MOST_STREAMS.into())
-    .max_concurrent_uni_streams(MOST_STREAMS.into())
     .datagram_receive_buffer_size(Some(DATAGRAMS))
     .datagram_send_buffer_size(DATAGRAMS);
+}
+
+/// Lets the other end open streams and send datagrams.
+pub fn allow_sessions(transport: &mut TransportConfig) {
+  allow_datagrams(transport);
+  transport
+    .max_concurrent_bidi_streams(MOST_STREAMS.into())
+    .max_concurrent_uni_streams(MOST_STREAMS.into());
 }
 
 /// The sessions of one connection.
@@ -57,6 +65,7 @@ struct Shared {
   quic: quinn::Connection,
   inner: Mutex<Inner>,
   settings: watch::Sender<Option<Settings>>,
+  most: usize,
 }
 
 #[derive(Default)]
@@ -108,11 +117,13 @@ pub enum Broken {
 }
 
 impl Sessions {
-  pub fn new(quic: quinn::Connection) -> Self {
+  /// `most` of them at the same time.
+  pub fn new(quic: quinn::Connection, most: usize) -> Self {
     Self(Arc::new(Shared {
       quic,
       inner: Mutex::default(),
       settings: watch::Sender::new(None),
+      most,
     }))
   }
 
@@ -141,7 +152,7 @@ impl Sessions {
     let (streams, new_streams) = mpsc::channel(MOST_WAITING);
     let (datagrams, new_datagrams) = mpsc::channel(MOST_WAITING);
     let mut inner = self.lock();
-    if inner.open.len() >= MOST_SESSIONS {
+    if inner.open.len() >= self.0.most {
       return None;
     }
     for (_, came) in inner.early_streams.extract_if(.., |(of, _)| *of == id) {
@@ -266,6 +277,54 @@ impl Offer {
   #[must_use]
   pub fn take(&self) -> Option<(Session, Body)> {
     self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+  }
+}
+
+/// In the extensions of a request that asks for a UDP tunnel (RFC 9298). The bodies of the request
+/// and the answer are a second way, for clients that don't send datagrams.
+#[derive(Clone)]
+pub struct WantsUdp(Arc<Mutex<Option<TunnelDatagrams>>>);
+
+impl WantsUdp {
+  pub(crate) fn new(session: Session) -> Self {
+    let datagrams = TunnelDatagrams {
+      way: session.way(),
+      session,
+    };
+    Self(Arc::new(Mutex::new(Some(datagrams))))
+  }
+
+  #[must_use]
+  pub fn take(&self) -> Option<TunnelDatagrams> {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+  }
+}
+
+/// The datagrams of one tunnel. Dropping it ends them.
+pub struct TunnelDatagrams {
+  session: Session,
+  way: SessionWay,
+}
+
+impl TunnelDatagrams {
+  /// `None` once there are no more.
+  pub async fn receive(&mut self) -> Option<Bytes> {
+    self.session.datagrams.recv().await
+  }
+
+  /// Whether the client understands datagrams. Both QUIC and HTTP/3 have a setting for it (RFC
+  /// 9297), and only the first one is there from the start.
+  #[must_use]
+  pub fn are_possible(&self) -> bool {
+    let settings = *self.session.sessions.0.settings.borrow();
+    self.way.quic.max_datagram_size().is_some()
+      && settings.is_none_or(|settings| settings.datagrams)
+  }
+
+  /// `false`: it doesn't fit through, and is lost like in a network with smaller packets.
+  #[must_use]
+  pub fn send(&self, content: &[u8]) -> bool {
+    self.way.send_datagram(content)
   }
 }
 

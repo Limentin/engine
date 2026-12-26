@@ -7,5 +7,5 @@ mod limiter;
 mod places;
 
 pub use counter::Counters;
-pub use limiter::{Limiters, Pass, Refused, Speed};
+pub use limiter::{Limiters, Pass, Passes, Refused, Speed};
 pub use places::Places;

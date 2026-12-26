@@ -19,6 +19,9 @@ pub fn open_tcp(options: &Listener) -> io::Result<TcpListener> {
     socket.set_reuse_address(true)?;
     set_buffers(&socket, options.receive_buffer, options.send_buffer)?;
     socket.set_keepalive(options.keepalive)?;
+    if options.any_address {
+      take_any_address(&socket, address)?;
+    }
     socket.bind(&address.into())?;
     socket.listen(i32::try_from(options.backlog).unwrap_or(i32::MAX))?;
     TcpListener::from_std(socket.into())
@@ -86,6 +89,26 @@ fn set_buffers(socket: &Socket, receive: Option<u32>, send: Option<u32>) -> io::
     socket.set_send_buffer_size(size(send))?;
   }
   Ok(())
+}
+
+/// Also connections to addresses that aren't ours.
+#[cfg(target_os = "linux")]
+fn take_any_address(socket: &Socket, address: SocketAddr) -> io::Result<()> {
+  let taken = if address.is_ipv4() {
+    socket.set_ip_transparent_v4(true)
+  } else {
+    socket.set_ip_transparent_v6(true)
+  };
+  let needs = |error: io::Error| {
+    let text = format!("tproxy needs the right CAP_NET_ADMIN: {error}");
+    io::Error::new(error.kind(), text)
+  };
+  taken.map_err(needs)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_any_address(_: &Socket, _: SocketAddr) -> io::Result<()> {
+  Err(io::Error::other("only Linux can do it"))
 }
 
 #[cfg(target_os = "linux")]
