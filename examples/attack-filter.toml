@@ -1,0 +1,66 @@
+# Looks for attacks in requests with the OWASP Core Rule Set, checks an API against its
+# description, and keeps out programs that nobody invited.
+
+[[virtual_servers]]
+name = "shop"
+hosts = ["shop.example.com"]
+listen = "127.0.0.1:18473"
+rules = [
+  # The name is enough. Without `mode`, a filter only watches and writes down what it would refuse.
+  { filter = "web" },
+  # Only for what programs like to collect.
+  { when = "path starts_with '/prices'", bots = "programs" },
+  # Other rules can use what it found. This tells the backend, so that it can ask for a password
+  # again. `clean`, `found`, `refused`, or `unread` when the filter couldn't look at all of it.
+  { answer_headers = { set = { X-Filter = "${filter.result} ${filter.score}" } } },
+]
+routes = [
+  # Another mode for one part, or no filter. The rule that comes last counts.
+  { path = "/new-part", pool = "shop", rules = [{ filter = { name = "web", mode = "watch" } }] },
+  { path = "/health", pool = "shop", rules = [{ filter = "off" }] },
+  { path = "/", pool = "shop" },
+]
+
+[[pools]]
+name = "shop"
+servers = ["127.0.0.1:18474"]
+
+[[filters]]
+name = "web"
+mode = "block"                      # or "watch", which is what it does by itself
+level = 1                           # 1 to 4: finds more, and is wrong more often
+watch_level = 2                     # rules up to here only write into the log
+score = 5                           # refuse from here on. One sure sign of an attack counts 5
+methods = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+types = ["application/vnd.shop+json"]  # bodies that are fine besides the usual ones
+settings = { max_num_args = 255 }   # any other setting of the rules, without its `tx.`
+body_kb = 1024                      # how much of a body it reads
+longer = "refuse"                   # a longer one: status 413, or "pass" without a look at it
+wait_ms = 5000                      # how long a request waits: then 503, or on it goes with "watch"
+answers = { score = 4, body_kb = 512 }  # errors and data that leak out. Left out: answers aren't read
+mask = ["iban"]                     # more names of values that the log never shows
+log = "/tmp/limentin-attacks.log"   # one line of JSON for each request with a finding, or "console"
+# What isn't an attack. `limentin found <socket> web` writes these lines from what it has seen.
+except = [
+  { rule = 942100, path = "/questions/*/answers", field = "value.text" },
+  { rule = "attack-xss", path = "/pages", field = "value.body" },  # all rules with this tag
+  # Nobody but the person sees a password, and good ones look odd.
+  { field = "value.password" },
+]
+# Not needed here:
+# attacks = false                   # without the OWASP rules, only the ones below and `api`
+# rules_folder = "/etc/limentin/coreruleset"  # another version of the rules
+# own_rules = ["/etc/limentin/own.conf"]      # in the language of ModSecurity
+# api = { file = "/etc/limentin/api.yaml", below = "/api", other_paths = "refuse" }  # OpenAPI 3
+
+[[bots]]
+name = "programs"
+# Search engines publish from where they come. Whoever has the name but not the address is refused.
+known = [
+  { name = "finder", agent = "Finderbot/", networks = ["192.0.2.0/24"] },
+  # { name = "google", agent = "Googlebot", files = ["/etc/limentin/googlebot.json"] },
+]
+challenge = true                    # everybody else gets a page once, whose script solves a riddle
+work_bits = 16                      # each one more doubles the work
+hours = 24                          # how long the answer counts
+cookie = "visit"

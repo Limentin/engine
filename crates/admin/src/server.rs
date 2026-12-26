@@ -274,6 +274,12 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
         .map(|count| as_json(&json!({ "ended": count })))
         .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
+    (Method::GET, ["filters", filter]) => {
+      let found = admin.gateway().findings(filter);
+      found
+        .map(|found| as_json(&json!(found)))
+        .map_err(|error| (StatusCode::NOT_FOUND, error))
+    }
     (Method::POST, ["explain"]) => {
       let asked = from_json(&body().await?)?;
       look::explain(admin.gateway(), asked)

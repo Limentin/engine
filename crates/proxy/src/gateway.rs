@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -8,9 +9,12 @@ use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
 use limentin_cache::{CacheStatus, Purge};
 use limentin_calls::{Gate, Source, WebRtcStatus};
-use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
+use limentin_config::{
+  Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
+};
 use limentin_quic::Endpoint;
 use limentin_upstream::PoolStatus;
+use limentin_waf::Suggestion;
 use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -19,11 +23,12 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::explain::{Question, explain};
-use crate::listen::{Places, Running};
+use crate::listen::Running;
 use crate::open::{open_quic, open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
 use crate::{quic, udp};
+use limentin_limits::Places;
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -66,6 +71,7 @@ pub struct Status {
   pub pools: Vec<PoolStatus>,
   pub caches: Vec<CacheStatus>,
   pub sign_ins: Vec<SignInStatus>,
+  pub filters: Vec<FilterStatus>,
   /// Addresses for calls.
   pub webrtc: Vec<WebRtcStatus>,
 }
@@ -76,6 +82,22 @@ pub struct SignInStatus {
   pub issuer: String,
   /// How many people are signed in, counting each browser.
   pub sessions: usize,
+}
+
+/// A filter for attacks, with its requests so far.
+#[derive(Debug, Serialize)]
+pub struct FilterStatus {
+  pub name: String,
+  pub mode: &'static str,
+  pub rules: usize,
+  /// Of its API.
+  pub operations: usize,
+  pub clean: u64,
+  pub found: u64,
+  pub refused: u64,
+  pub unread: u64,
+  /// Those that waited too long.
+  pub late: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -542,6 +564,18 @@ impl Gateway {
     Ok(found.it.end_user(user))
   }
 
+  /// What a filter found so far, the most frequent first.
+  ///
+  /// # Errors
+  /// When there is no such filter.
+  pub fn findings(&self, filter: &str) -> Result<Vec<Suggestion>, String> {
+    let snapshot = self.snapshot();
+    let mut all = snapshot.waf.filters.iter();
+    let found = all.find(|(name, _)| name.as_str() == filter);
+    let (_, found) = found.ok_or_else(|| format!("there is no filter named {filter}"))?;
+    Ok(found.counts.seen.suggestions())
+  }
+
   /// Writes down how much of the quotas of API keys is used up.
   async fn save_usage(&self) {
     let access = Arc::clone(&self.snapshot().access);
@@ -676,7 +710,27 @@ impl Gateway {
         sessions: snapshot.access.sign_ins.get(&one.name)?.it.count(),
       })
     });
+    let filters = snapshot.config.filters.iter().filter_map(|one| {
+      let part = snapshot.waf.filters.get(&one.name)?;
+      let (rules, operations) = part.it.size();
+      let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+      Some(FilterStatus {
+        name: one.name.to_string(),
+        mode: match one.mode {
+          FilterMode::Watch => "watch",
+          FilterMode::Block => "block",
+        },
+        rules,
+        operations,
+        clean: read(&part.counts.clean),
+        found: read(&part.counts.found),
+        refused: read(&part.counts.refused),
+        unread: read(&part.counts.unread),
+        late: read(&part.counts.late),
+      })
+    });
     Status {
+      filters: filters.collect(),
       sign_ins: sign_ins.collect(),
       caches: snapshot.caches().map(|cache| cache.status()).collect(),
       webrtc: snapshot.doors.status(),

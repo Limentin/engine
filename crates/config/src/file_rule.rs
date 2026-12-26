@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 use crate::file::{OneOrMany, TextOr};
 use crate::file_access::{Cors, Csrf, SecurityHeaders, SignedLink, UseSignIn};
+use crate::file_filter::UseFilter;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -21,6 +22,8 @@ pub struct Rule {
   pub signed_link: Option<SignedLink>,
   pub credentials: Option<String>,
   pub security_headers: Option<SecurityHeaders>,
+  pub bots: Option<String>,
+  pub filter: Option<TextOr<UseFilter>>,
   pub ask: Option<Ask>,
   pub count: Option<OneOrMany>,
   pub headers: Headers,

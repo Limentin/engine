@@ -14,9 +14,10 @@ use limentin_upstream::{Ask, Pool, Purpose, Server, Taken, shape_http2};
 use tokio::time::{sleep, timeout};
 
 use crate::backend::{Backend, NoReply, Quic};
-use crate::record::{Spans, before_now};
+use crate::record::before_now;
 use crate::reply::Failure;
 use crate::snapshot::Snapshot;
+use limentin_observe::Spans;
 
 /// HTTP/3 connections to try for one request.
 const MOST_CONNECTIONS: usize = 3;

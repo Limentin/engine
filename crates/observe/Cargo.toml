@@ -13,6 +13,7 @@ limentin-config.workspace = true
 limentin-expression.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

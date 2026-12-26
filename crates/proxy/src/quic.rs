@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -12,7 +12,9 @@ use limentin_base::QuietLog;
 use limentin_calls::Gate;
 use limentin_client::is_trusted;
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
-use limentin_quic::{Connection, Endpoint, Facts, Knock, Numbers, Terms, WantsWebSocket};
+use limentin_quic::{
+  Clients, Connection, Endpoint, Facts, Knock, Numbers, Terms, Verdict, WantsWebSocket, judge,
+};
 use limentin_tls::Identity;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -22,9 +24,6 @@ use crate::forward::{Ends, TlsFacts, certificate_header};
 use crate::gateway::Gateway;
 use crate::listen::{Held, respond};
 
-/// With so many open handshakes, every new client has to show its address first. An attacker who
-/// invents addresses doesn't get further than that.
-const MANY_HANDSHAKES: usize = 100;
 /// How often the numbers of an open connection reach the metrics.
 const TELL_EVERY: Duration = Duration::from_secs(10);
 
@@ -123,79 +122,6 @@ pub struct Counts {
 
 fn count(number: &AtomicU64) {
   number.fetch_add(1, Ordering::Relaxed);
-}
-
-/// How many connections each client has.
-#[derive(Default)]
-struct Clients(Mutex<HashMap<IpAddr, usize>>);
-
-/// One connection of a client. Dropping it ends it.
-struct Counted {
-  clients: Arc<Clients>,
-  client: IpAddr,
-}
-
-impl Clients {
-  fn number(&self, client: IpAddr) -> usize {
-    let clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-    clients.get(&network(client)).copied().unwrap_or(0)
-  }
-
-  fn enter(self: &Arc<Self>, client: IpAddr) -> Counted {
-    let client = network(client);
-    let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-    *clients.entry(client).or_default() += 1;
-    Counted {
-      clients: Arc::clone(self),
-      client,
-    }
-  }
-}
-
-impl Drop for Counted {
-  fn drop(&mut self) {
-    let mut clients = self
-      .clients
-      .0
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner);
-    if let Some(number) = clients.get_mut(&self.client) {
-      *number -= 1;
-      if *number == 0 {
-        clients.remove(&self.client);
-      }
-    }
-  }
-}
-
-/// With IPv6, one client usually has a whole /64.
-fn network(client: IpAddr) -> IpAddr {
-  match client.to_canonical() {
-    IpAddr::V4(client) => client.into(),
-    IpAddr::V6(client) => Ipv6Addr::from_bits(client.to_bits() >> 64 << 64).into(),
-  }
-}
-
-/// What a client that wants a connection gets.
-#[derive(Debug, Eq, PartialEq)]
-enum Verdict {
-  Welcome,
-  /// It has to show that its address is its own.
-  CheckAddress,
-  Refuse,
-}
-
-/// A stranger can write any address on a packet, so an address that isn't checked yet neither gets
-/// much work out of us nor has its limit held against it.
-fn judge(is_checked: bool, always_check: bool, handshakes: usize, has_too_many: bool) -> Verdict {
-  if !is_checked && (always_check || handshakes >= MANY_HANDSHAKES || has_too_many) {
-    return Verdict::CheckAddress;
-  }
-  if has_too_many {
-    Verdict::Refuse
-  } else {
-    Verdict::Welcome
-  }
 }
 
 async fn run(
@@ -510,38 +436,5 @@ impl Drop for Telling {
   fn drop(&mut self) {
     self.tell();
     self.gateway.quic.active.fetch_sub(1, Ordering::Relaxed);
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn an_unchecked_address_never_gets_much() {
-    assert_eq!(judge(false, false, 0, false), Verdict::Welcome);
-    assert_eq!(judge(false, true, 0, false), Verdict::CheckAddress);
-    let many = MANY_HANDSHAKES;
-    assert_eq!(judge(false, false, many, false), Verdict::CheckAddress);
-    // Somebody else may be using its address.
-    assert_eq!(judge(false, false, 0, true), Verdict::CheckAddress);
-    assert_eq!(judge(true, true, many, false), Verdict::Welcome);
-    assert_eq!(judge(true, false, 0, true), Verdict::Refuse);
-  }
-
-  #[test]
-  fn clients_count_by_network() {
-    let clients = Arc::new(Clients::default());
-    let ip = |text: &str| text.parse::<IpAddr>().expect("an address");
-    let one = clients.enter(ip("2001:db8::1"));
-    let other = clients.enter(ip("2001:db8::ffff:1"));
-    assert_eq!(clients.number(ip("2001:db8::2")), 2);
-    assert_eq!(clients.number(ip("2001:db8:0:1::1")), 0);
-    let _v4 = clients.enter(ip("10.0.0.1"));
-    assert_eq!(clients.number(ip("::ffff:10.0.0.1")), 1);
-    assert_eq!(clients.number(ip("10.0.0.2")), 0);
-    drop((one, other));
-    let left = clients.0.lock().expect("a lock").len();
-    assert_eq!(left, 1);
   }
 }

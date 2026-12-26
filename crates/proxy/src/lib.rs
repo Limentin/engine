@@ -3,13 +3,13 @@
 mod backend;
 mod cached;
 mod calls;
-mod caps;
 mod content;
 mod entry;
 mod exchange;
 mod explain;
 mod explain_stream;
 mod facts;
+mod filter;
 mod forward;
 mod gateway;
 mod listen;
@@ -31,7 +31,7 @@ mod web;
 
 pub use explain::Question;
 pub use gateway::{
-  CertificateStatus, Gateway, SignInStatus, Status, TlsStatus, VirtualServerStatus,
+  CertificateStatus, FilterStatus, Gateway, SignInStatus, Status, TlsStatus, VirtualServerStatus,
 };
 pub use limentin_cache::{CacheStatus, Purge, address as address_in_cache};
 pub use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};

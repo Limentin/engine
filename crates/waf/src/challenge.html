@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="robots" content="noindex">
+<title>One moment</title>
+<style>
+body { font: 1.1rem/1.5 system-ui, sans-serif; margin: 20vh auto; max-width: 30rem; padding: 0 1rem }
+</style>
+<h1>One moment</h1>
+<p id="text">Your browser does a short calculation, so that programs can't flood this site.</p>
+<noscript><p>This needs JavaScript. Please turn it on for this site and load the page again.</p></noscript>
+<script>
+"use strict";
+// SHA-256 of a text of at most 55 bytes. The one that browsers bring only works with HTTPS.
+const primes = [];
+for (let n = 2; primes.length < 64; n++) if (primes.every(p => n % p)) primes.push(n);
+const part = (n, root) => { const x = n ** (1 / root); return ((x - Math.floor(x)) * 2 ** 32) | 0; };
+const K = primes.map(p => part(p, 3)), H = primes.slice(0, 8).map(p => part(p, 2));
+const turn = (x, n) => (x >>> n) | (x << (32 - n));
+const w = new Int32Array(64);
+function firstWord(text) {
+  w.fill(0);
+  for (let i = 0; i <= text.length; i++) {
+    const byte = i < text.length ? text.charCodeAt(i) : 128;
+    w[i >> 2] |= byte << (24 - 8 * (i & 3));
+  }
+  w[15] = text.length * 8;
+  for (let i = 16; i < 64; i++) {
+    const a = w[i - 15], b = w[i - 2];
+    w[i] = w[i - 16] + (turn(a, 7) ^ turn(a, 18) ^ (a >>> 3)) + w[i - 7] +
+      (turn(b, 17) ^ turn(b, 19) ^ (b >>> 10));
+  }
+  let [a, b, c, d, e, f, g, h] = H;
+  for (let i = 0; i < 64; i++) {
+    const x = (h + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + ((e & f) ^ (~e & g)) + K[i] + w[i]) | 0;
+    const y = ((turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+    h = g; g = f; f = e; e = (d + x) | 0; d = c; c = b; b = a; a = (x + y) | 0;
+  }
+  return (H[0] + a) | 0;
+}
+let number = 0;
+function work() {
+  // A piece at a time, so that the page stays alive.
+  for (const end = number + 5000; number < end; number++) {
+    if (Math.clz32(firstWord("{riddle}:" + number)) >= {bits}) {
+      document.cookie = "{cookie}={until}." + number + "; Path=/; Max-Age={seconds}; SameSite=Lax{secure}";
+      if (document.cookie.includes("{cookie}={until}.")) location.reload();
+      else document.getElementById("text").textContent =
+        "This needs a cookie. Please allow cookies for this site and load the page again.";
+      return;
+    }
+  }
+  setTimeout(work);
+}
+work();
+</script>
+</html>

@@ -101,6 +101,22 @@ pub fn text(status: &Status, version: u64) -> String {
     table(&mut out, &rows);
   }
 
+  if !status.filters.is_empty() {
+    let head = [
+      "FILTER", "MODE", "RULES", "CLEAN", "FOUND", "REFUSED", "UNREAD", "LATE",
+    ];
+    let mut rows = vec![head.map(str::to_owned).to_vec()];
+    for one in &status.filters {
+      let mut row = vec![one.name.clone(), one.mode.to_owned()];
+      row.push((one.rules + one.operations).to_string());
+      let counts = [one.clean, one.found, one.refused, one.unread, one.late];
+      row.extend(counts.map(|count| count.to_string()));
+      rows.push(row);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+  }
+
   let mut rows = vec![
     [
       "POOL", "SERVER", "STATE", "GROUP", "WEIGHT", "ACTIVE", "REQUESTS", "FAILED", "MS", "WHY",

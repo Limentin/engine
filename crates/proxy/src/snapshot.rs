@@ -15,15 +15,16 @@ use limentin_plugin_host::Plugins;
 use limentin_rules::Tables;
 use limentin_tls::Tls;
 use limentin_upstream::Pools;
+use limentin_waf::Waf;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::spawn_blocking;
 
 use crate::backend::{Backend, Quic};
 use crate::cached::Answers;
-use crate::caps::Counters;
 use crate::gateway::Gateway;
 use crate::record::Observer;
 use crate::web::outside;
+use limentin_limits::caps::Counters;
 
 /// Copies of requests that may be on their way at the same time. They are never worth a request that
 /// somebody waits for.
@@ -39,6 +40,9 @@ pub struct Snapshot {
   files: Arc<Files>,
   pub plugins: Arc<Plugins>,
   pub access: Arc<Access>,
+  pub waf: Arc<Waf>,
+  /// Long requests that filters may look at, at the same time.
+  pub filtering: Arc<Semaphore>,
   /// How often something happened, for rules.
   pub counts: limentin_limits::Counters,
   pub limiters: Limiters,
@@ -124,6 +128,10 @@ impl Files {
   }
 }
 
+fn processors() -> usize {
+  std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 fn stamp(file: &PathBuf) -> Option<Stamp> {
   let about = std::fs::metadata(file).ok()?;
   Some((about.modified().ok()?, about.len()))
@@ -133,7 +141,7 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files, plugins, access) = {
+    let (tls, files, plugins, access, waf) = {
       let config = config.clone();
       let plugins = before.map(|before| Arc::clone(&before.plugins));
       let before = before.map(|before| {
@@ -141,6 +149,7 @@ impl Snapshot {
           Arc::clone(&before.tls),
           Arc::clone(&before.files),
           Arc::clone(&before.access),
+          Arc::clone(&before.waf),
         )
       });
       // It reads files.
@@ -149,13 +158,15 @@ impl Snapshot {
         limentin_acme::fill_in(&config)?;
         let before = before.as_ref();
         let tls = before.map(|(tls, ..)| &**tls);
-        let files = before.map(|(_, files, _)| &**files);
-        let access = before.map(|(.., access)| &**access);
+        let files = before.map(|(_, files, ..)| &**files);
+        let access = before.map(|(_, _, access, _)| &**access);
+        let waf = before.map(|(.., waf)| &**waf);
         Ok::<_, String>((
           Tls::load(&config, tls)?,
           Files::load(&config, files)?,
           Plugins::load(&config.plugins, plugins.as_deref())?,
           Access::load(&config, access, outside)?,
+          Waf::load(&config, waf)?,
         ))
       })
       .await
@@ -191,7 +202,7 @@ impl Snapshot {
       .map(|name| {
         let counters = before
           .and_then(|before| before.counters.get(name))
-          .map_or_else(|| Arc::new(Counters::new()), Arc::clone);
+          .map_or_else(|| Arc::new(Counters::default()), Arc::clone);
         (name.clone(), counters)
       })
       .collect();
@@ -236,6 +247,11 @@ impl Snapshot {
       files: Arc::new(files),
       plugins: Arc::new(plugins),
       access: Arc::new(access),
+      waf: Arc::new(waf),
+      filtering: before.map_or_else(
+        || Arc::new(Semaphore::new(processors())),
+        |before| Arc::clone(&before.filtering),
+      ),
       pools,
       backends,
       counters,
@@ -288,6 +304,7 @@ impl Snapshot {
       || self.files.have_changed()
       || self.plugins.have_new_files()
       || self.access.have_new_files()
+      || self.waf.have_new_files()
   }
 
   pub fn tables(&self) -> &Tables {

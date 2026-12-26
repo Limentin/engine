@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use limentin_base::Name;
-use limentin_config::{AccessLog, Field, LogFormat, LogTarget, Share, Template};
+use limentin_config::{AccessLog, Field, Filter, LogFormat, LogTarget, Share, Template};
 use limentin_expression::{Facts, Found};
 use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::Number;
@@ -17,6 +17,8 @@ use crate::writer::Writer;
 pub struct Logs {
   logs: Vec<Log>,
   writers: HashMap<LogTarget, Arc<Writer>>,
+  /// Of filters for attacks.
+  filters: HashMap<Name, Arc<Writer>>,
 }
 
 struct Log {
@@ -30,16 +32,14 @@ impl Logs {
   ///
   /// # Errors
   /// When a file can't be opened.
-  pub fn new(settings: &[AccessLog], before: Option<&Self>) -> Result<Self, String> {
+  pub fn new(
+    settings: &[AccessLog],
+    filters: &[Filter],
+    before: Option<&Self>,
+  ) -> Result<Self, String> {
     let mut logs = Self::default();
     for log in settings {
-      let known = logs.writers.get(&log.to);
-      let known = known.or_else(|| before?.writers.get(&log.to));
-      let writer = match known {
-        Some(writer) => Arc::clone(writer),
-        None => Arc::new(Writer::open(&log.to)?),
-      };
-      logs.writers.insert(log.to.clone(), Arc::clone(&writer));
+      let writer = logs.writer(&log.to, before)?;
       let known = before.and_then(|before| {
         let mut logs = before.logs.iter();
         let same = logs.find(|other| other.settings == *log)?;
@@ -57,7 +57,31 @@ impl Logs {
         sessions: known.or_else(new),
       });
     }
+    for filter in filters {
+      if let Some(to) = &filter.log {
+        let writer = logs.writer(to, before)?;
+        logs.filters.insert(filter.name.clone(), writer);
+      }
+    }
     Ok(logs)
+  }
+
+  fn writer(&mut self, to: &LogTarget, before: Option<&Self>) -> Result<Arc<Writer>, String> {
+    let known = self.writers.get(to);
+    let known = known.or_else(|| before?.writers.get(to));
+    let writer = match known {
+      Some(writer) => Arc::clone(writer),
+      None => Arc::new(Writer::open(to)?),
+    };
+    self.writers.insert(to.clone(), Arc::clone(&writer));
+    Ok(writer)
+  }
+
+  /// Writes about a request in which a filter found something, if it has a log.
+  pub fn found(&self, filter: &Name, line: impl FnOnce() -> String) {
+    if let Some(writer) = self.filters.get(filter) {
+      writer.write(line());
+    }
   }
 
   #[must_use]
@@ -241,7 +265,7 @@ mod tests {
       log("some", "percent = 10"),
       log("sessions", "sessions = { by = \"${client}\" }"),
     ];
-    let logs = Logs::new(&all, None).expect("the logs");
+    let logs = Logs::new(&all, &[], None).expect("the logs");
     for _ in 0..1000 {
       logs.write(&Known, None);
     }

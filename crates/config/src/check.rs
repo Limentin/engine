@@ -23,13 +23,14 @@ use crate::check_stream::{
 };
 use crate::check_webrtc::check_webrtc;
 use crate::files::check_files;
+use crate::filter::{check_bots, check_filter};
 use crate::{
-  Acme, Action, Adaptive, ApiKeys, Balance, Buffering, Certificate, ClientCertificates, Coding,
-  Compression, Config, Counter, Credentials, Failing, HostPattern, Http3, Key, Limiter, Limits,
-  Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls, PostQuantum, Protocol,
-  ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState, SignIn, Source, Split, Sticky,
-  StickyBy, Table, Tls, TlsVersion, Tokens, UdpListener, Unavailable, VirtualServer, file,
-  file_access, file_rule,
+  Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
+  Coding, Compression, Config, Counter, Credentials, Failing, Filter, HostPattern, Http3, Key,
+  Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
+  PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState, SignIn,
+  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, UdpListener, Unavailable,
+  VirtualServer, file, file_access, file_filter, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -88,6 +89,8 @@ pub fn check(file: file::File) -> Result<Config> {
       sign_ins: file.sign_ins,
       api_keys: file.api_keys,
       credentials: file.credentials,
+      filters: file.filters,
+      bots: file.bots,
       signers: file.plugin_signers.iter().map(PathBuf::from).collect(),
     },
   )?;
@@ -103,6 +106,8 @@ pub fn check(file: file::File) -> Result<Config> {
     sign_ins,
     api_keys,
     credentials,
+    filters,
+    bots,
   } = names;
 
   let mut names = HashSet::new();
@@ -271,6 +276,8 @@ pub fn check(file: file::File) -> Result<Config> {
     sign_ins,
     api_keys,
     credentials,
+    filters,
+    bots,
     admin_socket: file.admin.socket.map(PathBuf::from),
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
@@ -288,6 +295,8 @@ struct Named {
   sign_ins: Vec<SignIn>,
   api_keys: Vec<ApiKeys>,
   credentials: Vec<Credentials>,
+  filters: Vec<Filter>,
+  bots: Vec<Bots>,
 }
 
 /// What of the file has a name that rules use.
@@ -303,6 +312,8 @@ struct Parts {
   sign_ins: Vec<file_access::SignIn>,
   api_keys: Vec<file_access::ApiKeys>,
   credentials: Vec<file_access::Credentials>,
+  filters: Vec<file_filter::Filter>,
+  bots: Vec<file_filter::Bots>,
   signers: Vec<PathBuf>,
 }
 
@@ -320,6 +331,8 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     sign_ins,
     api_keys,
     credentials,
+    filters,
+    bots,
     signers,
   } = parts;
   let mut names = Names {
@@ -429,6 +442,19 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     let new = names.credentials.insert(one.name.clone());
     once("credentials", new, &one.name)?;
   }
+  let filters: Vec<Filter> = filters
+    .into_iter()
+    .map(check_filter)
+    .collect::<Result<_>>()?;
+  for one in &filters {
+    let new = names.filters.insert(one.name.clone());
+    once("filters", new, &one.name)?;
+  }
+  let bots: Vec<Bots> = bots.into_iter().map(check_bots).collect::<Result<_>>()?;
+  for one in &bots {
+    let new = names.bots.insert(one.name.clone());
+    once("bots", new, &one.name)?;
+  }
   for policy in policies {
     let name = check_name("policy", &policy.name)?;
     let new = names.policies.iter().all(|(other, _)| *other != name);
@@ -482,6 +508,8 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     sign_ins,
     api_keys,
     credentials,
+    filters,
+    bots,
   })
 }
 

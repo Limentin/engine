@@ -69,6 +69,13 @@ pub enum Field {
   Identity(Vec<String>),
   /// Of the API key.
   ApiPlan,
+  /// The name of a bot that is welcome.
+  Bot,
+  /// What a filter for attacks thinks of it: `clean`, `found`, `refused` or `unread`.
+  FilterResult,
+  /// Its points, and the rules that found something.
+  FilterScore,
+  FilterRules,
   /// Of the answer.
   Status,
   /// One header of the answer.
@@ -133,7 +140,11 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 50] = [
+const PLAIN: [(&str, Field); 54] = [
+  ("bot", Field::Bot),
+  ("filter.result", Field::FilterResult),
+  ("filter.score", Field::FilterScore),
+  ("filter.rules", Field::FilterRules),
   ("api_key.plan", Field::ApiPlan),
   ("random", Field::Random),
   ("method", Field::Method),
@@ -187,7 +198,7 @@ const PLAIN: [(&str, Field); 50] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -258,6 +269,7 @@ impl Field {
         | Self::CallJitter
         | Self::CallClientTime
         | Self::CallServerTime
+        | Self::FilterScore
         | Self::Counter(_)
         | Self::Random
     )
@@ -301,9 +313,14 @@ impl Field {
   #[must_use]
   pub fn moment(&self) -> Moment {
     match self {
-      Self::Status | Self::AnswerHeader(_) | Self::Server | Self::Cache | Self::ServerTime => {
-        Moment::Answer
-      }
+      Self::Status
+      | Self::AnswerHeader(_)
+      | Self::Server
+      | Self::Cache
+      | Self::ServerTime
+      | Self::FilterResult
+      | Self::FilterScore
+      | Self::FilterRules => Moment::Answer,
       Self::Duration
       | Self::BytesSent
       | Self::BytesReceived

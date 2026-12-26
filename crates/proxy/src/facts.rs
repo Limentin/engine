@@ -14,9 +14,11 @@ use limentin_client::Client;
 use limentin_config::{Field, Share, Template};
 use limentin_expression::{Facts, Found, TimePart};
 use limentin_observe::TraceContext;
+use limentin_request::decode;
 use limentin_rules::choose_part;
 use serde_json::Value;
 
+use crate::filter::Filtered;
 use crate::forward::Ends;
 use crate::record::request_is_over;
 use crate::session::Over;
@@ -49,6 +51,10 @@ pub struct Known {
   /// Of an API key.
   pub plan: Option<String>,
   pub visitor: Option<String>,
+  /// The name of a bot that is welcome.
+  pub bot: Option<String>,
+  /// What a filter for attacks thinks of it.
+  pub filtered: Option<Filtered>,
   /// The body, if a rule asked for it and it is JSON.
   pub json: Option<Value>,
   pub answer: Option<Answered>,
@@ -117,6 +123,8 @@ impl Known {
       identity: None,
       plan: None,
       visitor: None,
+      bot: None,
+      filtered: None,
       json: None,
       answer: None,
       server_time: None,
@@ -271,6 +279,10 @@ impl Facts for Known {
       }
       Field::Json(path) => inside(self.json.as_ref()?, path)?,
       Field::Identity(path) => inside(self.identity.as_ref()?, path)?,
+      Field::Bot => Cow::Borrowed(self.bot.as_deref()?),
+      Field::FilterResult => Cow::Borrowed(self.filtered.as_ref()?.verdict.name()),
+      Field::FilterScore => Cow::Owned(self.filtered.as_ref()?.score.to_string()),
+      Field::FilterRules => Cow::Borrowed(self.filtered.as_ref()?.rules.as_str()),
       Field::ApiPlan => Cow::Borrowed(self.plan.as_deref()?),
       Field::Token(path) => inside(self.token()?, path)?,
       Field::Status => match &self.answer {
@@ -352,41 +364,12 @@ fn inside<'a>(value: &'a Value, path: &[String]) -> Option<Cow<'a, str>> {
   }
 }
 
-/// `a+b%21` is `a b!`. What isn't an encoding stays.
-fn decode(text: &str) -> Cow<'_, str> {
-  if !text.contains(['%', '+']) {
-    return Cow::Borrowed(text);
-  }
-  let mut bytes = Vec::with_capacity(text.len());
-  let mut rest = text.as_bytes();
-  while let Some((first, after)) = rest.split_first() {
-    let digit = |place: usize| char::from(*after.get(place)?).to_digit(16);
-    match (first, digit(0), digit(1)) {
-      (b'%', Some(high), Some(low)) => {
-        bytes.push(u8::try_from(high * 16 + low).unwrap_or_default());
-        rest = after.get(2..).unwrap_or_default();
-      }
-      (b'+', ..) => {
-        bytes.push(b' ');
-        rest = after;
-      }
-      (other, ..) => {
-        bytes.push(*other);
-        rest = after;
-      }
-    }
-  }
-  Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
 
   #[test]
-  fn reads_values_of_queries_and_json() {
-    assert_eq!(decode("a+b%21%zz%4"), "a b!%zz%4");
-    assert_eq!(decode("%C3%A9"), "é");
+  fn reads_values_of_json() {
     let json = serde_json::json!({ "user": { "roles": ["admin", 7], "x": null } });
     let get = |path: &str| {
       let path: Vec<String> = path.split('.').map(str::to_owned).collect();

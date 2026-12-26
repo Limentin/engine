@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 /// The counters of one virtual server or stream. They stay when the config changes.
+#[derive(Default)]
 pub struct Counters {
   active: AtomicUsize,
   requests: AtomicU64,
@@ -29,16 +30,10 @@ pub enum Full {
 }
 
 impl Counters {
-  pub fn new() -> Self {
-    Self {
-      active: AtomicUsize::new(0),
-      requests: AtomicU64::new(0),
-      refused: AtomicU64::new(0),
-      bucket: Mutex::new(None),
-    }
-  }
-
   /// Lets in at most `most` at the same time, and `rate` in each second.
+  ///
+  /// # Errors
+  /// When there is no room.
   pub fn enter(
     self: &Arc<Self>,
     most: Option<usize>,
@@ -85,6 +80,7 @@ impl Counters {
   }
 
   /// Requests in progress, all so far, and those refused.
+  #[must_use]
   pub fn numbers(&self) -> (usize, u64, u64) {
     (
       self.active.load(Ordering::Relaxed),
@@ -108,7 +104,7 @@ mod tests {
 
   #[test]
   fn lets_in_as_many_as_allowed_at_the_same_time() {
-    let counters = Arc::new(Counters::new());
+    let counters = Arc::new(Counters::default());
     let now = Instant::now();
     let first = counters.enter(Some(2), None, now);
     let second = counters.enter(Some(2), None, now);
@@ -125,7 +121,7 @@ mod tests {
 
   #[test]
   fn lets_in_as_many_per_second_as_allowed() {
-    let counters = Arc::new(Counters::new());
+    let counters = Arc::new(Counters::default());
     let start = Instant::now();
     let come = |count: u32, now: Instant| {
       (0..count)

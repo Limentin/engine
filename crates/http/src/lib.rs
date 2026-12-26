@@ -1,6 +1,7 @@
 //! What HTTP asks of a gateway between two connections.
 
 mod ahead;
+mod answers;
 mod body;
 mod buffer;
 mod coding;
@@ -11,6 +12,7 @@ mod tunnel;
 mod websocket;
 
 pub use ahead::{Ahead, read_ahead};
+pub use answers::{change_cookies, fix_location};
 pub use body::{
   Body, Progress, TooLong, Untouched, full, hold, limit_idle, limit_size, slow_down, track,
 };

@@ -3,6 +3,7 @@
 mod body;
 mod carry;
 mod client;
+mod clients;
 mod connection;
 mod endpoint;
 mod id;
@@ -19,6 +20,7 @@ mod varint;
 pub use body::{Body, BoxError};
 pub use carry::{Meter, SessionEnd, SessionLimits, SessionNumbers, carry};
 pub use client::{CallError, Opened, Peer, Way};
+pub use clients::{Clients, Counted, Verdict, judge};
 pub use connection::{Connection, Facts, Numbers};
 pub use endpoint::{Endpoint, Knock, Terms};
 pub use peers::{Lease, PeerNumbers, Peers};

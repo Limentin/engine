@@ -11,6 +11,7 @@ use crate::access::{check_cors, check_csrf, check_security_headers, check_signed
 use crate::cache::check_caching;
 use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::file::TextOr;
+use crate::filter::check_mode;
 use crate::{
   Action, Answer, AnswerBody, Ask, CookieChange, Copy, Counter, Fault, Fetch, HeaderChange,
   Limiter, Password, Rate, Rule, Share, Split, Table, TableKind, Timeouts, file_rule as file,
@@ -40,6 +41,8 @@ pub struct Names {
   pub plugins: HashSet<Name>,
   pub tokens: HashSet<Name>,
   pub sign_ins: HashSet<Name>,
+  pub filters: HashSet<Name>,
+  pub bots: HashSet<Name>,
   pub api_keys: HashSet<Name>,
   pub credentials: HashSet<Name>,
   pub caches: HashSet<Name>,
@@ -166,6 +169,9 @@ impl Names {
       let name = known(place, "limiter", &name, &self.limiters)?;
       actions.push(Action::Limit(name));
     }
+    if let Some(name) = &rule.bots {
+      actions.push(Action::Bots(known(place, "bots", name, &self.bots)?));
+    }
     // A browser asks first whether it may, and that question never has a password with it.
     if let Some(cors) = rule.cors {
       actions.push(Action::Cors(Arc::new(check_cors(place, cors)?)));
@@ -191,6 +197,20 @@ impl Names {
       };
       let name = known(place, "sign-in", &name, &self.sign_ins)?;
       actions.push(Action::SignIn(name, optional));
+    }
+    if let Some(filter) = rule.filter {
+      let (name, mode) = match filter {
+        TextOr::Text(name) => (name, None),
+        TextOr::Table(table) => (table.name, table.mode),
+      };
+      let mode = mode.map(|mode| check_mode(&format!("{place}: filter"), &mode));
+      actions.push(Action::Filter(match name.as_str() {
+        "off" => None,
+        name => Some((
+          known(place, "filter", name, &self.filters)?,
+          mode.transpose()?,
+        )),
+      }));
     }
     if let Some(password) = rule.password {
       let quoted = format!("Basic realm=\"{}\"", password.realm);
@@ -452,6 +472,8 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     | Action::ApiKey(_)
     | Action::SignedLink(_)
     | Action::Credentials(_)
+    | Action::Bots(_)
+    | Action::Filter(_)
     | Action::Pool(_)
     | Action::Timeouts(_)
     | Action::CopyTo(_)

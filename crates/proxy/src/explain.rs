@@ -6,16 +6,18 @@ use std::sync::Arc;
 use http::request::Parts;
 use http::uri::Uri;
 use http::{HeaderMap, Method, Request, header};
+use limentin_base::Name;
 use limentin_client::resolve;
 use limentin_config::{
-  Action, AnswerBody, Condition, Field, HeaderChange, HostPattern, Moment, Protocol, Rule,
-  Template, VirtualServer,
+  Action, AnswerBody, Condition, Field, FilterMode, HeaderChange, HostPattern, Moment, Protocol,
+  Rule, Template, VirtualServer,
 };
 use limentin_expression::{Facts, Found};
 use limentin_request::{clean_path, merge_slashes};
 
 use crate::explain_stream::explain_stream;
 use crate::facts::Known;
+use crate::filter::imagine;
 use crate::forward::{Ends, TlsFacts};
 use crate::listen::Held;
 use crate::snapshot::Snapshot;
@@ -116,6 +118,8 @@ pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<Strin
     lines,
     pool: None,
     is_rewritten: false,
+    filter: None,
+    uri: parts.uri.to_string(),
   };
   story.tell(server);
   Ok(story.lines)
@@ -167,6 +171,9 @@ struct Story {
   lines: Vec<String>,
   pool: Option<String>,
   is_rewritten: bool,
+  filter: Option<(Name, Option<FilterMode>)>,
+  /// The path and the query, as they were sent.
+  uri: String,
 }
 
 enum After {
@@ -197,7 +204,7 @@ impl Story {
             After::MoreRules => self.run(&route.rules),
             _ => After::Backend,
           };
-          if !matches!(after, After::Answered) {
+          if !matches!(after, After::Answered) && !self.is_filtered() {
             self.send(route, was_rewritten);
           }
         } else {
@@ -250,6 +257,44 @@ impl Story {
       Some(pool) => format!("pool {pool} gets {} {path}{how}", self.known.method),
       None => "nothing is left to do: status 404".to_owned(),
     });
+  }
+
+  /// Asks the filter for attacks. Returns whether it refuses the request.
+  fn is_filtered(&mut self) -> bool {
+    let Some((name, mode)) = self.filter.take() else {
+      return false;
+    };
+    let snapshot = Arc::clone(&self.known.snapshot);
+    let Some(part) = snapshot.waf.filters.get(&name) else {
+      return false;
+    };
+    let mode = mode.unwrap_or(part.it.config().mode);
+    let check = imagine(&self.known, &self.uri, &part.it, mode);
+    if check.findings.is_empty() {
+      self.say(format!("filter {name} finds nothing, without a body"));
+    }
+    for one in &check.findings {
+      let place = if one.place.is_empty() {
+        "it"
+      } else {
+        &one.place
+      };
+      self.say(format!(
+        "filter {name}: rule {} finds in {place}: {}",
+        one.rule, one.reason
+      ));
+    }
+    let Some(status) = check.status else {
+      return false;
+    };
+    let is_refused = mode == FilterMode::Block;
+    let how = if is_refused {
+      "refuses it"
+    } else {
+      "would refuse it, but only watches"
+    };
+    self.say(format!("filter {name} {how}: status {status}"));
+    is_refused
   }
 
   fn run(&mut self, rules: &[Rule]) -> After {
@@ -325,6 +370,10 @@ impl Story {
         self.say(format!("    the path is now {}", self.known.path));
         false
       }
+      Action::Filter(choice) => {
+        self.filter.clone_from(choice);
+        false
+      }
       Action::Pool(pool) => {
         self.pool = Some(pool.to_string());
         false
@@ -388,6 +437,9 @@ impl Story {
       Action::SignedLink(_) => "let it pass only with a signed link".to_owned(),
       Action::Credentials(name) => format!("show the credentials {name} to the backend"),
       Action::SecurityHeaders(_) => "add the usual headers for security".to_owned(),
+      Action::Bots(name) => format!("let in people, and the bots of {name}"),
+      Action::Filter(None) => "look for no attacks".to_owned(),
+      Action::Filter(Some((name, _))) => format!("look for attacks with filter {name}"),
       Action::Refuse => "close it without a word".to_owned(),
       Action::Count(name) => format!("count it in counter {name}"),
       Action::Header(one) => change(one, "request"),

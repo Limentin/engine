@@ -1,0 +1,33 @@
+# The gateway as the tests of the OWASP rules want it: all rules, and it lets everything pass.
+[[virtual_servers]]
+name = "tests"
+listen = "127.0.0.1:18473"
+rules = [
+  { filter = "all" },
+  { answer_headers = { set = { x-filter = "${filter.result}", x-seen = "${request_id}" } } },
+]
+routes = [{ path = "/", pool = "app" }]
+
+[[pools]]
+name = "app"
+servers = ["127.0.0.1:18474"]
+
+[[filters]]
+name = "all"
+mode = "watch"
+level = 4
+methods = ["GET", "HEAD", "POST", "OPTIONS"]
+answers = {}
+log = "console"
+# Bodies that can be read in two ways would be refused before most rules see them, and many of the
+# tests have only a line feed where a carriage return has to be too.
+except = [{ rule = 200002 }, { rule = 200003 }]
+
+[filters.settings]
+crs_validate_utf8_encoding = 1
+arg_name_length = 100
+arg_length = 400
+total_arg_length = 64000
+max_num_args = 255
+max_file_size = 64100
+combined_file_sizes = 65535

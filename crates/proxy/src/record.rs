@@ -2,8 +2,7 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
@@ -12,20 +11,18 @@ use http::{HeaderMap, StatusCode};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use limentin_base::Name;
-use limentin_config::{Condition, Config, SECRETS};
-use limentin_expression::{Facts, Found};
+use limentin_config::{Config, SECRETS};
 use limentin_http::Body;
-use limentin_observe::{Connections, Fact, Kind, Logs, Requests, Span, mask_header, mask_query};
+use limentin_observe::{
+  Captures, Connections, Fact, Kind, Logs, Requests, Span, Spans, mask_header, mask_query,
+};
 use serde_json::{Map, Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::facts::{End, Known};
 use crate::session::Totals;
 use crate::snapshot::Snapshot;
 use crate::talk::{Seen, Talk};
 
-/// Spans that may wait for the next message to the collector.
-const WAITING_SPANS: usize = 10_000;
 /// The most of a body that a capture shows.
 pub const CAPTURED_BODY: usize = 4096;
 
@@ -60,7 +57,11 @@ impl Observer {
     let streams = config.streams.iter();
     Ok(Self {
       connections: streams.map(|stream| of_stream(&stream.name)).collect(),
-      logs: Logs::new(&config.access_logs, before.map(|before| &before.logs))?,
+      logs: Logs::new(
+        &config.access_logs,
+        &config.filters,
+        before.map(|before| &before.logs),
+      )?,
       spans: before
         .map(|before| Arc::clone(&before.spans))
         .unwrap_or_default(),
@@ -92,91 +93,6 @@ impl Observer {
     let mut all: Vec<_> = streams.map(|(name, one)| (name.as_str(), &**one)).collect();
     all.sort_unstable_by_key(|(name, _)| *name);
     all
-  }
-}
-
-/// Finished steps of traces, until the next message to the collector.
-#[derive(Default)]
-pub struct Spans {
-  waiting: Mutex<Vec<Span>>,
-  lost: AtomicUsize,
-}
-
-impl Spans {
-  pub fn add(&self, span: Span) {
-    let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-    if waiting.len() < WAITING_SPANS {
-      waiting.push(span);
-    } else {
-      self.lost.fetch_add(1, Ordering::Relaxed);
-    }
-  }
-
-  pub fn take(&self) -> Vec<Span> {
-    std::mem::take(&mut *self.waiting.lock().unwrap_or_else(PoisonError::into_inner))
-  }
-
-  pub fn lost(&self) -> usize {
-    self.lost.load(Ordering::Relaxed)
-  }
-
-  /// They didn't reach the collector.
-  pub fn lose(&self, count: usize) {
-    self.lost.fetch_add(count, Ordering::Relaxed);
-  }
-}
-
-/// People who look at some requests as they come.
-#[derive(Default)]
-pub struct Captures {
-  /// How many there are, so that nobody has to look when there is none.
-  count: AtomicUsize,
-  all: Mutex<Vec<Capture>>,
-}
-
-struct Capture {
-  when: Option<Condition>,
-  bodies: bool,
-  left: usize,
-  sender: UnboundedSender<String>,
-}
-
-impl Captures {
-  /// Each message is one request in JSON. The channel ends after `count` of them, and dropping it
-  /// ends the capture.
-  pub fn start(
-    &self,
-    when: Option<Condition>,
-    count: usize,
-    bodies: bool,
-  ) -> UnboundedReceiver<String> {
-    let (sender, receiver) = unbounded_channel();
-    let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-    all.push(Capture {
-      when,
-      bodies,
-      left: count,
-      sender,
-    });
-    self.count.store(all.len(), Ordering::Relaxed);
-    receiver
-  }
-
-  pub fn is_empty(&self) -> bool {
-    self.count.load(Ordering::Relaxed) == 0
-  }
-
-  fn show(&self, facts: &impl Facts, picture: impl Fn(bool) -> Value) {
-    let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
-    for capture in &mut *all {
-      let when = capture.when.as_ref();
-      if capture.left > 0 && when.is_none_or(|when| when.holds(facts, &mut Found::default())) {
-        capture.left -= 1;
-        let _ = capture.sender.send(picture(capture.bodies).to_string());
-      }
-    }
-    all.retain(|capture| capture.left > 0 && !capture.sender.is_closed());
-    self.count.store(all.len(), Ordering::Relaxed);
   }
 }
 

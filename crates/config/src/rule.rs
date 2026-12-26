@@ -8,6 +8,7 @@ use limentin_expression::{Condition, Moment, Network, Template};
 
 use crate::access::{Cors, Origin, SecurityHeaders, SignedLink};
 use crate::cache::Caching;
+use crate::filter::FilterMode;
 
 /// What to do with some requests. Rules run in their order, and every one whose condition is true
 /// takes part, until one gives an answer or is the last.
@@ -43,6 +44,11 @@ pub enum Action {
   /// Shows these to the backend.
   Credentials(Name),
   SecurityHeaders(Arc<SecurityHeaders>),
+  /// Lets in people, and the bots that this names.
+  Bots(Name),
+  /// Looks for attacks before the backend gets the request. The last one that a request meets
+  /// counts, and `None` means that nothing looks.
+  Filter(Option<(Name, Option<FilterMode>)>),
   /// Adds one to a counter.
   Count(Name),
   /// The headers that the backend gets. Conditions still see those that the client sent.

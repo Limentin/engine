@@ -31,7 +31,6 @@ use tokio::sync::{oneshot, watch};
 use tokio::time::timeout_at;
 
 use crate::calls::{self, Announcer};
-use crate::caps;
 use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
 use crate::facts::{Answered, End, Known};
@@ -42,6 +41,7 @@ use crate::reply::{Failure, From, Reply, without_body};
 use crate::session::open_session;
 use crate::snapshot::Snapshot;
 use crate::visit::{Next, Visit, address_of_client, join};
+use limentin_limits::caps;
 
 const CLIENT_CERT: HeaderName = HeaderName::from_static("client-cert");
 const CLIENT_CERT_CHAIN: HeaderName = HeaderName::from_static("client-cert-chain");
@@ -279,6 +279,10 @@ impl<'a> Trip<'a> {
       self.deadline = timeout.and_then(|timeout| tokio::time::Instant::now().checked_add(timeout));
     }
     let reply = match self.run(&mut visit).await {
+      Ok(reply) if visit.checked.is_some() => Box::pin(visit.filter_answer(reply)).await,
+      other => other,
+    };
+    let reply = match reply {
       Ok(reply) => reply,
       Err(failure) => visit.blame(failure).into_reply(grpc),
     };
@@ -368,6 +372,9 @@ impl<'a> Trip<'a> {
     } else {
       join(&self.sent_path, query)?
     };
+    if visit.filter.is_some() {
+      Box::pin(visit.filter_request(self.grpc)).await?;
+    }
     let is_stripped = route.strip_prefix && !visit.is_rewritten && !was_rewritten;
     if let Some(files) = route.files.as_ref().filter(|_| visit.pool.is_none())
       && let Some(reply) =

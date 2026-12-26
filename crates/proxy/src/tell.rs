@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use crate::exchange::{Exchange, Way};
-use crate::gateway::{Gateway, SignInStatus};
+use crate::gateway::{FilterStatus, Gateway, SignInStatus};
 use crate::reply::Failure;
 use crate::snapshot::Snapshot;
 use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};
@@ -406,6 +406,45 @@ fn access(page: &mut Page, snapshot: &Snapshot, sign_ins: &[SignInStatus]) {
 }
 
 #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+fn filters(page: &mut Page, snapshot: &Snapshot, filters: &[FilterStatus]) {
+  for one in filters {
+    for (result, count) in [
+      ("clean", one.clean),
+      ("found", one.found),
+      ("refused", one.refused),
+      ("unread", one.unread),
+      ("late", one.late),
+    ] {
+      let labels = [("filter", one.name.as_str()), ("result", result)];
+      let help = "Requests that a filter looked at.";
+      page.add(
+        "filter_requests_total",
+        "counter",
+        help,
+        &labels,
+        count as f64,
+      );
+    }
+  }
+  for bots in &snapshot.config.bots {
+    let Some(part) = snapshot.waf.bots.get(&bots.name) else {
+      continue;
+    };
+    for (result, count) in [
+      ("passed", &part.counts.clean),
+      ("known", &part.counts.known),
+      ("unproven", &part.counts.found),
+      ("pretends", &part.counts.refused),
+    ] {
+      let labels = [("bots", bots.name.as_str()), ("result", result)];
+      let help = "Requests by what is known about their client.";
+      let count = count.load(Ordering::Relaxed) as f64;
+      page.add("bot_checks_total", "counter", help, &labels, count);
+    }
+  }
+}
+
+#[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
 fn page(gateway: &Gateway) -> String {
   let (snapshot, status) = (gateway.snapshot(), gateway.status());
   let mut page = Page::default();
@@ -473,6 +512,7 @@ fn page(gateway: &Gateway) -> String {
   plugins(&mut page, &snapshot);
   caches(&mut page, &snapshot);
   access(&mut page, &snapshot, &status.sign_ins);
+  filters(&mut page, &snapshot, &status.filters);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];
     let help = "Requests that it refused, or would have refused.";

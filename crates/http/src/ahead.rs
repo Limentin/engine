@@ -18,6 +18,8 @@ pub struct Ahead {
   pub body: Body,
   /// All of it, unless it was longer than allowed.
   pub whole: Option<Bytes>,
+  /// What was read, a little more than allowed if there is more.
+  pub start: Bytes,
 }
 
 /// Reads up to `most` bytes before the body goes on its way.
@@ -36,13 +38,18 @@ pub async fn read_ahead(mut body: Body, most: usize) -> Result<Ahead, BoxError> 
       Err(frame) => trailers = frame.into_trailers().ok(),
     }
     if read.len() > most {
-      let frames = VecDeque::from([Frame::data(read.freeze())]);
+      let start = read.freeze();
+      let frames = VecDeque::from([Frame::data(start.clone())]);
       let body = Joined {
         frames,
         rest: Some(body),
       }
       .boxed_unsync();
-      return Ok(Ahead { body, whole: None });
+      return Ok(Ahead {
+        body,
+        whole: None,
+        start,
+      });
     }
   }
   let whole = read.freeze();
@@ -56,6 +63,7 @@ pub async fn read_ahead(mut body: Body, most: usize) -> Result<Ahead, BoxError> 
   };
   Ok(Ahead {
     body,
+    start: whole.clone(),
     whole: Some(whole),
   })
 }

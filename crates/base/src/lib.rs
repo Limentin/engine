@@ -1,11 +1,13 @@
 //! What every other crate may use. It uses none of them.
 
 mod name;
+mod part;
 mod quiet;
 mod secret;
 mod utc;
 
 pub use name::{Name, NameError};
+pub use part::Part;
 pub use quiet::QuietLog;
 pub use secret::write_secret;
 pub use utc::Utc;

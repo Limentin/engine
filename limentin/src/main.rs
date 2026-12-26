@@ -40,6 +40,7 @@ with a running gateway, by the socket that its config names under [admin]:
        limentin table <socket> <table> [<key> <value>|<key> --remove]
        limentin purge <socket> <cache> <address>|<beginning>*|--tag <tag>|--all
        limentin sign-out <socket> <sign-in> <user>
+       limentin found <socket> <filter>
        limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
        limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
        limentin history <socket>
@@ -68,6 +69,7 @@ fn main() -> ExitCode {
       let who = json!({ "user": user }).to_string();
       ask(socket, Method::POST, &path, &who)
     }
+    ["found", socket, filter] => ask(socket, Method::GET, &format!("/filters/{filter}"), ""),
     ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
     ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
     ["save", socket] => ask(socket, Method::POST, "/config/save", ""),

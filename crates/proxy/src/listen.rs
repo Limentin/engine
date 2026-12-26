@@ -2,8 +2,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http::{Request, Response, header};
@@ -19,7 +19,7 @@ use limentin_http::{Body, hold};
 use limentin_tls::{Identity, is_post_quantum};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_io_timeout::TimeoutStream;
@@ -51,59 +51,6 @@ const PING_TIMEOUT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_millis(100);
 /// To look for connections that the system accepted before we closed the address.
 const LAST_LOOK: Duration = Duration::from_millis(10);
-
-/// Room for client connections. More of them wait.
-pub struct Places {
-  semaphore: Arc<Semaphore>,
-  size: Mutex<usize>,
-  refused: AtomicU64,
-}
-
-impl Places {
-  pub fn new(size: usize) -> Self {
-    let size = size.min(Semaphore::MAX_PERMITS);
-    Self {
-      semaphore: Arc::new(Semaphore::new(size)),
-      size: Mutex::new(size),
-      refused: AtomicU64::new(0),
-    }
-  }
-
-  /// Counts somebody who found no place.
-  pub fn refuse(&self) {
-    self.refused.fetch_add(1, Ordering::Relaxed);
-  }
-
-  pub fn refused(&self) -> u64 {
-    self.refused.load(Ordering::Relaxed)
-  }
-
-  /// Fewer places only count once enough connections have ended. None is cut.
-  pub fn resize(&self, size: usize) {
-    let new = size.min(Semaphore::MAX_PERMITS);
-    let mut size = self.size.lock().unwrap_or_else(PoisonError::into_inner);
-    let old = std::mem::replace(&mut *size, new);
-    drop(size);
-    if new >= old {
-      self.semaphore.add_permits(new - old);
-    } else if let Ok(gone) = u32::try_from(old - new) {
-      let semaphore = Arc::clone(&self.semaphore);
-      tokio::spawn(async move {
-        if let Ok(gone) = semaphore.acquire_many_owned(gone).await {
-          gone.forget();
-        }
-      });
-    }
-  }
-
-  async fn take(&self) -> Option<OwnedSemaphorePermit> {
-    Arc::clone(&self.semaphore).acquire_owned().await.ok()
-  }
-
-  pub fn try_take(&self) -> Option<OwnedSemaphorePermit> {
-    Arc::clone(&self.semaphore).try_acquire_owned().ok()
-  }
-}
 
 /// An open address with the task that accepts its connections.
 pub struct Running {

@@ -10,11 +10,13 @@ use http_body::Body as _;
 use http_body_util::BodyExt;
 use limentin_base::{Name, QuietLog};
 use limentin_config::{
-  Action, Answer, AnswerBody, Ask, Caching, Fault, HeaderChange, Moment, Password, Rule, Share,
-  Template,
+  Action, Answer, AnswerBody, Ask, Caching, Fault, FilterMode, HeaderChange, Moment, Password,
+  Rule, Share, Template,
 };
 use limentin_expression::Found;
-use limentin_http::{Body, TooLong, full, limit_idle, limit_size, read_ahead};
+use limentin_http::{
+  Body, TooLong, change_cookies, fix_location, full, limit_idle, limit_size, read_ahead,
+};
 use limentin_limits::{Refused, Speed};
 use limentin_request::{clean_path, merge_slashes};
 use tokio::time::{sleep, timeout};
@@ -22,8 +24,9 @@ use tokio::time::{sleep, timeout};
 use crate::entry::{Extra, add_security};
 use crate::exchange::{Exchange, Way};
 use crate::facts::{Answered, Known};
+use crate::filter::Checked;
 use crate::forward::Guard;
-use crate::reply::{Failure, From, Reply, change_cookies, fix_location};
+use crate::reply::{Failure, From, Reply};
 use crate::snapshot::Snapshot;
 
 /// What we read of an answer that only its head matters of, so that its connection can be used
@@ -59,6 +62,10 @@ pub struct Visit<'a> {
   /// What the backend gets to see of ours.
   pub credentials: Option<&'a Name>,
   pub extra: Extra,
+  /// What looks for attacks.
+  pub filter: Option<(&'a Name, Option<FilterMode>)>,
+  /// What it found, if it wants to see the answer too.
+  pub checked: Option<Box<Checked<'a>>>,
   copies: Vec<&'a Name>,
   /// What to do with the answer, and what the condition had found.
   for_answer: Vec<(&'a Action, Found)>,
@@ -95,6 +102,8 @@ impl<'a> Visit<'a> {
       caching: None,
       credentials: None,
       extra: Extra::default(),
+      filter: None,
+      checked: None,
       snapshot,
       known,
       parts,
@@ -216,6 +225,10 @@ impl<'a> Visit<'a> {
       Action::Token(name) => Box::pin(self.check_token(name)).await?,
       Action::SignIn(name, optional) => {
         return Box::pin(self.check_sign_in(name, *optional)).await;
+      }
+      Action::Bots(name) => return self.look_at_visitor(name),
+      Action::Filter(choice) => {
+        self.filter = choice.as_ref().map(|(name, mode)| (name, *mode));
       }
       Action::Credentials(name) => self.credentials = Some(name),
       Action::Password(password) => Box::pin(self.ask_password(password)).await?,

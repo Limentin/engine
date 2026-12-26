@@ -1,8 +1,11 @@
 //! What each client, or whatever a config tells apart, has done and may still do.
 
+pub mod caps;
 mod counter;
 mod keys;
 mod limiter;
+mod places;
 
 pub use counter::Counters;
 pub use limiter::{Limiters, Pass, Refused, Speed};
+pub use places::Places;

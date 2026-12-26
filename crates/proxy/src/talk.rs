@@ -15,12 +15,12 @@ use limentin_limits::{Pass, Refused, Speed};
 use limentin_stream::Hello;
 use limentin_upstream::{Ask, NoServer, Pool, Taken};
 
-use crate::caps::{Full, Inside};
 use crate::facts::{look_up, milliseconds};
 use crate::forward::TlsFacts;
 use crate::gateway::Gateway;
 use crate::record::talk_is_over;
 use crate::snapshot::Snapshot;
+use limentin_limits::caps::{Full, Inside};
 
 static DRY_RUNS: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
 

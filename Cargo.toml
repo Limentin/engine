@@ -39,6 +39,8 @@ lru = { version = "0.19", default-features = false }
 mime_guess = "2"
 instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
 hmac = "0.13"
+# With its defaults it would fetch schemas from the network.
+jsonschema = { version = "0.67", default-features = false, features = ["idna"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 md-5 = "0.11"
@@ -51,6 +53,7 @@ quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
 rustix = { version = "1", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha-crypt = "0.6"
 sha2 = "0.11"
@@ -60,10 +63,15 @@ tokio-io-timeout = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 toml = "1"
 toml_edit = "0.25"
+# Only to hear what `zentinel-modsec` thinks of a rule.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 # `component-model` is the interface of plugins, `cranelift` compiles them when the config loads.
 wasmtime = { version = "52", default-features = false, features = ["async", "component-model", "cranelift", "parallel-compilation", "runtime", "std"] }
 wasmtime-wasi = { version = "52", default-features = false, features = ["p2"] }
 x509-parser = "0.18"
+# Before 1.0 every version may decide differently. `bench/attack-filter` measures it, so it is
+# measured again before a new one comes in.
+zentinel-modsec = "=0.20.0"
 
 limentin-access = { path = "crates/access" }
 limentin-acme = { path = "crates/acme" }
@@ -87,6 +95,7 @@ limentin-rules = { path = "crates/rules" }
 limentin-stream = { path = "crates/stream" }
 limentin-tls = { path = "crates/tls" }
 limentin-upstream = { path = "crates/upstream" }
+limentin-waf = { path = "crates/waf" }
 limentin-webrtc = { path = "crates/webrtc" }
 
 # A gateway reads bytes sent by strangers: none of them may end a thread. Every crate takes these

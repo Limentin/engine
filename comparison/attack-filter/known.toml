@@ -1,0 +1,63 @@
+# The tests whose result differs through the gateway, and why.
+
+[[known]]
+reason = """
+Need the settings of a plugin that the project loads for its own tests, for one path only."""
+tests = [
+  "901600-1", "901600-2", "901610-1", "901610-2", "901620-1", "901630-1", "901630-2", "901640-1",
+  "901650-1", "901660-1",
+]
+
+[[known]]
+reason = """
+The gateway refuses the request before a rule sees it: CONNECT and the target `*`, versions of HTTP \
+that don't exist or don't look like this, no valid host, a carriage return inside a header, a path \
+that climbs above the root."""
+tests = [
+  "920100-3", "920100-4", "920100-6", "920180-4", "920280-1", "920290-2", "920290-4", "920300-2",
+  "920300-3", "920430-4", "920430-5", "920430-8", "920430-11", "921140-1", "930110-7",
+]
+
+[[known]]
+reason = """
+Written for Apache, which refuses a colon in a path and a fragment and joins two headers. NGINX \
+differs from it too: the test suite has a list for that. RFC 9112 lets a server cut the fragment off, \
+and the backend never gets it."""
+tests = ["920100-8", "920610-2", "920620-1"]
+
+[[known]]
+reason = """
+`GET http://localhost` without a path: the gateway has read the target already and makes it `/`, as \
+RFC 9112 wants, so nothing is left to complain about."""
+tests = ["920100-16"]
+
+[[known]]
+reason = """
+Parts of a form with broken headers. The engine can't read such a body, and the gateway's own rule \
+200002 refuses it, which this config turns off."""
+tests = ["922130-1", "922130-2", "922130-4", "922130-7"]
+
+[[known]]
+reason = """
+Names of elements and attributes in XML. The rules see the raw body too, so names of dangerous Java \
+classes count there as well. ModSecurity 3 with NGINX has the same 30 differences, says the suite's \
+nginx-overrides.yaml."""
+tests = [
+  "944100-11", "944100-12", "944100-15", "944100-16", "944110-11", "944110-12", "944110-15",
+  "944110-16", "944120-6", "944120-7", "944120-23", "944120-24", "944120-40", "944120-41",
+  "944120-57", "944120-58", "944120-74", "944120-75", "944120-91", "944120-92", "944120-108",
+  "944120-109", "944120-125", "944120-126", "944210-6", "944210-7", "944210-23", "944210-24",
+  "944210-40", "944210-41",
+]
+
+[[known]]
+reason = """
+Rules that only write a summary to ModSecurity's log. The filter has a log of its own, with the score \
+in each line."""
+tests = ["980170-1", "980170-2"]
+
+[[known]]
+reason = """
+The limit for one file, `max_file_size`. The rule runs before the engine has decided how to read the \
+body. The limits `combined_file_sizes` and `body_kb` work."""
+tests = ["920400-1"]

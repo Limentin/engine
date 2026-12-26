@@ -13,8 +13,10 @@ mod check_stream;
 mod check_webrtc;
 mod file;
 mod file_access;
+mod file_filter;
 mod file_rule;
 mod files;
+mod filter;
 mod observe;
 mod plugin;
 mod rule;
@@ -37,6 +39,10 @@ pub use access::{
 pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
 pub use files::Files;
+pub use filter::{
+  AnswerCheck, Api, Attacks, Bots, Challenge, Exception, Filter, FilterField, FilterMode, KnownBot,
+  Longer, RuleChoice,
+};
 pub use limentin_expression::{Condition, Field, Moment, Network, Template};
 pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
@@ -105,6 +111,8 @@ pub struct Config {
   pub sign_ins: Vec<SignIn>,
   pub api_keys: Vec<ApiKeys>,
   pub credentials: Vec<Credentials>,
+  pub filters: Vec<Filter>,
+  pub bots: Vec<Bots>,
   pub access_logs: Vec<AccessLog>,
   /// Where Prometheus finds the metrics.
   pub metrics: Option<SocketAddr>,
