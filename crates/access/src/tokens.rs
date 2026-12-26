@@ -31,6 +31,10 @@ pub struct Good {
 }
 
 impl TokenCheck {
+  pub(crate) fn seen(&self) -> &Seen {
+    &self.seen
+  }
+
   /// # Errors
   /// When a file of keys can't be used.
   pub fn new(config: Tokens, web: AnyWeb, before: Option<&Self>) -> Result<Self, String> {

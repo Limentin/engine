@@ -11,7 +11,8 @@ use limentin_calls::label;
 use limentin_config::Field;
 use limentin_expression::Facts;
 use limentin_upstream::{Dial, Taken};
-use limentin_webrtc::{End, Host, Report};
+use limentin_webrtc::{CallNews, End, Host, Report};
+use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 
 use crate::facts::{look_up, milliseconds};
@@ -19,9 +20,10 @@ use crate::gateway::Gateway;
 use crate::snapshot::Snapshot;
 
 /// How a call began, for the end of it.
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Start {
-  pub virtual_server: Option<Name>,
+  pub virtual_server: Option<String>,
+  pub pool: String,
   pub route: Option<String>,
   pub request_id: String,
   pub client: IpAddr,
@@ -31,13 +33,38 @@ pub struct Start {
 /// Whoever is responsible for a call while it lasts.
 pub struct Keeper {
   pub gateway: Weak<Gateway>,
-  /// Its place on the server, which can't leave before.
-  pub _taken: Arc<Taken>,
+  /// Its place on the server, which can't leave before. Of a call that began on another gateway,
+  /// that one has it.
+  pub _taken: Option<Arc<Taken>>,
   pub dial: Dial,
   pub start: Start,
 }
 
+impl Snapshot {
+  /// Hears from another gateway about a call at one of the addresses for them.
+  pub fn hear_call(&self, door: &Name, news: CallNews) {
+    let Some(door) = self.doors.get(door) else {
+      return;
+    };
+    door.calls.hear(news, |about| {
+      let start: Start = serde_json::from_str(about).ok()?;
+      let pool = Name::try_from(start.pool.as_str()).ok()?;
+      let dial = self.pools.get(&pool)?.dial().clone();
+      Some(Box::new(Keeper {
+        gateway: self.gateway.get().cloned().unwrap_or_default(),
+        _taken: None,
+        dial,
+        start,
+      }))
+    });
+  }
+}
+
 impl Host for Keeper {
+  fn about(&self) -> String {
+    serde_json::to_string(&self.start).unwrap_or_default()
+  }
+
   fn dial(&self, server: SocketAddr, client: SocketAddr) -> io::Result<UdpSocket> {
     self.dial.open_udp(server, Some(client))
   }
@@ -54,7 +81,9 @@ impl Host for Keeper {
         report,
         snapshot: &snapshot,
       };
-      logs.write(&over, self.start.virtual_server.as_ref());
+      let server = self.start.virtual_server.as_deref();
+      let server = server.and_then(|name| Name::try_from(name).ok());
+      logs.write(&over, server.as_ref());
     }
   }
 }
@@ -87,7 +116,7 @@ impl Facts for Over<'_> {
     let number = |number: u64| Cow::Owned(number.to_string());
     let time = |time: Duration| Cow::Owned(milliseconds(time));
     Some(match field {
-      Field::VirtualServer => Cow::Borrowed(start.virtual_server.as_ref()?.as_str()),
+      Field::VirtualServer => Cow::Borrowed(start.virtual_server.as_deref()?),
       Field::Route => Cow::Borrowed(start.route.as_deref()?),
       Field::Protocol => Cow::Borrowed("webrtc"),
       Field::Client => Cow::Owned(start.client.to_string()),

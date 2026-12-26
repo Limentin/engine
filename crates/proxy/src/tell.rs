@@ -17,6 +17,7 @@ use limentin_http::{Body, full};
 use limentin_observe::{Page, export};
 use limentin_plugin_host::Numbers;
 use limentin_quic::PeerNumbers;
+use limentin_stream::Sockets;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -46,9 +47,13 @@ impl Drop for Metrics {
 }
 
 impl Metrics {
-  pub async fn open(address: SocketAddr, gateway: Weak<Gateway>) -> Result<Self, String> {
+  pub async fn open(
+    address: SocketAddr,
+    sockets: &Sockets,
+    gateway: Weak<Gateway>,
+  ) -> Result<Self, String> {
     let wrong = |error: std::io::Error| format!("metrics on {address}: {error}");
-    let listener = TcpListener::bind(address).await.map_err(wrong)?;
+    let listener = sockets.metrics(address).await.map_err(wrong)?;
     let local = listener.local_addr().map_err(wrong)?;
     Ok(Self {
       address,
@@ -429,6 +434,22 @@ fn page(gateway: &Gateway) -> String {
   plugins(&mut page, &snapshot);
   caches(&mut page, &snapshot);
   access(&mut page, &snapshot, &status.sign_ins);
+  for (name, is_here) in snapshot
+    .others
+    .get()
+    .map(|all| all.members())
+    .unwrap_or_default()
+  {
+    let labels = [("gateway", name.as_str())];
+    let help = "Whether another gateway of the cluster is here.";
+    page.add(
+      "cluster_member_up",
+      "gauge",
+      help,
+      &labels,
+      f64::from(u8::from(is_here)),
+    );
+  }
   filters(&mut page, &snapshot, &status.filters);
   for (name, refused) in snapshot.limiters.refused() {
     let labels = [("limiter", name.as_str())];

@@ -202,8 +202,12 @@ def many(count: int, start: str) -> collections.Counter:
 
 
 def main() -> None:
+    with tempfile.TemporaryDirectory(prefix="limentin-") as folder:
+        demo(Path(folder))
+
+
+def demo(folder: Path) -> None:
     Server.seen, Server.busy, Server.stopped = [], collections.Counter(), set()
-    folder = Path(tempfile.mkdtemp(prefix="limentin-"))
     (folder / "key").write_text(KEY)
     (folder / "limentin.toml").write_text(CONFIG.format(folder=folder))
     servers = {port: serve(port) for port in (ONE, TWO, OUTSIDE, TOOLS)}

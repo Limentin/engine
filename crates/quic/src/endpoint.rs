@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_lc_rs::hmac;
+use aws_lc_rs::{hkdf, hmac};
 use limentin_config::ServerId;
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::{
@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::connection::Connection;
+use crate::elsewhere::{Ports, Visitors};
 use crate::id::Ids;
 use crate::session::{allow_datagrams, allow_sessions};
 use crate::shared::{SharedSocket, Strangers};
@@ -72,7 +73,8 @@ pub struct Terms {
 
 impl Endpoint {
   /// With the same `secret`, a restarted gateway can tell clients of the old one that their
-  /// connection is gone. Otherwise they find out by waiting. `strangers` gets what isn't QUIC.
+  /// connection is gone. Otherwise they find out by waiting. `strangers` gets what isn't QUIC, and
+  /// `ports` knows about other gateways.
   ///
   /// # Errors
   /// When the socket or the TLS settings can't be used.
@@ -83,16 +85,23 @@ impl Endpoint {
     secret: Option<&[u8]>,
     traces: Traces,
     strangers: Strangers,
+    ports: &Arc<Ports>,
   ) -> io::Result<Self> {
-    let mut config = secret.map_or_else(EndpointConfig::default, |secret| {
-      let secret = hmac::Key::new(hmac::HMAC_SHA256, secret);
+    let mut retries = None;
+    let mut config = secret.map_or_else(EndpointConfig::default, |secret_bytes| {
+      let secret = hmac::Key::new(hmac::HMAC_SHA256, secret_bytes);
       let own = hmac::sign(&secret, b"limentin: resets of QUIC connections");
       let key = hmac::Key::new(hmac::HMAC_SHA256, own.as_ref());
+      // Whoever has the same secret believes what this gateway wrote for a client to bring back.
+      let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"limentin: QUIC");
+      retries = Some(salt.extract(secret_bytes));
       EndpointConfig::new(Arc::new(key))
     });
+    let mut own_ids = None;
     if let Some(id) = server_id {
       let wrong = || io::Error::other("the server_id of QUIC can't be used");
-      let ids = Ids::new(id).ok_or_else(wrong)?;
+      let ids = Ids::new(id, ports.process()).ok_or_else(wrong)?;
+      own_ids = Some(ids.clone());
       config.cid_generator(move || Box::new(ids.clone()));
     }
     // Otherwise some packets would look like those of a call.
@@ -103,10 +112,16 @@ impl Endpoint {
       .transport_config(Arc::clone(&transport))
       .max_incoming(MOST_WAITING)
       .incoming_buffer_size(KEPT_OF_WAITING);
+    if let Some(retries) = retries {
+      template.token_key(Arc::new(retries));
+    }
+    let port = socket.local_addr()?.port();
     let socket = Arc::new(SharedSocket {
       socket: TokioRuntime.wrap_udp_socket(socket)?,
       strangers,
+      visitors: Visitors::new(port, own_ids, Arc::clone(ports)),
     });
+    ports.add(port, &socket);
     let quic = quinn::Endpoint::new_with_abstract_socket(
       config,
       Some(template.clone()),

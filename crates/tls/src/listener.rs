@@ -4,15 +4,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use aws_lc_rs::digest;
 use limentin_base::Name;
 use limentin_config::{self as config, ClientCertificates, Config, Http3, TlsVersion};
 use rustls::client::danger::HandshakeSignatureValid;
-use rustls::crypto::aws_lc_rs::{Ticketer, default_provider};
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{
-  ClientHello, ProducesTickets, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
+  ClientHello, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
   WebPkiClientVerifier,
 };
 use rustls::sign::CertifiedKey;
@@ -23,6 +24,7 @@ use rustls::{
 use crate::backend::{BackendTls, in_bytes};
 use crate::certificate::{Certificate, CertificateStatus, read_chain};
 use crate::counts::Counts;
+use crate::tickets::{Keys, TicketKey, Tickets};
 use crate::{believing_only_post_quantum, provider, read, versions, wrong};
 
 /// Everything that a config says about TLS, with its files read.
@@ -34,6 +36,7 @@ pub struct Tls {
   /// Of the proxies that a forward proxy asks.
   next_proxies: HashMap<Name, Arc<BackendTls>>,
   certificates: Vec<Arc<Certificate>>,
+  ticket_keys: Arc<Keys>,
   /// Every file that was read, with its state at that time.
   files: Vec<(PathBuf, Option<Stamp>)>,
 }
@@ -54,9 +57,7 @@ pub type Stamp = (SystemTime, u64);
 /// demands on clients are the same: who comes back isn't asked for a certificate again.
 #[derive(Clone)]
 struct Sessions {
-  clients: Option<(ClientCertificates, Option<Stamp>, Option<Stamp>)>,
-  /// Encrypts tickets with keys that change every few hours.
-  tickets: Arc<dyn ProducesTickets>,
+  tickets: Arc<Tickets>,
   /// Early data needs sessions that can be used only once: a copy of the same bytes, sent again by
   /// somebody else, doesn't get through.
   once: Arc<dyn StoresServerSessions>,
@@ -72,6 +73,8 @@ impl Tls {
   /// Says which file is wrong.
   pub fn load(config: &Config, before: Option<&Self>) -> Result<Self, String> {
     let files = files(config);
+    let ticket_keys = before.map(|before| Arc::clone(&before.ticket_keys));
+    let ticket_keys = ticket_keys.unwrap_or_default();
     let mut certificates = HashMap::new();
     for certificate in &config.certificates {
       let loaded = Arc::new(Certificate::load(certificate)?);
@@ -85,7 +88,7 @@ impl Tls {
     for listener in &config.listeners {
       let Some(tls) = &listener.tls else { continue };
       let before = before.and_then(|before| before.all.get(&listener.address));
-      let mut loaded = Listener::load(listener, tls, &certificates, before)
+      let mut loaded = Listener::load(listener, tls, &certificates, &ticket_keys, before)
         .map_err(|error| format!("{}: {error}", listener.address))?;
       if for_devices(&listener.address) {
         Arc::make_mut(&mut loaded.config).alpn_protocols = vec![b"mqtt".to_vec()];
@@ -133,6 +136,7 @@ impl Tls {
       backends,
       next_proxies,
       certificates,
+      ticket_keys,
       files: files
         .into_iter()
         .map(|file| (file.clone(), stamp(&file)))
@@ -162,6 +166,17 @@ impl Tls {
     self.next_proxies.get(proxy)
   }
 
+  /// The key of new tickets if other gateways don't know it yet, or all that this one knows.
+  #[must_use]
+  pub fn ticket_keys(&self, everything: bool) -> Vec<TicketKey> {
+    self.ticket_keys.news(everything)
+  }
+
+  /// Another gateway has this key for its tickets.
+  pub fn hear_ticket_key(&self, key: TicketKey) {
+    self.ticket_keys.hear(key);
+  }
+
   /// Whether a file is no longer the one that was read.
   #[must_use]
   pub fn have_new_files(&self) -> bool {
@@ -180,6 +195,26 @@ impl Tls {
       .map(|one| one.status(now))
       .collect()
   }
+}
+
+/// The same on each gateway that asks the same of its clients.
+fn demands(clients: Option<&ClientCertificates>) -> Result<[u8; 32], String> {
+  let mut all = Vec::new();
+  if let Some(clients) = clients {
+    all.extend([
+      1,
+      u8::from(clients.required),
+      u8::from(clients.verify),
+      u8::from(clients.post_quantum_certificates),
+    ]);
+    for file in [Some(&clients.authorities), clients.revoked.as_ref()] {
+      let content = file.map(|file| read(file)).transpose()?.unwrap_or_default();
+      all.extend(digest::digest(&digest::SHA256, &content).as_ref());
+    }
+  }
+  let digest = digest::digest(&digest::SHA256, &all);
+  let digest = digest.as_ref().try_into();
+  digest.map_err(|_| "SHA-256 doesn't have 32 bytes".to_owned())
 }
 
 fn files(config: &Config) -> Vec<PathBuf> {
@@ -218,6 +253,7 @@ impl Listener {
     listener: &config::Listener,
     tls: &config::Tls,
     certificates: &HashMap<Name, Arc<Certificate>>,
+    ticket_keys: &Arc<Keys>,
     before: Option<&Arc<Self>>,
   ) -> Result<Self, String> {
     let chooser = Arc::new(Chooser(
@@ -245,21 +281,19 @@ impl Listener {
       vec![b"http/1.1".to_vec()]
     };
 
-    let clients = tls.client_certificates.clone().map(|clients| {
-      let authorities = stamp(&clients.authorities);
-      let revoked = clients.revoked.as_ref().and_then(stamp);
-      (clients, authorities, revoked)
-    });
-    let same = |sessions: &&Sessions| sessions.clients == clients;
+    let demands = demands(tls.client_certificates.as_ref())?;
+    let same = |sessions: &&Sessions| sessions.tickets.demands == demands;
     let sessions = match before.map(|before| &before.sessions).filter(same) {
       Some(sessions) => sessions.clone(),
       None => Sessions {
-        clients,
-        tickets: Ticketer::new().map_err(|error| error.to_string())?,
+        tickets: Arc::new(Tickets {
+          keys: Arc::clone(ticket_keys),
+          demands,
+        }),
         once: ServerSessionMemoryCache::new(EARLY_SESSIONS),
       },
     };
-    config.ticketer = Arc::clone(&sessions.tickets);
+    config.ticketer = Arc::clone(&sessions.tickets) as Arc<_>;
     let http3 = if listener.http3 == Http3::Off {
       None
     } else {
@@ -270,7 +304,7 @@ impl Listener {
         // QUIC has its own limit, so here it is this or nothing (RFC 9001, section 4.6.1).
         config.max_early_data_size = u32::MAX;
       } else {
-        config.ticketer = Arc::clone(&sessions.tickets);
+        config.ticketer = Arc::clone(&sessions.tickets) as Arc<_>;
       }
       Some(Arc::new(config))
     };
@@ -288,7 +322,7 @@ impl Listener {
   /// Whether both let in the same clients. If not, whoever came in by one has to ask again.
   #[must_use]
   pub fn has_demands_of(&self, other: &Self) -> bool {
-    self.sessions.clients == other.sessions.clients
+    self.sessions.tickets.demands == other.sessions.tickets.demands
   }
 
   /// The certificates that a client may have got who asked for `host`.
@@ -575,8 +609,9 @@ mod tests {
         .expect("one")
         .covers("new.com")
     );
-    let tickets = |all: &Tls| Arc::clone(&only(all).config.ticketer);
-    assert!(Arc::ptr_eq(&tickets(&first), &tickets(&second)));
+    let ticket = only(&first).config.ticketer.encrypt(b"session");
+    let ticket = ticket.expect("a ticket");
+    assert!(only(&second).config.ticketer.decrypt(&ticket).is_some());
   }
 
   #[test]
@@ -588,8 +623,10 @@ mod tests {
       files.0.display()
     );
     let second = Tls::load(&config(&files, &clients), Some(&first)).expect("listeners");
-    let tickets = |all: &Tls| Arc::clone(&only(all).config.ticketer);
-    assert!(!Arc::ptr_eq(&tickets(&first), &tickets(&second)));
+    let ticket = only(&first).config.ticketer.encrypt(b"session");
+    let ticket = ticket.expect("a ticket");
+    assert!(only(&first).config.ticketer.decrypt(&ticket).is_some());
+    assert!(only(&second).config.ticketer.decrypt(&ticket).is_none());
   }
 
   #[test]

@@ -1,27 +1,31 @@
 //! The command line. Wiring only: behaviour belongs to the crates.
 
 use std::io::{self, Write};
+use std::os::unix::net::UnixDatagram;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Method;
 use limentin_access::{new_api_key, read_secret, sign_link};
-use limentin_admin::{Admin, call, open};
+use limentin_admin::{Admin, call, open, open_after};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
 use limentin_config::Config;
 use serde_json::{Map, Value, json};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::time::sleep;
 
 /// Every request takes and returns a few dozen small pieces of memory.
 #[global_allocator]
 static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+const SAY_SO: Duration = Duration::from_millis(100);
+
 const USAGE: &str = "\
-usage: limentin run <config.toml>
-       limentin check <config.toml>
+usage: limentin run <config.toml> [--name <gateway>] [--take-over]
+       limentin check <config.toml> [--name <gateway>]
        limentin --version
 
 certificates of your own, for backends, clients and tests:
@@ -36,6 +40,7 @@ keys and links, for the rules api_key and signed_link:
 with a running gateway, by the socket that its config names under [admin]:
        limentin status <socket>
        limentin reload <socket>
+       limentin upgrade <socket>
        limentin server <socket> <pool> <address> enabled|drain|offline
        limentin table <socket> <table> [<key> <value>|<key> --remove]
        limentin purge <socket> <cache> <address>|<beginning>*|--tag <tag>|--all
@@ -44,6 +49,7 @@ with a running gateway, by the socket that its config names under [admin]:
        limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
        limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
        limentin history <socket>
+       limentin changes <socket>
        limentin return <socket> <number>
        limentin save <socket>";
 
@@ -52,8 +58,9 @@ fn main() -> ExitCode {
   let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
   let done = match arguments.as_slice() {
     ["--version"] => say(&format!("limentin {}", env!("CARGO_PKG_VERSION"))),
-    ["check", path] => read(path).and_then(|_| say("the config is good")),
-    ["run", path] => run(Path::new(path)),
+    ["check", path] => check(path, &own_name()),
+    ["check", path, "--name", name] => check(path, name),
+    ["run", path, options @ ..] => run(Path::new(path), options),
     ["authority", "create", folder] => create(Path::new(folder), Kind::PostQuantum),
     ["authority", "create", folder, "--classic"] => create(Path::new(folder), Kind::Classic),
     ["authority", "sign", folder, name, hosts @ ..] if !hosts.is_empty() => {
@@ -72,8 +79,10 @@ fn main() -> ExitCode {
     ["found", socket, filter] => ask(socket, Method::GET, &format!("/filters/{filter}"), ""),
     ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
     ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
+    ["upgrade", socket] => ask(socket, Method::POST, "/upgrade", ""),
     ["save", socket] => ask(socket, Method::POST, "/config/save", ""),
     ["history", socket] => ask(socket, Method::GET, "/history", ""),
+    ["changes", socket] => ask(socket, Method::GET, "/changes", ""),
     ["return", socket, number] => ask(socket, Method::POST, &format!("/history/{number}"), ""),
     [
       "server",
@@ -182,9 +191,17 @@ fn say(text: &str) -> Result<(), String> {
   writeln!(io::stdout(), "{text}").map_err(|error| error.to_string())
 }
 
-fn read(path: &str) -> Result<Config, String> {
+/// Who this gateway is among several, if nobody says it: the name of the computer, or of the pod.
+fn own_name() -> String {
+  let name = nix::unistd::gethostname().unwrap_or_default();
+  let name = name.to_string_lossy();
+  name.split('.').next().unwrap_or_default().to_owned()
+}
+
+fn check(path: &str, name: &str) -> Result<(), String> {
   let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-  Config::parse(&text).map_err(|error| format!("{path}: {error}"))
+  Config::parse_for(&text, name).map_err(|error| format!("{path}: {error}"))?;
+  say("the config is good")
 }
 
 fn runtime() -> Result<Runtime, String> {
@@ -196,22 +213,56 @@ fn ask(socket: &str, method: Method, path: &str, body: &str) -> Result<(), Strin
   say(&answer)
 }
 
-fn run(file: &Path) -> Result<(), String> {
+/// Tells systemd, if it runs this program with `Type=notify`.
+fn notify(text: &str) {
+  if let Some(place) = std::env::var_os("NOTIFY_SOCKET") {
+    let told = UnixDatagram::unbound().and_then(|socket| socket.send_to(text.as_bytes(), place));
+    if let Err(error) = told {
+      log(&format!("systemd was not told: {error}"));
+    }
+  }
+}
+
+fn run(file: &Path, options: &[&str]) -> Result<(), String> {
+  let (name, takes_over) = match options {
+    [] => (own_name(), false),
+    ["--take-over"] => (own_name(), true),
+    ["--name", name] => ((*name).to_owned(), false),
+    ["--name", name, "--take-over"] => ((*name).to_owned(), true),
+    _ => return Err(USAGE.to_owned()),
+  };
   let runtime = runtime()?;
   let served = runtime.block_on(async {
     let of = |kind| signal(kind).map_err(|error| error.to_string());
     let mut terminate = of(SignalKind::terminate())?;
     let mut interrupt = of(SignalKind::interrupt())?;
     let mut hang_up = of(SignalKind::hangup())?;
-    let admin = Admin::start(file.to_owned()).await?;
+    let file = file.to_owned();
+    let admin = match takes_over {
+      true => Admin::take_over(file, &name).await?,
+      false => Admin::start(file, &name).await?,
+    };
     let api = match admin.admin_socket() {
+      Some(socket) if takes_over => Some(open_after(admin.clone(), &socket).await?),
       Some(socket) => Some(open(admin.clone(), &socket).await?),
       None => None,
     };
+    notify("READY=1");
     loop {
       tokio::select! {
         _ = terminate.recv() => break,
         _ = interrupt.recv() => break,
+        id = admin.succeeded() => {
+          notify(&format!("MAINPID={id}"));
+          log(&format!("process {id} has taken over, open requests may finish"));
+          // Whoever asked for it gets the answer.
+          sleep(SAY_SO).await;
+          if let Some(api) = api {
+            api.leave();
+          }
+          admin.stop().await;
+          return Ok(());
+        }
         _ = hang_up.recv() => if let Err(refused) = admin.reload().await {
           log(&format!("the config stays as it is: {refused}"));
         },
@@ -219,7 +270,7 @@ fn run(file: &Path) -> Result<(), String> {
     }
     log("stopping, open requests may finish");
     drop(api);
-    admin.gateway().stop().await;
+    admin.stop().await;
     Ok(())
   });
   // Whatever is still open after the time limit is cut.

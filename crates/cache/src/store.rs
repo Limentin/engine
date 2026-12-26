@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderName, StatusCode, header};
 use lru::LruCache;
+use serde::{Deserialize, Serialize};
 
 use crate::freshness::Freshness;
 use crate::kept::Kept;
@@ -66,7 +67,7 @@ pub struct Stored {
 }
 
 /// What to throw away.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Purge {
   All,
   /// With its query, in all variants.

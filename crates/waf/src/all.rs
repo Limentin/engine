@@ -61,16 +61,23 @@ pub struct Waf {
 }
 
 impl Waf {
-  /// Reads files, and takes a moment for each filter that is new.
+  /// Reads files, and takes a moment for each filter that is new. `shared` is the key of gateways
+  /// that work together, so that a riddle solved for one is solved for all.
   ///
   /// # Errors
   /// When a file or a rule can't be used.
-  pub fn load(config: &Config, before: Option<&Self>) -> Result<Self, String> {
+  pub fn load(
+    config: &Config,
+    before: Option<&Self>,
+    shared: Option<[u8; 32]>,
+  ) -> Result<Self, String> {
     let mut key = [0; 32];
-    match before {
-      Some(before) => key = before.key,
-      None => getrandom::fill(&mut key).map_err(|error| error.to_string())?,
+    match (shared, before) {
+      (Some(shared), _) => key = shared,
+      (None, Some(before)) => key = before.key,
+      (None, None) => getrandom::fill(&mut key).map_err(|error| error.to_string())?,
     }
+    let bots_before = before.filter(|before| before.key == key);
     let mut all = Self {
       filters: HashMap::new(),
       bots: HashMap::new(),
@@ -89,7 +96,7 @@ impl Waf {
       all.filters.insert(one.name.clone(), part);
     }
     for one in &config.bots {
-      let known = before.and_then(|before| before.bots.get(&one.name));
+      let known = bots_before.and_then(|before| before.bots.get(&one.name));
       let files = one.known.iter().flat_map(|bot| &bot.files);
       let part = Part::load(
         known,

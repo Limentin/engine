@@ -44,14 +44,15 @@ jsonschema = { version = "0.67", default-features = false, features = ["idna"] }
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 md-5 = "0.11"
-nix = { version = "0.32", features = ["net", "socket"] }
+nix = { version = "0.32", features = ["hostname", "net", "socket"] }
 quinn = { version = "0.11", default-features = false, features = ["qlog", "runtime-tokio", "rustls-aws-lc-rs"] }
 # Only this feature says which key exchange a connection has. `quinn` has it too, but there it also
 # brings a second library for cryptography.
 quinn-proto = { version = "0.11", default-features = false, features = ["__rustls-post-quantum-test"] }
 quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
-rustix = { version = "1", features = ["net"] }
+pnet_datalink = "0.35"
+rustix = { version = "1", features = ["fs", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -81,6 +82,8 @@ limentin-authority = { path = "crates/authority" }
 limentin-base = { path = "crates/base" }
 limentin-cache = { path = "crates/cache" }
 limentin-calls = { path = "crates/calls" }
+limentin-address = { path = "crates/address" }
+limentin-cluster = { path = "crates/cluster" }
 limentin-client = { path = "crates/client" }
 limentin-config-file = { path = "crates/config-file" }
 limentin-config = { path = "crates/config" }
@@ -98,6 +101,7 @@ limentin-proxy = { path = "crates/proxy" }
 limentin-quic = { path = "crates/quic" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
+limentin-share = { path = "crates/share" }
 limentin-stream = { path = "crates/stream" }
 limentin-streams = { path = "crates/streams" }
 limentin-tls = { path = "crates/tls" }

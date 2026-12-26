@@ -35,6 +35,20 @@ allowed_internal_dependencies = []
 allowed_external_dependencies = ["serde", "toml"]
 
 [[packages]]
+name = "limentin-address"
+path = "crates/address"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["pnet_datalink", "rustix"]
+
+[[packages]]
+name = "limentin-cluster"
+path = "crates/cluster"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["aws-lc-rs", "bytes", "http", "rustls", "serde", "serde_json", "tokio", "tokio-rustls"]
+
+[[packages]]
 name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
@@ -46,7 +60,7 @@ name = "limentin-tls"
 path = "crates/tls"
 layer = "foundation"
 allowed_internal_dependencies = ["limentin-base", "limentin-config"]
-allowed_external_dependencies = ["rcgen", "rustls", "rustls-native-certs", "x509-parser"]
+allowed_external_dependencies = ["aws-lc-rs", "rcgen", "rustls", "rustls-native-certs", "x509-parser"]
 
 [[packages]]
 name = "limentin-request"
@@ -169,7 +183,7 @@ name = "limentin-webrtc"
 path = "crates/webrtc"
 layer = "part"
 allowed_internal_dependencies = []
-allowed_external_dependencies = ["aws-lc-rs", "base64", "bytes", "md-5", "serde_json", "tokio"]
+allowed_external_dependencies = ["aws-lc-rs", "base64", "bytes", "md-5", "serde", "serde_json", "tokio"]
 
 [[packages]]
 name = "limentin-quic"
@@ -218,6 +232,7 @@ allowed_external_dependencies = [
   "getrandom",
   "hmac",
   "http",
+  "serde",
   "serde_json",
   "sha-crypt",
   "sha2",
@@ -379,6 +394,7 @@ allowed_internal_dependencies = [
   "limentin-cache",
   "limentin-calls",
   "limentin-client",
+  "limentin-cluster",
   "limentin-config",
   "limentin-devices",
   "limentin-expression",
@@ -425,12 +441,33 @@ allowed_external_dependencies = [
 ]
 
 [[packages]]
+name = "limentin-share"
+path = "crates/share"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-access",
+  "limentin-address",
+  "limentin-base",
+  "limentin-cluster",
+  "limentin-config",
+  "limentin-models",
+  "limentin-proxy",
+  "limentin-rules",
+  "limentin-tls",
+  "limentin-upstream",
+]
+allowed_external_dependencies = ["bytes", "rustix", "serde", "serde_json", "tokio"]
+
+[[packages]]
 name = "limentin-admin"
 path = "crates/admin"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-proxy"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-proxy", "limentin-share"]
 allowed_external_dependencies = [
+  "aws-lc-rs",
+  "base64",
   "bytes",
+  "fastrand",
   "http",
   "http-body-util",
   "hyper",
@@ -452,4 +489,4 @@ allowed_internal_dependencies = [
   "limentin-base",
   "limentin-config",
 ]
-allowed_external_dependencies = ["http", "mimalloc", "serde_json", "tokio"]
+allowed_external_dependencies = ["http", "mimalloc", "nix", "serde_json", "tokio"]

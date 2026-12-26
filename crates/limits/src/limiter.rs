@@ -8,7 +8,7 @@ use limentin_base::{Name, QuietLog};
 use limentin_config::{Limiter, Rate, Template};
 use limentin_expression::{Facts, Found};
 
-use crate::keys::Keys;
+use crate::keys::{Keys, Unsaid};
 
 /// The limiters of a config, each with what its keys have used.
 #[derive(Default)]
@@ -18,6 +18,7 @@ struct One {
   settings: Limiter,
   keys: Keys<Used>,
   refused: AtomicU64,
+  unsaid: Unsaid,
 }
 
 struct Used {
@@ -26,6 +27,8 @@ struct Used {
   active: usize,
   /// The same for the bytes of answers.
   bytes_empty_at: Instant,
+  /// Requests that the other gateways don't know of yet.
+  unsaid: u32,
 }
 
 /// Why a request can't pass.
@@ -68,6 +71,7 @@ impl Limiters {
             settings: settings.clone(),
             keys: Keys::new(settings.entries),
             refused: AtomicU64::new(0),
+            unsaid: Unsaid::default(),
           })
         },
         Arc::clone,
@@ -89,6 +93,35 @@ impl Limiters {
     self.0.iter().map(move |(name, one)| (name, count(one)))
   }
 
+  /// From now on, it remembers what `news` has to say.
+  pub fn share(&self) {
+    self.0.values().for_each(|one| one.unsaid.start());
+  }
+
+  /// What passed since the last time, for the other gateways: limiter, key and count.
+  #[must_use]
+  pub fn news(&self) -> Vec<(Name, String, u32)> {
+    let mut news = Vec::new();
+    for (name, one) in &self.0 {
+      for key in one.unsaid.take() {
+        let count = one
+          .keys
+          .change(&key, |used| std::mem::take(&mut used.unsaid));
+        let count = count.filter(|count| *count > 0);
+        news.extend(count.map(|count| (name.clone(), key, count)));
+      }
+    }
+    news
+  }
+
+  /// Another gateway let so many requests pass.
+  pub fn hear(&self, name: &Name, key: &str, count: u32, now: Instant) {
+    let one = self.0.get(name);
+    if let Some((one, rate)) = one.and_then(|one| Some((one, one.settings.rate?))) {
+      one.with(key, now, |used| used.took(rate, count, now));
+    }
+  }
+
   /// Lets a request pass, or not. `None` when there is nothing to limit. Even with a refusal in a
   /// dry run, the pass has to be kept until the answer is through.
   #[must_use]
@@ -102,6 +135,7 @@ impl Limiters {
       }
       if let Some(rate) = settings.rate {
         used.take(rate, now).map_err(Some)?;
+        one.unsaid.count(key, &mut used.unsaid);
       }
       used.active += 1;
       Ok(())
@@ -130,6 +164,7 @@ impl One {
       empty_at: now,
       active: 0,
       bytes_empty_at: now,
+      unsaid: 0,
     };
     let may_go = |used: &Used, _| used.active == 0 && used.empty_at <= now;
     self.keys.with(key, now, new, may_go, work)
@@ -148,6 +183,18 @@ impl Used {
     }
     self.empty_at = now + ahead;
     Ok(())
+  }
+
+  /// Requests that passed elsewhere can't be refused any more, but nobody waits longer for them than
+  /// until everything is used up.
+  fn took(&mut self, rate: Rate, count: u32, now: Instant) {
+    let each = rate.per / rate.requests.max(1);
+    let most = each * rate.requests.saturating_add(rate.burst);
+    let ahead = self.empty_at.saturating_duration_since(now);
+    let more = each.checked_mul(count).unwrap_or(most);
+    self.empty_at = self
+      .empty_at
+      .max(now + ahead.saturating_add(more).min(most));
   }
 }
 
@@ -309,5 +356,36 @@ mod tests {
     let sent = |pass: &Pass| pass.speed().expect("a speed").sent(500, now);
     assert_eq!(sent(&one), Duration::from_millis(500));
     assert_eq!(sent(&other), Duration::from_secs(1));
+  }
+
+  #[test]
+  fn two_gateways_limit_together() {
+    let limit = |one: &mut Limiter| {
+      one.rate = Some(Rate {
+        requests: 10,
+        per: Duration::from_secs(1),
+        burst: 0,
+      });
+    };
+    let ((one, name), (other, _)) = (limiters(limit), limiters(limit));
+    one.share();
+    let now = Instant::now();
+    let come = |to: &Limiters, count: u32, now| {
+      let enter = |_: &u32| {
+        let entered = to.enter(&name, "a", now);
+        entered.is_some_and(|(result, _)| result.is_ok())
+      };
+      (0..count).filter(enter).count()
+    };
+    assert_eq!(come(&one, 7, now), 7);
+    let news = one.news();
+    assert_eq!(news, [(name.clone(), "a".to_owned(), 7)]);
+    other.hear(&name, "a", 7, now);
+    assert_eq!(come(&other, 10, now), 3);
+    // However much passed elsewhere, nobody waits longer than for the usual time.
+    other.hear(&name, "a", 1000, now);
+    assert_eq!(come(&other, 10, now), 0);
+    assert_eq!(come(&other, 20, now + Duration::from_secs(1)), 10);
+    assert!(one.news().is_empty() && other.news().is_empty());
   }
 }

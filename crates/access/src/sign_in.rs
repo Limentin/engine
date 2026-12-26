@@ -95,9 +95,16 @@ fn now() -> u64 {
 }
 
 impl SignIn {
+  /// `seal` is the key that several gateways have in common.
+  ///
   /// # Errors
   /// When the secret can't be read, or the system has no random numbers.
-  pub fn new(config: Config, web: AnyWeb, before: Option<&Self>) -> Result<Self, String> {
+  pub fn new(
+    config: Config,
+    web: AnyWeb,
+    seal: Option<[u8; 32]>,
+    before: Option<&Self>,
+  ) -> Result<Self, String> {
     let secret = config.client_secret_file.as_ref();
     // Nobody has to sign in again because of another option.
     let is_same = |before: &&Self| {
@@ -106,9 +113,11 @@ impl SignIn {
     let before = before.filter(is_same);
     let mut key = [0; 32];
     getrandom::fill(&mut key).map_err(|error| error.to_string())?;
+    let is_random = seal.is_none();
+    let key = seal.unwrap_or(key);
     let seal = match before {
-      Some(before) => Arc::clone(&before.seal),
-      None => Arc::new(RandomizedNonceKey::new(&AES_256_GCM, &key).map_err(|_| "no key")?),
+      Some(before) if is_random => Arc::clone(&before.seal),
+      _ => Arc::new(RandomizedNonceKey::new(&AES_256_GCM, &key).map_err(|_| "no key")?),
     };
     Ok(Self {
       secret: secret.map(|file| read_secret(file)).transpose()?,
@@ -398,15 +407,35 @@ impl SignIn {
   /// Who has this session, if it is still good. Asks the provider from time to time whether they
   /// may still come in.
   pub async fn who(&self, id: &str) -> Option<Who> {
+    self.who_has(&hash(id)).await
+  }
+
+  /// The hash of a session, if the provider has to be asked about it. Only one of several gateways
+  /// may do that, because a token for it is often good only once.
+  #[must_use]
+  pub fn due(&self, id: &str) -> Option<String> {
     let key = hash(id);
-    let session = self.sessions.find(&key)?;
+    self.sessions.is_due(&key).then_some(key)
+  }
+
+  #[must_use]
+  pub fn sessions(&self) -> &Sessions {
+    &self.sessions
+  }
+
+  /// The same for the hash of a session.
+  pub async fn who_has(&self, key: &str) -> Option<Who> {
+    let session = self.sessions.find(key)?;
     if !session.is_due() {
       return session.who(&self.config.user);
     }
     let _one = session.renewing.lock().await;
-    if session.is_due() && !self.renew(&session).await {
-      self.sessions.remove(&key);
-      return None;
+    if session.is_due() {
+      if !self.renew(&session).await {
+        self.sessions.remove(key);
+        return None;
+      }
+      self.sessions.is_new(key);
     }
     session.who(&self.config.user)
   }
@@ -605,7 +634,7 @@ mod tests {
       passes_token: false,
     };
     change(&mut config);
-    let sign_in = SignIn::new(config, Arc::<Pretend>::clone(&web), None).expect("a sign-in");
+    let sign_in = SignIn::new(config, Arc::<Pretend>::clone(&web), None, None).expect("a sign-in");
     World {
       sign_in,
       web,

@@ -1,21 +1,21 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_cache::{CacheStatus, Purge};
+use limentin_cache::CacheStatus;
 use limentin_calls::{Gate, Source, WebRtcStatus};
 use limentin_config::{
   Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
 };
 use limentin_devices::MqttStatus;
 use limentin_models::{AiStatus, McpStatus};
-use limentin_quic::Endpoint;
-use limentin_stream::{open_quic, open_tcp, open_udp};
+use limentin_quic::{Endpoint, Ports};
+use limentin_stream::{Place, Purpose, Sockets};
 use limentin_tunnels::ForwardProxyStatus;
 use limentin_upstream::PoolStatus;
 use limentin_waf::Suggestion;
@@ -26,6 +26,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
+use crate::api::Api;
 use crate::explain::{Question, explain};
 use crate::listen::Running;
 use crate::quic;
@@ -50,6 +51,12 @@ pub struct Gateway {
   pub(crate) challenges: Challenges,
   pub(crate) quic: quic::Counts,
   quic_traces: limentin_quic::Traces,
+  pub(crate) sockets: Sockets,
+  pub(crate) api: OnceLock<Arc<dyn Api>>,
+  is_leaving: AtomicBool,
+  pub(crate) quic_ports: Arc<Ports>,
+  /// Names this process in the ids of connections.
+  pub(crate) run: [u8; 8],
   /// How each address tells its clients about HTTP/3.
   alt_svc: RwLock<HashMap<SocketAddr, HeaderValue>>,
 }
@@ -63,6 +70,28 @@ struct Addresses {
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
   metrics: Option<Metrics>,
+}
+
+/// What the process before leaves to the one that replaces it.
+#[derive(Default)]
+pub struct Before {
+  pub sockets: Sockets,
+  pub run: Option<[u8; 8]>,
+}
+
+impl Addresses {
+  fn has(&self, (purpose, address): Place) -> bool {
+    match purpose {
+      Purpose::Tcp => self.open.contains_key(&address),
+      Purpose::Udp => self.open_udp.contains_key(&address),
+      Purpose::Quic => self.open_quic.contains_key(&address),
+      Purpose::Calls => self.open_webrtc.contains_key(&address),
+      Purpose::Metrics => {
+        let open = self.metrics.as_ref();
+        open.is_some_and(|open| open.address == address)
+      }
+    }
+  }
 }
 
 #[derive(Debug, Serialize)]
@@ -150,9 +179,23 @@ impl Gateway {
   /// # Errors
   /// Says which address can't be opened, or what else is missing.
   pub async fn start(config: Config) -> Result<Arc<Self>, String> {
+    let gateway = Self::prepare(config, Before::default()).await?;
+    gateway.open().await?;
+    Ok(gateway)
+  }
+
+  /// The same without its addresses, until [`Gateway::open`] is called.
+  ///
+  /// # Errors
+  /// When a file is missing or wrong.
+  pub async fn prepare(config: Config, before: Before) -> Result<Arc<Self>, String> {
     let places = Places::new(config.limits.connections);
     let udp_places = Places::new(config.limits.udp_sessions);
-    let snapshot = Snapshot::new(config.clone(), None).await?;
+    let snapshot = Snapshot::new(config, None).await?;
+    let mut run = fastrand::u64(..).to_be_bytes();
+    if let (Some(first), Some(older)) = (run.first_mut(), before.run) {
+      *first = older.first().map_or(0, |older| older.wrapping_add(1));
+    }
     let gateway = Arc::new(Self {
       snapshot: RwLock::new(Arc::new(snapshot)),
       addresses: Mutex::new(Addresses::default()),
@@ -161,16 +204,34 @@ impl Gateway {
       challenges: Challenges::default(),
       quic: quic::Counts::default(),
       quic_traces: limentin_quic::Traces::default(),
+      sockets: before.sockets,
+      api: OnceLock::new(),
+      is_leaving: AtomicBool::new(false),
+      quic_ports: Arc::new(Ports::new(run.first().copied().unwrap_or_default())),
+      run,
       alt_svc: RwLock::default(),
     });
     // There is no other one yet.
     let _ = gateway.snapshot().gateway.set(Arc::downgrade(&gateway));
-    gateway.apply(config).await?;
-    tokio::spawn(tell_again_and_again(Arc::downgrade(&gateway)));
-    tokio::spawn(crate::models::look_after(Arc::downgrade(&gateway)));
-    tokio::spawn(look_after_files(Arc::downgrade(&gateway)));
-    tokio::spawn(renew_certificates(Arc::downgrade(&gateway)));
     Ok(gateway)
+  }
+
+  /// What answers on routes for the config API. Only the first call counts.
+  pub fn answer_with(&self, api: Arc<dyn Api>) {
+    let _ = self.api.set(api);
+  }
+
+  /// Lets clients in.
+  ///
+  /// # Errors
+  /// Says which address can't be opened.
+  pub async fn open(self: &Arc<Self>) -> Result<(), String> {
+    self.apply(self.config()).await?;
+    tokio::spawn(tell_again_and_again(Arc::downgrade(self)));
+    tokio::spawn(crate::models::look_after(Arc::downgrade(self)));
+    tokio::spawn(look_after_files(Arc::downgrade(self)));
+    tokio::spawn(renew_certificates(Arc::downgrade(self)));
+    Ok(())
   }
 
   pub(crate) fn snapshot(&self) -> Arc<Snapshot> {
@@ -212,6 +273,16 @@ impl Gateway {
     addresses: &mut Addresses,
     config: Config,
   ) -> Result<Vec<String>, String> {
+    let done = Box::pin(self.change_to(addresses, config)).await;
+    self.sockets.keep_only(|place| addresses.has(place));
+    done
+  }
+
+  async fn change_to(
+    self: &Arc<Self>,
+    addresses: &mut Addresses,
+    config: Config,
+  ) -> Result<Vec<String>, String> {
     let old = self.snapshot();
     let mut notes = Vec::new();
     if old.config.admin_socket != config.admin_socket {
@@ -222,12 +293,18 @@ impl Gateway {
     let udp_listeners = udp_to_open(&config);
     let new = Snapshot::new(config, Some(&old)).await?;
 
+    let moving = new.config.cluster.iter().flat_map(|all| &all.addresses);
+    let moving = moving.map(|one| one.address).collect();
+    self.sockets.may_be_elsewhere(moving);
     // Everything that can fail comes before the first change.
     let mut opened = Vec::new();
     for options in &listeners {
       match addresses.open.get(&options.address) {
         None => {
-          let listener = open_tcp(options).map_err(|error| error.to_string())?;
+          let listener = self
+            .sockets
+            .tcp(options)
+            .map_err(|error| error.to_string())?;
           opened.push((options.clone(), listener));
         }
         Some(running) => {
@@ -255,7 +332,10 @@ impl Gateway {
     for options in &udp_listeners {
       match addresses.open_udp.get(&options.address) {
         None => {
-          let socket = open_udp(options).map_err(|error| error.to_string())?;
+          let socket = self
+            .sockets
+            .udp(Purpose::Udp, options)
+            .map_err(|error| error.to_string())?;
           opened_udp.push((options.clone(), socket));
         }
         Some(running) if running.options != *options => notes.push(format!(
@@ -270,7 +350,7 @@ impl Gateway {
     for options in quic::to_open(&new.config) {
       let address = options.address;
       if let Some(running) = addresses.open_quic.get(&address) {
-        if running.server_id != new.config.quic.server_id {
+        if running.server_id != self.server_id(&new) {
           notes.push(format!(
             "{address} (HTTP/3): its new server_id starts with the next start of the gateway"
           ));
@@ -297,14 +377,21 @@ impl Gateway {
     };
     let mut opened_webrtc = Vec::new();
     for options in &new.config.webrtc {
-      let source = open_webrtc(options, quic(&options.listen), &addresses.open_webrtc)?;
+      let source = open_webrtc(
+        options,
+        quic(&options.listen),
+        &addresses.open_webrtc,
+        &self.sockets,
+      )?;
       opened_webrtc.extend(source.map(|source| (options.clone(), source)));
     }
 
     // The old one stays open if the address is the same.
     let metrics = match new.config.metrics {
       Some(address) if addresses.metrics.as_ref().map(|open| open.address) != Some(address) => {
-        Some(Some(Metrics::open(address, Arc::downgrade(self)).await?))
+        Some(Some(
+          Metrics::open(address, &self.sockets, Arc::downgrade(self)).await?,
+        ))
       }
       Some(_) => None,
       None => Some(None),
@@ -415,15 +502,18 @@ impl Gateway {
     let tls = listener.and_then(|listener| listener.http3.clone());
     let tls = tls.ok_or("no TLS for HTTP/3")?;
     let secret = match new.config.cookie_secret_file.clone() {
-      None => None,
+      None => new.secrets.as_ref().map(|all| all.key("quic").to_vec()),
       Some(file) => {
         let bytes = spawn_blocking(move || std::fs::read(file)).await;
         bytes.map_err(|error| error.to_string())?.ok()
       }
     };
-    let id = new.config.quic.server_id.as_ref();
+    let id = self.server_id(new);
     let traces = self.quic_traces.clone();
-    let socket = open_quic(options, port).map_err(|error| error.to_string())?;
+    let socket = self
+      .sockets
+      .quic(options, port)
+      .map_err(|error| error.to_string())?;
     let gate = Arc::new(Gate::default());
     let strangers = gate.as_strangers();
     let wrong = |error| format!("{} (HTTP/3): {error}", options.address);
@@ -431,7 +521,15 @@ impl Gateway {
       gate,
       socket: socket.try_clone().map_err(wrong)?,
     };
-    let endpoint = Endpoint::open(socket, tls, id, secret.as_deref(), traces, strangers);
+    let endpoint = Endpoint::open(
+      socket,
+      tls,
+      Some(&id),
+      secret.as_deref(),
+      traces,
+      strangers,
+      &self.quic_ports,
+    );
     Ok((endpoint.map_err(wrong)?, beside))
   }
 
@@ -458,6 +556,7 @@ impl Gateway {
         source,
         new.relay_secret(&options).as_deref(),
         rest,
+        Arc::clone(&self.quic_ports),
       ) {
         Ok(running) => {
           log(&format!("listening on {} (WebRTC)", running.local()));
@@ -539,47 +638,6 @@ impl Gateway {
     list.await.map_err(|error| error.to_string())?
   }
 
-  /// Changes one entry of a table until the gateway stops. Without a value, it is removed.
-  ///
-  /// # Errors
-  /// When there is no such table, or it can't have this key.
-  pub async fn change_table(
-    &self,
-    name: &str,
-    key: &str,
-    value: Option<String>,
-  ) -> Result<(), String> {
-    let (snapshot, name, key) = (self.snapshot(), name.to_owned(), key.to_owned());
-    let change = spawn_blocking(move || snapshot.tables().change(&name, &key, value));
-    change.await.map_err(|error| error.to_string())?
-  }
-
-  /// Throws answers out of a cache and returns how many.
-  ///
-  /// # Errors
-  /// When there is no such cache.
-  pub async fn purge(&self, cache: &str, purge: Purge) -> Result<usize, String> {
-    let snapshot = self.snapshot();
-    let mut caches = snapshot.caches();
-    let found = caches.find(|one| one.config.name.as_str() == cache);
-    let found = Arc::clone(found.ok_or_else(|| format!("there is no cache named {cache}"))?);
-    // It may look at a million answers.
-    let count = spawn_blocking(move || found.purge(&purge)).await;
-    count.map_err(|error| error.to_string())
-  }
-
-  /// Ends the sessions of somebody who signed in, and returns how many there were.
-  ///
-  /// # Errors
-  /// When there is no such sign-in.
-  pub fn sign_out(&self, sign_in: &str, user: &str) -> Result<usize, String> {
-    let snapshot = self.snapshot();
-    let mut all = snapshot.access.sign_ins.iter();
-    let found = all.find(|(name, _)| name.as_str() == sign_in);
-    let (_, found) = found.ok_or_else(|| format!("there is no sign-in named {sign_in}"))?;
-    Ok(found.it.end_user(user))
-  }
-
   /// What a filter found so far, the most frequent first.
   ///
   /// # Errors
@@ -594,6 +652,10 @@ impl Gateway {
 
   /// Writes down how much of the quotas of API keys and of the budgets for AI models is used up.
   async fn save_usage(&self) {
+    if self.quic_ports.are_given_away() {
+      // The next process counts now.
+      return;
+    }
     let models = Arc::clone(&self.snapshot().models);
     if let Ok(Err(error)) = spawn_blocking(move || models.save()).await {
       log(&format!("the usage of AI models was not saved: {error}"));
@@ -603,6 +665,15 @@ impl Gateway {
     for error in wrong.unwrap_or_default() {
       log(&format!("the usage of API keys was not saved: {error}"));
     }
+  }
+
+  /// From now on, each answer tells its HTTP/1 client to connect again for the next request.
+  pub fn send_clients_away(&self) {
+    self.is_leaving.store(true, Ordering::Release);
+  }
+
+  pub(crate) fn is_leaving(&self) -> bool {
+    self.is_leaving.load(Ordering::Acquire)
   }
 
   /// Closes every address and lets open requests finish, for as long as the config allows.
@@ -621,7 +692,9 @@ impl Gateway {
         .drain()
         .map(|(_, running)| running.stop()),
     );
+    addresses.metrics = None;
     drop(addresses);
+    self.sockets.keep_only(|_| false);
     let all = async {
       for task in tasks {
         let _ = task.await;
@@ -874,6 +947,7 @@ fn open_webrtc(
   options: &WebRtc,
   quic: Option<&quic::Beside>,
   open: &HashMap<SocketAddr, limentin_calls::Running>,
+  sockets: &Sockets,
 ) -> Result<Option<Source>, String> {
   let address = options.listen;
   if let Some(running) = open.get(&address) {
@@ -891,13 +965,15 @@ fn open_webrtc(
       let socket = socket.and_then(limentin_stream::Socket::beside_quic);
       socket.map(|socket| Source::Shared(Arc::clone(&beside.gate), socket))
     }
-    None => open_udp(&UdpListener {
-      address,
-      interface: None,
-      receive_buffer: None,
-      send_buffer: None,
-    })
-    .map(Source::Own),
+    None => {
+      let options = UdpListener {
+        address,
+        interface: None,
+        receive_buffer: None,
+        send_buffer: None,
+      };
+      sockets.udp(Purpose::Calls, &options).map(Source::Own)
+    }
   };
   let source = source.map_err(|error| format!("{address} (WebRTC): {error}"))?;
   Ok(Some(source))

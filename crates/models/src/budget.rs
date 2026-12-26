@@ -1,13 +1,14 @@
 //! How much of its tokens or its money somebody has used up.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use limentin_base::Name;
+use limentin_base::{Name, Tally};
 use limentin_config::{Budget, Most};
 use limentin_limits::Keys;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// People, keys or whatever a budget is for. Anybody could come with a new name.
@@ -15,17 +16,31 @@ const MOST_KEYS: usize = 100_000;
 /// In seconds. No period is longer.
 const LONGEST: u64 = 31 * 24 * 60 * 60;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Used {
   /// The start of the period, in seconds since 1970.
   start: u64,
-  used: u64,
+  used: Tally,
   /// What requests that are running will take, as far as that can be known.
   expected: u64,
 }
 
 #[derive(Default)]
-pub struct Budgets(Mutex<HashMap<String, Arc<Keys<Used>>>>);
+pub struct Budgets {
+  all: Mutex<HashMap<String, Arc<Keys<Used>>>>,
+  /// Whose count the other gateways don't know yet, if there are any.
+  unsaid: Mutex<Option<HashSet<(String, String)>>>,
+}
+
+/// How far a gateway is with the budget of somebody.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct BudgetNews {
+  budget: String,
+  key: String,
+  start: u64,
+  whose: String,
+  count: u64,
+}
 
 /// What a request may take from a budget. It has to be given back in any case.
 #[derive(Debug)]
@@ -72,14 +87,17 @@ impl Budgets {
       for (key, (start, used)) in users {
         let new = || Used {
           start,
-          used,
+          used: Tally::new(used),
           expected: 0,
         };
         keys.with(&key, Instant::now(), new, |_, _| false, |_| ());
       }
       all.insert(budget, Arc::new(keys));
     }
-    Ok(Self(Mutex::new(all)))
+    Ok(Self {
+      all: Mutex::new(all),
+      unsaid: Mutex::default(),
+    })
   }
 
   /// Makes room for the budgets of a new config.
@@ -92,7 +110,7 @@ impl Budgets {
   }
 
   fn all(&self) -> MutexGuard<'_, HashMap<String, Arc<Keys<Used>>>> {
-    self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    self.all.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
   /// The same as text, for the file.
@@ -104,10 +122,13 @@ impl Budgets {
     let budgets = all.iter().map(|(budget, keys)| {
       let mut users = serde_json::Map::new();
       keys.each(|key, used| {
-        if used.used == 0 || used.start.saturating_add(LONGEST) < now {
+        if used.used.own() == 0 || used.start.saturating_add(LONGEST) < now {
           return;
         }
-        users.insert(key.to_owned(), Value::from(vec![used.start, used.used]));
+        users.insert(
+          key.to_owned(),
+          Value::from(vec![used.start, used.used.own()]),
+        );
       });
       (budget.clone(), Value::Object(users))
     });
@@ -122,7 +143,8 @@ impl Budgets {
     work: impl FnOnce(&mut Used) -> R,
   ) -> Option<R> {
     // Whoever used little loses the least when there is no room.
-    let may_go = |used: &Used, _: Duration| used.start < start || used.used + used.expected == 0;
+    let may_go =
+      |used: &Used, _: Duration| used.start < start || used.used.sum() + used.expected == 0;
     let keys = Arc::clone(self.all().get(budget)?);
     keys.with(key, Instant::now(), Used::default, may_go, |used| {
       // A request can end after the period in which it began.
@@ -149,7 +171,7 @@ impl Budgets {
     let (Most::Tokens(most) | Most::Cost(most)) = budget.most;
     let name = name_of(budget);
     let is_over = self.change(&name, &key, start, |used| {
-      let is_over = used.used.saturating_add(used.expected) >= most;
+      let is_over = used.used.sum().saturating_add(used.expected) >= most;
       if !is_over {
         used.expected = used.expected.saturating_add(expected);
       }
@@ -181,7 +203,64 @@ impl Budgets {
       if used.start == place.start {
         used.expected = used.expected.saturating_sub(place.expected);
       }
-      used.used = used.used.saturating_add(took);
+      used.used.add(took);
+    });
+    let mut unsaid = self.unsaid.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(unsaid) = unsaid.as_mut().filter(|unsaid| unsaid.len() < MOST_KEYS) {
+      unsaid.insert((place.budget.clone(), place.key.clone()));
+    }
+  }
+
+  /// What the other gateways don't know yet, or everything. `me` is the name of this one.
+  #[must_use]
+  pub fn news(&self, me: &Name, everything: bool) -> Vec<BudgetNews> {
+    let mut news = Vec::new();
+    let mut say = |budget: &str, key: &str, used: &Used| {
+      let of_all = used.used.all(me).into_iter();
+      let of_all = of_all.filter(|(whose, count)| *count > 0 && (everything || whose == me));
+      news.extend(of_all.map(|(whose, count)| BudgetNews {
+        budget: budget.to_owned(),
+        key: key.to_owned(),
+        start: used.start,
+        whose: whose.to_string(),
+        count,
+      }));
+    };
+    if everything {
+      let all: Vec<_> = {
+        let all = self.all();
+        all
+          .iter()
+          .map(|(name, keys)| (name.clone(), Arc::clone(keys)))
+          .collect()
+      };
+      for (budget, keys) in all {
+        keys.each(|key, used| say(&budget, key, used));
+      }
+      return news;
+    }
+    let unsaid = {
+      let mut unsaid = self.unsaid.lock().unwrap_or_else(PoisonError::into_inner);
+      unsaid.replace(HashSet::new()).unwrap_or_default()
+    };
+    for (budget, key) in unsaid {
+      let keys = self.all().get(&budget).map(Arc::clone);
+      if let Some(keys) = keys {
+        keys.look(&key, |used| say(&budget, &key, used));
+      }
+    }
+    news
+  }
+
+  /// Hears from another gateway.
+  pub fn hear(&self, me: &Name, news: &BudgetNews) {
+    let Ok(whose) = Name::try_from(news.whose.as_str()) else {
+      return;
+    };
+    self.change(&news.budget, &news.key, news.start, |used| {
+      if used.start == news.start {
+        used.used.hear(me, &whose, news.count);
+      }
     });
   }
 }
@@ -209,10 +288,10 @@ mod tests {
   fn used(all: &Budgets, budget: &Budget, key: &str, now: SystemTime) -> u64 {
     let start = budget.per.around(now).0;
     let keys = all.all().get(&name_of(budget)).cloned();
-    let used = keys.and_then(|keys| keys.look(key, |used| *used));
+    let used = keys.and_then(|keys| keys.look(key, |used| used.clone()));
     used
       .filter(|used| used.start == start)
-      .map_or(0, |used| used.used)
+      .map_or(0, |used| used.used.sum())
   }
 
   fn budgets(budget: &Budget) -> Budgets {

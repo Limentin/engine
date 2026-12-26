@@ -4,7 +4,7 @@ mod split;
 mod table;
 
 pub use split::choose_part;
-pub use table::Tables;
+pub use table::{TableChange, Tables};
 
 use std::net::SocketAddr;
 

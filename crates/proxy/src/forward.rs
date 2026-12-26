@@ -347,6 +347,9 @@ impl<'a> Trip<'a> {
     {
       return crate::devices::open(visit, name, self.websocket.take());
     }
+    if route.admin && visit.pool.is_none() {
+      return Box::pin(crate::api::ask(visit, &path)).await;
+    }
     if let Some(name) = &route.ai
       && visit.pool.is_none()
     {

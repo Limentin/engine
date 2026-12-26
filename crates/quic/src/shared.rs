@@ -10,6 +10,8 @@ use std::task::{Context, Poll, ready};
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 
+use crate::elsewhere::{Visitors, send};
+
 /// Datagrams that are not for QUIC, as they came with one call to the system.
 #[derive(Clone, Copy, Debug)]
 pub struct Stranger<'a> {
@@ -32,6 +34,7 @@ fn is_quic(datagram: &[u8]) -> bool {
 pub struct SharedSocket {
   pub socket: Arc<dyn AsyncUdpSocket>,
   pub strangers: Strangers,
+  pub visitors: Visitors,
 }
 
 impl fmt::Debug for SharedSocket {
@@ -46,7 +49,7 @@ impl AsyncUdpSocket for SharedSocket {
   }
 
   fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-    self.socket.try_send(transmit)
+    send(self, transmit)
   }
 
   fn poll_recv(
@@ -55,6 +58,13 @@ impl AsyncUdpSocket for SharedSocket {
     buffers: &mut [IoSliceMut<'_>],
     about: &mut [RecvMeta],
   ) -> Poll<io::Result<usize>> {
+    let count = self.visitors.receive(cx, buffers, about);
+    if count > 0 {
+      return Poll::Ready(Ok(count));
+    }
+    if self.visitors.is_given_away() {
+      return Poll::Pending;
+    }
     let count = ready!(self.socket.poll_recv(cx, buffers, about))?;
     for (buffer, about) in buffers.iter().zip(about.iter_mut()).take(count) {
       let bytes = buffer.get(..about.len).unwrap_or_default();
@@ -66,6 +76,11 @@ impl AsyncUdpSocket for SharedSocket {
           length: about.stride,
         });
         // Nothing is left for QUIC.
+        about.len = 0;
+      } else if self
+        .visitors
+        .pass_on(about.addr, about.dst_ip, bytes, about.stride)
+      {
         about.len = 0;
       }
     }

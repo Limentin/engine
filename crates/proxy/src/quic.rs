@@ -37,7 +37,7 @@ pub struct Beside {
 /// An open UDP address with the task that accepts its connections.
 pub struct Running {
   pub local: SocketAddr,
-  pub server_id: Option<ServerId>,
+  pub server_id: ServerId,
   /// For calls on the same port.
   pub beside: Beside,
   stop: oneshot::Sender<()>,
@@ -52,7 +52,7 @@ impl Running {
     gateway: Arc<Gateway>,
   ) -> io::Result<Self> {
     let local = endpoint.local_addr()?;
-    let server_id = gateway.snapshot().config.quic.server_id.clone();
+    let server_id = gateway.server_id(&gateway.snapshot());
     let (stop, stopped) = oneshot::channel();
     let endpoint = Arc::new(endpoint);
     let task = tokio::spawn(run(endpoint, address, local.port(), gateway, stopped));

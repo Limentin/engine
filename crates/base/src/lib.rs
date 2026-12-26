@@ -4,12 +4,14 @@ mod name;
 mod part;
 mod quiet;
 mod secret;
+mod tally;
 mod utc;
 
 pub use name::{Name, NameError};
 pub use part::Part;
 pub use quiet::QuietLog;
 pub use secret::write_secret;
+pub use tally::Tally;
 pub use utc::Utc;
 
 use std::io::Write;

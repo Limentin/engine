@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsFd, BorrowedFd};
 
 use bytes::{Bytes, BytesMut};
 use quinn_udp::{EcnCodepoint, RecvMeta, Transmit, UdpSockRef, UdpSocketState};
@@ -106,6 +107,12 @@ pub struct Gathered {
   pub from: SocketAddr,
   pub to: Option<IpAddr>,
   pub datagrams: Datagram,
+}
+
+impl AsFd for Socket {
+  fn as_fd(&self) -> BorrowedFd<'_> {
+    self.socket.as_fd()
+  }
 }
 
 thread_local! {

@@ -8,6 +8,7 @@ mod hello;
 mod open;
 mod rewind;
 mod sessions;
+mod sockets;
 mod start;
 
 pub use carry::{Carried, End, carry};
@@ -17,4 +18,5 @@ pub use hello::{Hello, HelloError, read_hello};
 pub use open::{open_quic, open_tcp, open_udp};
 pub use rewind::Rewind;
 pub use sessions::{Sessions, WAITING};
+pub use sockets::{Place, Purpose, Sockets};
 pub use start::{StartError, Started, wait_for_tls};

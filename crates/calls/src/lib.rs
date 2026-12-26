@@ -7,14 +7,14 @@ mod tell;
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use limentin_base::{Name, QuietLog};
 use limentin_config::WebRtc;
-use limentin_quic::{Stranger, Strangers};
+use limentin_quic::{Moved, Ports, Stranger, Strangers};
 use limentin_stream::{Datagram, Gathered, Room, Sessions, Socket};
 use limentin_webrtc::{
   Call, Calls, Direction, Limits, NotLetIn, Path, Secret, Sender, StreamReport, Terms,
@@ -55,6 +55,28 @@ impl Doors {
     *self.0.write().unwrap_or_else(PoisonError::into_inner) = doors;
   }
 
+  /// The next process got a datagram that is perhaps for one of our calls.
+  pub fn came_back(&self, moved: Moved<'_>) {
+    let doors = self.0.read().unwrap_or_else(PoisonError::into_inner);
+    let mut doors = doors.values();
+    if let Some(door) = doors.find(|door| door.local.port() == moved.port) {
+      // Without room, it is lost like in a full network.
+      let _ = door.others.try_send(Gathered {
+        from: moved.client,
+        to: moved.to,
+        datagrams: Datagram::single(Bytes::copy_from_slice(moved.bytes)),
+      });
+    }
+  }
+
+  /// From now on, datagrams only come from the next process. Answers still go out here.
+  pub fn give_away(&self) {
+    let doors = self.0.read().unwrap_or_else(PoisonError::into_inner);
+    for door in doors.values() {
+      door.is_given_away.store(true, Ordering::Relaxed);
+    }
+  }
+
   /// The one that has a relay on this TCP address.
   pub fn with_relay(&self, address: SocketAddr) -> Option<Arc<Door>> {
     let doors = self.0.read().unwrap_or_else(PoisonError::into_inner);
@@ -66,7 +88,7 @@ impl Doors {
     doors.find(has_it).cloned()
   }
 
-  fn all(&self) -> Vec<(Name, Arc<Door>)> {
+  pub fn all(&self) -> Vec<(Name, Arc<Door>)> {
     let doors = self.0.read().unwrap_or_else(PoisonError::into_inner);
     let mut all: Vec<_> = doors
       .iter()
@@ -86,6 +108,10 @@ pub struct Door {
   own_secret: Secret,
   dropped: Dropped,
   pub relays: AtomicU64,
+  /// Datagrams that don't come from a socket of ours.
+  others: mpsc::Sender<Gathered>,
+  /// The next process reads from the socket now.
+  is_given_away: AtomicBool,
 }
 
 #[derive(Default)]
@@ -143,7 +169,12 @@ fn limits(options: &WebRtc) -> Limits {
 }
 
 impl Door {
-  fn new(options: &WebRtc, local: SocketAddr, secret: Option<&[u8]>) -> io::Result<Self> {
+  fn new(
+    options: &WebRtc,
+    local: SocketAddr,
+    secret: Option<&[u8]>,
+    others: mpsc::Sender<Gathered>,
+  ) -> io::Result<Self> {
     let own_secret = Secret::random();
     let own_secret = own_secret.ok_or_else(|| io::Error::other("no random numbers"))?;
     let door = Self {
@@ -153,6 +184,8 @@ impl Door {
       own_secret,
       dropped: Dropped::default(),
       relays: AtomicU64::new(0),
+      others,
+      is_given_away: AtomicBool::new(false),
     };
     door.change(options, secret);
     Ok(door)
@@ -234,10 +267,8 @@ impl Gate {
     })
   }
 
-  fn open(&self) -> Receiver<Gathered> {
-    let (sender, receiver) = mpsc::channel(WAITING);
+  fn open(&self, sender: mpsc::Sender<Gathered>) {
     *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(sender);
-    receiver
   }
 }
 
@@ -266,19 +297,25 @@ impl Running {
     source: Source,
     secret: Option<&[u8]>,
     rest: impl FnOnce() -> Duration + Send + 'static,
+    ports: Arc<Ports>,
   ) -> io::Result<Self> {
-    let (is_shared, socket, room) = match source {
-      Source::Own(socket) => (false, socket, Incoming::Own(Room::new(BATCHES))),
-      Source::Shared(gate, socket) => (true, socket, Incoming::Shared(gate.open())),
+    let (sender, others) = mpsc::channel(WAITING);
+    let (is_shared, socket, own) = match source {
+      Source::Own(socket) => (false, socket, Some(Room::new(BATCHES))),
+      Source::Shared(gate, socket) => {
+        gate.open(sender.clone());
+        (true, socket, None)
+      }
     };
-    let door = Arc::new(Door::new(options, socket.local_addr()?, secret)?);
+    let door = Arc::new(Door::new(options, socket.local_addr()?, secret, sender)?);
     let (stop, stopped) = oneshot::channel();
     let entrance = Entrance {
       door: Arc::clone(&door),
       socket: Arc::new(socket),
       quiet: Arc::default(),
+      ports,
     };
-    let task = tokio::spawn(entrance.run(room, stopped, rest));
+    let task = tokio::spawn(entrance.run(Incoming { own, others }, stopped, rest));
     Ok(Self {
       is_shared,
       door,
@@ -298,15 +335,17 @@ impl Running {
   }
 }
 
-enum Incoming {
-  Own(Room),
-  Shared(Receiver<Gathered>),
+struct Incoming {
+  /// Not if HTTP/3 has the port.
+  own: Option<Room>,
+  others: Receiver<Gathered>,
 }
 
 struct Entrance {
   door: Arc<Door>,
   socket: Arc<Socket>,
   quiet: Arc<QuietLog>,
+  ports: Arc<Ports>,
 }
 
 /// The address of a client, and the one of ours that it sends to.
@@ -382,6 +421,7 @@ impl Entrance {
           continue;
         };
         let Some(path) = self.door.let_in(&first, from) else {
+          self.ask_older(from, to, &first);
           continue;
         };
         if let Some(old) = find_moved(&open, &path)
@@ -422,26 +462,44 @@ impl Entrance {
   }
 
   async fn receive(&self, incoming: &mut Incoming) -> Vec<Gathered> {
-    match incoming {
-      Incoming::Shared(receiver) => match receiver.recv().await {
-        Some(came) => vec![came],
-        // HTTP/3 is gone, and the config sees to it that the calls go too.
-        None => std::future::pending().await,
-      },
-      Incoming::Own(room) => match self.socket.receive(room).await {
-        Ok(()) => room.gathered().collect(),
-        Err(error) => {
-          // Some systems say here that a client who got an answer is gone. That is no trouble.
-          if error.kind() != io::ErrorKind::ConnectionRefused {
-            let address = self.door.local;
-            self
-              .quiet
-              .log(&format!("{address} (WebRTC): could not read: {error}"));
-            sleep(PAUSE).await;
-          }
-          Vec::new()
+    let Incoming { own, others } = incoming;
+    tokio::select! {
+      Some(came) = others.recv() => vec![came],
+      came = self.receive_own(own.as_mut()) => came,
+    }
+  }
+
+  async fn receive_own(&self, room: Option<&mut Room>) -> Vec<Gathered> {
+    let is_given_away = self.door.is_given_away.load(Ordering::Relaxed);
+    let Some(room) = room.filter(|_| !is_given_away) else {
+      return std::future::pending().await;
+    };
+    match self.socket.receive(room).await {
+      Ok(()) => room.gathered().collect(),
+      Err(error) => {
+        // Some systems say here that a client who got an answer is gone. That is no trouble.
+        if error.kind() != io::ErrorKind::ConnectionRefused {
+          let address = self.door.local;
+          self
+            .quiet
+            .log(&format!("{address} (WebRTC): could not read: {error}"));
+          sleep(PAUSE).await;
         }
-      },
+        Vec::new()
+      }
+    }
+  }
+
+  /// The process before this one may have its call, until the next check of the client shows us
+  /// who it is.
+  fn ask_older(&self, client: SocketAddr, to: Option<IpAddr>, datagrams: &Datagram) {
+    for bytes in datagrams.iter() {
+      self.ports.ask_older(Moved {
+        port: self.door.local.port(),
+        client,
+        to,
+        bytes,
+      });
     }
   }
 }

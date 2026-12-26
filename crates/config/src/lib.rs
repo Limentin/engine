@@ -2,6 +2,7 @@
 //! A [`Config`] that exists is valid.
 
 mod access;
+mod admin;
 mod ai;
 mod cache;
 mod check;
@@ -12,6 +13,7 @@ mod check_quic;
 mod check_rule;
 mod check_stream;
 mod check_webrtc;
+mod cluster;
 mod files;
 mod filter;
 mod forward;
@@ -33,17 +35,19 @@ use limentin_base::Name;
 
 pub use limentin_config_file::SECRETS;
 use limentin_config_file::{
-  self as file, access as file_access, ai as file_ai, filter as file_filter,
-  forward as file_forward, mqtt as file_mqtt, rule as file_rule,
+  self as file, access as file_access, admin as file_admin, ai as file_ai, cluster as file_cluster,
+  filter as file_filter, forward as file_forward, mqtt as file_mqtt, rule as file_rule,
 };
 
 pub use access::{
   Algorithm, ApiKeys, Cors, CredentialKind, Credentials, Issuer, Origin, Period, Quota,
   SecurityHeaders, SignIn, SignedLink, TokenKeys, Tokens,
 };
+pub use admin::{Admin, Role};
 pub use ai::{Ai, Budget, Mcp, McpTools, Model, Most, Pattern, Picker, Price, Provider, Target};
 pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
+pub use cluster::{Cluster, Members, SharedAddress};
 pub use files::Files;
 pub use filter::{
   AnswerCheck, Api, Attacks, Bots, Challenge, Exception, Filter, FilterField, FilterMode, KnownBot,
@@ -104,8 +108,10 @@ pub struct Config {
   pub traces: Option<Traces>,
   /// Where the config API listens. Without it there is none.
   pub admin_socket: Option<PathBuf>,
+  pub admin: Admin,
   /// Signs sticky cookies. Without it, the cookies of one run mean nothing to the next.
   pub cookie_secret_file: Option<PathBuf>,
+  pub cluster: Option<Cluster>,
 }
 
 /// Addresses and host names, and what to do with the requests for them.
@@ -311,6 +317,8 @@ pub struct Route {
   pub ai: Option<Name>,
   /// Which [`Mcp`] looks at the calls of tools.
   pub mcp: Option<Name>,
+  /// Whether the config API answers here.
+  pub admin: bool,
 }
 
 /// The limits of one session.
@@ -618,9 +626,21 @@ impl Config {
     if is_there { local } else { open }
   }
 
+  /// For a gateway that is on its own.
+  ///
   /// # Errors
   /// Says what is wrong, and where, in words for the person who wrote the file.
   pub fn parse(text: &str) -> Result<Self, ConfigError> {
-    check::check(toml::from_str(text).map_err(|error| ConfigError(error.to_string()))?)
+    Self::parse_for(text, "")
+  }
+
+  /// `gateway` is the name of this gateway among those that work together.
+  ///
+  /// # Errors
+  /// Says what is wrong, and where, in words for the person who wrote the file.
+  pub fn parse_for(text: &str, gateway: &str) -> Result<Self, ConfigError> {
+    let text = cluster::for_gateway(text, gateway)?;
+    let file = toml::from_str(&text).map_err(|error| ConfigError(error.to_string()))?;
+    check::check(file, gateway)
   }
 }

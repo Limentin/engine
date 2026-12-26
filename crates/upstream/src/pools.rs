@@ -28,7 +28,9 @@ pub struct Pools {
 type Found = HashMap<Authority, Vec<SocketAddr>>;
 
 impl Pools {
-  /// `http3` finds what asks a pool over HTTP/3. Servers and pools that were there before keep their health, counters and clients.
+  /// `http3` finds what asks a pool over HTTP/3. Without a file for the cookie secret, `shared` is
+  /// it, if there is one. Servers and pools that were there before keep their health, counters and
+  /// clients.
   ///
   /// # Errors
   /// When the file with the cookie secret can't be used.
@@ -36,11 +38,13 @@ impl Pools {
     config: &Config,
     tls: &Tls,
     before: Option<&Self>,
+    shared: Option<[u8; 32]>,
     http3: impl Fn(&Name) -> Option<Http3>,
   ) -> Result<Self, String> {
-    let secret = match (&config.cookie_secret_file, before) {
-      (None, Some(before)) => before.secret.clone(),
-      (file, _) => Secret::load(file.as_deref())?,
+    let secret = match (&config.cookie_secret_file, shared, before) {
+      (None, Some(shared), _) => Secret::from(shared),
+      (None, None, Some(before)) => before.secret.clone(),
+      (file, ..) => Secret::load(file.as_deref())?,
     };
     let mut pools = HashMap::new();
     let mut lookups = Vec::new();
@@ -88,6 +92,10 @@ impl Pools {
   #[must_use]
   pub fn get(&self, pool: &Name) -> Option<&Arc<Pool>> {
     self.pools.get(pool)
+  }
+
+  pub fn all(&self) -> impl Iterator<Item = (&Name, &Arc<Pool>)> {
+    self.pools.iter()
   }
 
   #[must_use]

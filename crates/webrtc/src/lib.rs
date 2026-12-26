@@ -9,7 +9,7 @@ mod stun;
 mod turn;
 
 pub use calls::{
-  Call, Calls, Direction, End, Full, Host, Leg, Limits, NotLetIn, Path, Report, Sum,
+  Call, CallNews, Calls, Direction, End, Full, Host, Leg, Limits, NotLetIn, Path, Report, Sum,
 };
 pub use rtp::StreamReport;
 pub use sdp::Description;

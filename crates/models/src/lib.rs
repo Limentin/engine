@@ -37,6 +37,7 @@ use crate::stations::Stations;
 use crate::status::Numbers;
 
 pub use account::Report;
+pub use budget::BudgetNews;
 pub use limentin_ai::Call;
 pub use picker::{Pick, Picked, Talk, pick};
 pub use plan::{Asked, Plan};
@@ -203,6 +204,25 @@ impl Models {
       }
     }
     Ok(())
+  }
+
+  /// What the other gateways don't know yet about the budgets, or everything. `me` is the name of
+  /// this one, and each piece comes with the name of its `[[ai]]`.
+  #[must_use]
+  pub fn news(&self, me: &Name, everything: bool) -> Vec<(Name, BudgetNews)> {
+    let of_one = |one: &Arc<Service>| {
+      let news = one.kept.budgets.news(me, everything).into_iter();
+      let name = one.config.name.clone();
+      news.map(move |news| (name.clone(), news))
+    };
+    self.all.iter().flat_map(of_one).collect()
+  }
+
+  /// Hears from another gateway.
+  pub fn hear(&self, me: &Name, ai: &Name, news: &BudgetNews) {
+    if let Some(service) = self.named(ai) {
+      service.kept.budgets.hear(me, news);
+    }
   }
 
   /// Asks all servers how busy they are.

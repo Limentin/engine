@@ -25,6 +25,7 @@ use crate::check_stream::{
   check_interfaces, check_neighbours, check_pools, check_start, check_stream,
 };
 use crate::check_webrtc::check_webrtc;
+use crate::cluster::check_cluster;
 use crate::files::check_files;
 use crate::filter::{check_bots, check_filter};
 use crate::forward::{check_forward_proxy, check_places};
@@ -65,7 +66,7 @@ pub fn wrong<T>(message: String) -> Result<T> {
   Err(ConfigError(message))
 }
 
-pub fn check(file: file::File) -> Result<Config> {
+pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   let has_nothing = file.virtual_servers.is_empty()
     && file.streams.is_empty()
     && file.forward_proxies.is_empty()
@@ -200,6 +201,12 @@ pub fn check(file: file::File) -> Result<Config> {
   }
 
   let ai_providers = check_providers(file.ai_providers, &known)?;
+  let admin_socket = file.admin.socket.clone().map(PathBuf::from);
+  let admin = crate::admin::check_admin(file.admin)?;
+  let mut routes = virtual_servers.iter().flat_map(|server| &server.routes);
+  if admin.users.is_empty() && routes.any(|route| route.admin) {
+    return wrong("admin: a route for the config API needs users under [admin]".to_owned());
+  }
   let ai = check_ai(file.ai, &ai_providers, &known)?;
   let mcp = check_mcp(file.mcp, &known)?;
   check_ai_pools(&ai_providers, &mcp, &pools)?;
@@ -365,8 +372,13 @@ pub fn check(file: file::File) -> Result<Config> {
     credentials,
     filters,
     bots,
-    admin_socket: file.admin.socket.map(PathBuf::from),
+    admin_socket,
+    admin,
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
+    cluster: file
+      .cluster
+      .map(|cluster| check_cluster(cluster, gateway))
+      .transpose()?,
   })
 }
 
@@ -1399,9 +1411,11 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     let files = route.files.map(|files| check_files(&place, files));
     let files = files.transpose()?;
     let ways = [&route.mqtt, &route.ai, &route.mcp];
-    let ways = ways.iter().filter(|way| way.is_some()).count();
+    let ways = ways.iter().filter(|way| way.is_some()).count() + usize::from(route.admin);
     if ways > 1 {
-      return wrong(format!("{place}: it can have only one of mqtt, ai and mcp"));
+      return wrong(format!(
+        "{place}: it can have only one of mqtt, ai, mcp and admin"
+      ));
     }
     let has_way = pool.is_some() || files.is_some() || ways > 0;
     if !has_way && !rules.iter().any(answers) {
@@ -1444,6 +1458,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
         None => None,
         Some(name) => Some(check_name("mcp", name)?),
       },
+      admin: route.admin,
     });
   }
   Ok(routes)

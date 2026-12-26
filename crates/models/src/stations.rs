@@ -77,10 +77,12 @@ impl Stations {
     *lock(&self.loads) = all.collect();
   }
 
+  /// Of those that said something lately.
   pub fn status(&self) -> Vec<StationStatus> {
     let loads = lock(&self.loads);
     let mut all: Vec<StationStatus> = loads
       .iter()
+      .filter(|(_, told)| told.at.elapsed() < OLD)
       .map(|(address, told)| StationStatus {
         address: address.to_string(),
         waiting: told.load.waiting,

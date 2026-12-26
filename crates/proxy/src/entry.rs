@@ -362,7 +362,14 @@ impl<'a> Visit<'a> {
     let id = self.known.cookie(&part.it.session_cookie(self.here()));
     let id = id.map(std::borrow::Cow::into_owned);
     let who = match &id {
-      Some(id) => part.it.who(id).await,
+      Some(id) => {
+        if let Some(others) = self.snapshot.others.get()
+          && let Some(due) = part.it.due(id)
+        {
+          others.renew(name, due).await;
+        }
+        part.it.who(id).await
+      }
       None => None,
     };
     if let Some(who) = who {
@@ -467,7 +474,10 @@ impl<'a> Visit<'a> {
         let query = self.known.sent_query.clone().unwrap_or_default();
         let cookie = |name: &str| self.known.cookie(name).map(std::borrow::Cow::into_owned);
         match sign_in.finish(self.here(), &query, cookie).await {
-          Ok(to) => Ok(go(to)),
+          Ok(to) => {
+            self.snapshot.settle().await;
+            Ok(go(to))
+          }
           Err(NoEntry::Unable(error)) => {
             Counts::add(&counts.unable);
             Err(unable(name, &error))
@@ -496,7 +506,9 @@ impl<'a> Visit<'a> {
           return Err(Failure::new(StatusCode::FORBIDDEN, text));
         }
         let id = session(self);
-        Ok(go(sign_in.out(self.here(), id.as_deref()).await))
+        let to = sign_in.out(self.here(), id.as_deref()).await;
+        self.snapshot.settle().await;
+        Ok(go(to))
       }
       ("bye", Method::GET | Method::HEAD) => {
         let mut response = plain_answer("You are signed out.\n".to_owned());
@@ -513,6 +525,7 @@ impl<'a> Visit<'a> {
         let form = std::str::from_utf8(&form).map_err(|_| bad("this is no form"))?;
         match sign_in.hear_out(form).await {
           Ok(_) => {
+            self.snapshot.settle().await;
             let mut response = Response::new(full(""));
             never_keep(response.headers_mut());
             Ok(Reply::own(response))

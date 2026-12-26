@@ -20,6 +20,7 @@ limentin-base.workspace = true
 limentin-cache.workspace = true
 limentin-calls.workspace = true
 limentin-client.workspace = true
+limentin-cluster.workspace = true
 limentin-config.workspace = true
 limentin-files.workspace = true
 limentin-http.workspace = true

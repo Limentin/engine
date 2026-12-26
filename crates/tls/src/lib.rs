@@ -4,11 +4,13 @@ mod backend;
 mod certificate;
 mod counts;
 mod listener;
+mod tickets;
 
 pub use backend::BackendTls;
 pub use certificate::{Certificate, CertificateStatus, Identity};
 pub use counts::{Counts, Handshakes};
 pub use listener::{Listener, Tls};
+pub use tickets::TicketKey;
 
 use std::path::Path;
 use std::sync::{Arc, LazyLock};

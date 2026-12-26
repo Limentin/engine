@@ -1,7 +1,9 @@
 //! The config file as it is written, before any check. `config` checks it and makes a `Config`.
 
 pub mod access;
+pub mod admin;
 pub mod ai;
+pub mod cluster;
 pub mod filter;
 pub mod forward;
 pub mod mqtt;
@@ -82,7 +84,8 @@ pub struct File {
   #[serde(default)]
   pub quic: Quic,
   #[serde(default)]
-  pub admin: Admin,
+  pub admin: admin::Admin,
+  pub cluster: Option<cluster::Cluster>,
   #[serde(default)]
   pub policies: Vec<Policy>,
   #[serde(default)]
@@ -160,12 +163,6 @@ pub struct Traces {
   pub percent: f64,
   #[serde(default = "own_name")]
   pub service: String,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Admin {
-  pub socket: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -359,6 +356,8 @@ pub struct Route {
   pub mqtt: Option<String>,
   pub ai: Option<String>,
   pub mcp: Option<String>,
+  #[serde(default)]
+  pub admin: bool,
 }
 
 #[derive(Deserialize)]

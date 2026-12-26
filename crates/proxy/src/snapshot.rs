@@ -8,6 +8,7 @@ use bytes::Bytes;
 use limentin_access::{Access, Passwords};
 use limentin_base::Name;
 use limentin_calls::Doors;
+use limentin_cluster::Secrets;
 use limentin_config::{Action, AnswerBody, Config, Rule, WebRtc};
 use limentin_devices::Devices;
 use limentin_files::Folder;
@@ -26,6 +27,7 @@ use crate::backend::{Backend, Quic};
 use crate::cached::Answers;
 use crate::gateway::Gateway;
 use crate::record::Observer;
+use crate::together::Others;
 use crate::web::outside;
 use limentin_limits::caps::Counters;
 
@@ -63,6 +65,10 @@ pub struct Snapshot {
   caches: HashMap<Name, Arc<Answers>>,
   /// For calls. They stay when the config changes.
   pub doors: Arc<Doors>,
+  /// The other gateways, if this one works with some. It stays too.
+  pub others: Arc<OnceLock<Arc<dyn Others>>>,
+  /// What all of them know.
+  pub secrets: Option<Secrets>,
   /// Whoever uses it. Calls need that when they are over.
   pub gateway: Arc<OnceLock<Weak<Gateway>>>,
 }
@@ -130,7 +136,9 @@ impl Files {
     let brokers = brokers.filter_map(|one| one.broker_login.as_ref()?.password.as_ref());
     let providers = config.ai_providers.iter();
     let providers = providers.filter_map(|one| one.key_file.as_ref());
+    let cluster = config.cluster.iter().map(|cluster| &cluster.secret_file);
     for file in relays
+      .chain(cluster)
       .chain(next.map(|(_, file)| file))
       .chain(brokers)
       .chain(providers)
@@ -166,7 +174,7 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files, plugins, access, waf, models) = {
+    let (tls, files, plugins, access, waf, models, secrets) = {
       let config = config.clone();
       let plugins = before.map(|before| Arc::clone(&before.plugins));
       let before = before.map(|before| {
@@ -188,13 +196,19 @@ impl Snapshot {
         let access = before.map(|(_, _, access, ..)| &**access);
         let waf = before.map(|(.., waf, _)| &**waf);
         let models = before.map(|(.., models)| &**models);
+        // Several gateways make the same keys of what they all know.
+        let secrets = config.cluster.as_ref();
+        let secrets = secrets.map(|cluster| Secrets::load(&cluster.secret_file));
+        let secrets = secrets.transpose()?;
+        let key = |purpose| secrets.as_ref().map(|secrets| secrets.key(purpose));
         Ok::<_, String>((
           Tls::load(&config, tls)?,
           Files::load(&config, files)?,
           Plugins::load(&config.plugins, plugins.as_deref())?,
-          Access::load(&config, access, outside)?,
-          Waf::load(&config, waf)?,
+          Access::load(&config, access, key("sign-ins"), outside)?,
+          Waf::load(&config, waf, key("riddles"))?,
           Models::new(&config, models)?,
+          secrets,
         ))
       })
       .await
@@ -210,7 +224,9 @@ impl Snapshot {
       }
     }
     let http3 = |pool: &Name| quics.get(pool).map(Quic::asker);
-    let pools = Pools::new(&config, &tls, before.map(|before| &before.pools), http3).await?;
+    let cookies = secrets.as_ref().map(|secrets| secrets.key("cookies"));
+    let known_pools = before.map(|before| &before.pools);
+    let pools = Pools::new(&config, &tls, known_pools, cookies, http3).await?;
     let mut backends = HashMap::new();
     for pool in &config.pools {
       let Some(dial) = pools.get(&pool.name).map(|pool| pool.dial()) else {
@@ -269,6 +285,10 @@ impl Snapshot {
       gateway: before
         .map(|before| Arc::clone(&before.gateway))
         .unwrap_or_default(),
+      others: before
+        .map(|before| Arc::clone(&before.others))
+        .unwrap_or_default(),
+      secrets,
       observer,
       counts: limentin_limits::Counters::new(&config.counters, before.map(|before| &before.counts)),
       limiters: Limiters::new(&config.limiters, before.map(|before| &before.limiters)),

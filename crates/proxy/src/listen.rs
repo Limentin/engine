@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use http::{Request, Response, header};
+use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -43,6 +43,9 @@ const SEND_BUFFER: usize = 128 * 1024;
 /// Finds clients that are gone without a goodbye.
 const PING_EVERY: Duration = Duration::from_secs(20);
 const PING_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long an HTTP/1 client without a request may still send its next one when a listener stops.
+/// The answer tells it to leave. Without this, the request could meet a closing connection.
+const LAST_REQUEST: Duration = Duration::from_secs(2);
 /// After an error that waiting may cure, such as too many open files.
 const PAUSE: Duration = Duration::from_millis(100);
 /// To look for connections that the system accepted before we closed the address.
@@ -378,11 +381,12 @@ async fn starts_http2(stream: &TcpStream) -> bool {
   }
 }
 
-/// The requests of one HTTP/2 connection, to notice when it has nothing to do.
+/// The requests of one connection, to notice when it has nothing to do.
 #[derive(Default)]
 struct Work {
   active: AtomicUsize,
   since_last_look: AtomicBool,
+  is_ending: AtomicBool,
 }
 
 /// One request. Dropping it ends it.
@@ -413,7 +417,7 @@ async fn speak_http<S>(stream: S, http2: bool, limits: &Limits, gateway: Arc<Gat
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  let mut have_to_leave = pin!(ends.have_to_leave());
+  let have_to_leave = ends.have_to_leave();
   let (ends, work) = (Arc::new(ends), Arc::new(Work::default()));
   let service = {
     let work = Arc::clone(&work);
@@ -424,13 +428,26 @@ where
         let request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         // hyper moves this future around, and in a box that is cheap.
         let response = respond(&gateway, ends, request, Arc::clone(&busy) as Arc<_>);
-        let response = Box::pin(response).await;
+        let mut response = Box::pin(response).await;
+        let is_last = busy.0.is_ending.load(Ordering::Acquire) || gateway.is_leaving();
+        if is_last && response.status() != StatusCode::SWITCHING_PROTOCOLS {
+          let headers = response.headers_mut();
+          headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        }
         Ok::<_, Infallible>(response.map(|body| hold(body, busy)))
       }
     })
   };
   let builder = http_builder(http2, limits);
   let mut connection = pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
+  let mut have_to_leave = pin!(async {
+    have_to_leave.await;
+    // HTTP/2 has words for this.
+    if !http2 {
+      work.is_ending.store(true, Ordering::Release);
+      sleep(LAST_REQUEST.min(limits.shutdown_timeout / 3)).await;
+    }
+  });
   let mut leaving = false;
   loop {
     tokio::select! {

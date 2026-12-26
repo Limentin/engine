@@ -13,10 +13,12 @@ const TRIES: usize = 20;
 /// and a datagram without room is lost.
 const UDP_BUFFER: usize = 2 * 1024 * 1024;
 
+/// `may_be_elsewhere` says that another gateway may have the address now, and this one later.
+///
 /// # Errors
 /// When the system doesn't let us have it, with the address in the text.
-pub fn open_tcp(options: &Listener) -> io::Result<TcpListener> {
-  let mut listener = open_tcp_once(options)?;
+pub fn open_tcp(options: &Listener, may_be_elsewhere: bool) -> io::Result<TcpListener> {
+  let mut listener = open_tcp_once(options, may_be_elsewhere)?;
   if options.address.port() == 0 && options.http3 != Http3::Off {
     // The system chooses the port, and HTTP/3 needs the same one for UDP. Somebody may have that.
     for _ in 0..TRIES {
@@ -24,16 +26,21 @@ pub fn open_tcp(options: &Listener) -> io::Result<TcpListener> {
       if std::net::UdpSocket::bind(twin).is_ok() {
         break;
       }
-      listener = open_tcp_once(options)?;
+      listener = open_tcp_once(options, may_be_elsewhere)?;
     }
   }
   Ok(listener)
 }
 
-fn open_tcp_once(options: &Listener) -> io::Result<TcpListener> {
+fn open_tcp_once(options: &Listener, may_be_elsewhere: bool) -> io::Result<TcpListener> {
   let address = options.address;
   let open = || {
-    let socket = socket(address, Type::STREAM, options.interface.as_deref())?;
+    let socket = socket(
+      address,
+      Type::STREAM,
+      options.interface.as_deref(),
+      may_be_elsewhere,
+    )?;
     // Or a restart would have to wait for the last connections to be forgotten.
     socket.set_reuse_address(true)?;
     set_buffers(&socket, options.receive_buffer, options.send_buffer)?;
@@ -50,10 +57,15 @@ fn open_tcp_once(options: &Listener) -> io::Result<TcpListener> {
 
 /// # Errors
 /// When the system doesn't let us have it, with the address in the text.
-pub fn open_udp(options: &UdpListener) -> io::Result<crate::Socket> {
+pub fn open_udp(options: &UdpListener, may_be_elsewhere: bool) -> io::Result<crate::Socket> {
   let address = options.address;
   let open = || {
-    let socket = socket(address, Type::DGRAM, options.interface.as_deref())?;
+    let socket = socket(
+      address,
+      Type::DGRAM,
+      options.interface.as_deref(),
+      may_be_elsewhere,
+    )?;
     // Some systems don't allow so much, and then their usual size has to do.
     let _ = socket.set_recv_buffer_size(UDP_BUFFER);
     let _ = socket.set_send_buffer_size(UDP_BUFFER);
@@ -68,10 +80,19 @@ pub fn open_udp(options: &UdpListener) -> io::Result<crate::Socket> {
 ///
 /// # Errors
 /// When the system doesn't let us have it, with the address in the text.
-pub fn open_quic(options: &Listener, port: u16) -> io::Result<std::net::UdpSocket> {
+pub fn open_quic(
+  options: &Listener,
+  port: u16,
+  may_be_elsewhere: bool,
+) -> io::Result<std::net::UdpSocket> {
   let address = SocketAddr::new(options.address.ip(), port);
   let open = || {
-    let socket = socket(address, Type::DGRAM, options.interface.as_deref())?;
+    let socket = socket(
+      address,
+      Type::DGRAM,
+      options.interface.as_deref(),
+      may_be_elsewhere,
+    )?;
     // Some systems don't allow so much, and then their usual size has to do.
     let _ = socket.set_recv_buffer_size(UDP_BUFFER);
     let _ = socket.set_send_buffer_size(UDP_BUFFER);
@@ -85,7 +106,12 @@ fn at(address: SocketAddr, what: &str, error: &io::Error) -> io::Error {
   io::Error::new(error.kind(), format!("{address}{what}: {error}"))
 }
 
-fn socket(address: SocketAddr, kind: Type, interface: Option<&str>) -> io::Result<Socket> {
+fn socket(
+  address: SocketAddr,
+  kind: Type,
+  interface: Option<&str>,
+  may_be_elsewhere: bool,
+) -> io::Result<Socket> {
   let protocol = if kind == Type::DGRAM {
     Protocol::UDP
   } else {
@@ -96,6 +122,9 @@ fn socket(address: SocketAddr, kind: Type, interface: Option<&str>) -> io::Resul
   if address.is_ipv6() {
     // Otherwise `[::]:80` would also take IPv4, and nobody else could have `0.0.0.0:80`.
     socket.set_only_v6(true)?;
+  }
+  if may_be_elsewhere {
+    do_without(&socket, address)?;
   }
   if let Some(interface) = interface {
     keep_to(&socket, interface)
@@ -112,6 +141,22 @@ fn set_buffers(socket: &Socket, receive: Option<u32>, send: Option<u32>) -> io::
   if let Some(send) = send {
     socket.set_send_buffer_size(size(send))?;
   }
+  Ok(())
+}
+
+/// Opens it although it isn't here yet.
+#[cfg(target_os = "linux")]
+fn do_without(socket: &Socket, address: SocketAddr) -> io::Result<()> {
+  if address.is_ipv4() {
+    socket.set_freebind_v4(true)
+  } else {
+    socket.set_freebind_v6(true)
+  }
+}
+
+/// Then it has to be here.
+#[cfg(not(target_os = "linux"))]
+fn do_without(_: &Socket, _: SocketAddr) -> io::Result<()> {
   Ok(())
 }
 

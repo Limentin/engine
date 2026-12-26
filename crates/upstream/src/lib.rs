@@ -20,3 +20,4 @@ pub use pool::{Ask, NoServer, Pool, PoolStatus, Scores, ServerStatus, Taken, Tls
 pub use pools::Pools;
 pub use send::{Answer, Backends, SendError, Server, shape_http2};
 pub use socket::open_quic;
+pub use sticky::StickyNews;

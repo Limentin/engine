@@ -8,5 +8,6 @@ mod tests {
   mod forward;
   mod raw;
   mod sessions;
+  mod together;
   mod tools;
 }

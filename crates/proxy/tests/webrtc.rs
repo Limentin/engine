@@ -9,8 +9,11 @@ mod tests {
   use std::time::Duration;
 
   use aws_lc_rs::hmac;
+  use limentin_base::Name;
   use limentin_config::Config;
-  use limentin_proxy::{Gateway, WebRtcStatus};
+  use limentin_proxy::{
+    Before, Elsewhere, Gateway, Moved, Others, Said, Sockets, Waiting, WebRtcStatus,
+  };
   use serde_json::{Value, json};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -719,5 +722,80 @@ mod tests {
     drop(stream);
     sleep(Duration::from_millis(100)).await;
     assert_eq!(case.status().relays, 0);
+  }
+
+  /// The way to the process before.
+  struct Older(Arc<Gateway>);
+
+  impl Elsewhere for Older {
+    fn pass_on(&self, _: &[u8], _: Moved<'_>) -> bool {
+      false
+    }
+
+    fn pass_to_older(&self, for_calls: bool, moved: Moved<'_>) -> bool {
+      self.0.came_back(for_calls, moved);
+      true
+    }
+
+    fn send_back(&self, _: &Name, _: Moved<'_>) {}
+  }
+
+  impl Others for Older {
+    fn settle(&self) -> Waiting<'_> {
+      Box::pin(async {})
+    }
+
+    fn renew<'a>(&'a self, _: &'a Name, _: String) -> Waiting<'a> {
+      Box::pin(async {})
+    }
+
+    fn tell(&self, _: Said) {}
+
+    fn members(&self) -> Vec<(String, bool)> {
+      Vec::new()
+    }
+  }
+
+  #[tokio::test]
+  async fn a_call_goes_on_in_the_next_process() {
+    let servers = [Server::start("a").await, Server::start("b").await];
+    let mut case = Case::start("process", &[&servers[0], &servers[1]], "").await;
+    let location = case.offer("1").await;
+    let client = Client::new(&case).await;
+    let hello = check("a1", "x", PASSWORD);
+    client.reaches(&hello).await.expect("a way");
+
+    let old = Arc::clone(&case.gateway);
+    let sockets = old.sockets().all().expect("sockets").into_iter().collect();
+    let before = Before {
+      sockets: Sockets::given(sockets),
+      run: Some(old.run()),
+    };
+    let new = Gateway::prepare(old.config(), before).await;
+    let new = new.expect("a gateway");
+    new.work_with(Arc::new(Older(Arc::clone(&old))));
+    new.open().await.expect("the same addresses");
+    old.give_away();
+    for (door, news) in old.parts().call_news(true) {
+      new.parts().hear_call(&door, news);
+    }
+    case.gateway = Arc::clone(&new);
+    // The old one reads once more, because it was waiting for a packet.
+    let _ = client.reaches(&media(1)).await;
+    let (name, port) = client.send(&media(2)).await.expect("the old one has it");
+    assert_eq!(name, "a");
+    assert_eq!(new.status().webrtc[0].calls[0].paths, 0);
+    // From its next check on, the new one knows the client.
+    let (_, other) = client.send(&hello).await.expect("a way");
+    assert_ne!(port, other);
+    old.stop().await;
+    assert_eq!(client.reaches(&media(3)).await.as_deref(), Some("a"));
+    assert_eq!(new.status().webrtc[0].calls[0].paths, 1);
+    for _ in 0..3 {
+      let (_, _, body) = case.ask("GET", &location, "text/plain", "").await;
+      assert_eq!(body, "a", "requests about the call still find its server");
+    }
+    case.ask("DELETE", &location, "text/plain", "").await;
+    assert_eq!(client.reaches(&media(4)).await, None);
   }
 }

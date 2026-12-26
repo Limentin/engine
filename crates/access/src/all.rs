@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use limentin_base::Name;
 use limentin_config::{Action, Config, CredentialKind, Rule, VirtualServer};
 
+use serde::{Deserialize, Serialize};
+
+use crate::sessions::SessionNews;
 use crate::{AnyWeb, ApiKeys, Credentials, SignIn, TokenCheck, read_secret};
 
 /// How often something let requests in, or didn't.
@@ -19,6 +22,22 @@ impl Counts {
   pub fn add(count: &AtomicU64) {
     count.fetch_add(1, Ordering::Relaxed);
   }
+}
+
+/// What gateways that work together tell each other about who may come in.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum News {
+  /// How far a gateway is with a quota.
+  Quota {
+    keys: String,
+    holder: String,
+    start: u64,
+    whose: String,
+    count: u64,
+  },
+  Session(String, SessionNews),
+  /// It was used, and is good only once.
+  Proof(String, String),
 }
 
 pub type Part<T> = limentin_base::Part<T, Counts>;
@@ -44,13 +63,14 @@ fn actions(server: &VirtualServer) -> impl Iterator<Item = &Action> {
 
 impl Access {
   /// Reads files. `web` makes a way to servers whose certificates the authorities in a file sign,
-  /// or those that the system trusts.
+  /// or those that the system trusts. `seal` is for what browsers keep.
   ///
   /// # Errors
   /// When a file can't be used.
   pub fn load(
     config: &Config,
     before: Option<&Self>,
+    seal: Option<[u8; 32]>,
     web: impl Fn(Option<&PathBuf>) -> Result<AnyWeb, String>,
   ) -> Result<Self, String> {
     let empty = Self::default();
@@ -72,7 +92,7 @@ impl Access {
         before.sign_ins.get(&one.name),
         |known| known.config == *one,
         one.client_secret_file.iter().chain(trusted),
-        |before| SignIn::new(one.clone(), web(trusted)?, before),
+        |before| SignIn::new(one.clone(), web(trusted)?, seal, before),
       )?;
       all.sign_ins.insert(one.name.clone(), part);
     }
@@ -124,6 +144,63 @@ impl Access {
       || self.api_keys.values().any(Part::has_new_files)
       || self.credentials.values().any(Part::has_new_files)
       || self.links.values().any(Part::has_new_files)
+  }
+
+  /// What the other gateways don't know yet, or everything. `me` is the name of this one.
+  #[must_use]
+  pub fn news(&self, me: &Name, everything: bool) -> Vec<News> {
+    let mut news = Vec::new();
+    for (name, part) in &self.api_keys {
+      let all = part.it.news(me, everything).into_iter();
+      news.extend(all.map(|(holder, start, whose, count)| News::Quota {
+        keys: name.to_string(),
+        holder,
+        start,
+        whose: whose.to_string(),
+        count,
+      }));
+    }
+    for (name, part) in &self.sign_ins {
+      let all = part.it.sessions().news(everything).into_iter();
+      news.extend(all.map(|one| News::Session(name.to_string(), one)));
+    }
+    if !everything {
+      for (name, part) in &self.tokens {
+        let all = part.it.seen().news().into_iter();
+        news.extend(all.map(|proof| News::Proof(name.to_string(), proof)));
+      }
+    }
+    news
+  }
+
+  /// Hears from another gateway. What it doesn't know is left out, because the other one may have
+  /// another config for a moment.
+  pub fn hear(&self, me: &Name, news: News) {
+    let named = |name: &str| Name::try_from(name).ok();
+    match news {
+      News::Quota {
+        keys,
+        holder,
+        start,
+        whose,
+        count,
+      } => {
+        let part = named(&keys).and_then(|name| self.api_keys.get(&name));
+        if let (Some(part), Some(whose)) = (part, named(&whose)) {
+          part.it.hear(me, (holder, start, whose, count));
+        }
+      }
+      News::Session(name, one) => {
+        if let Some(part) = named(&name).and_then(|name| self.sign_ins.get(&name)) {
+          part.it.sessions().hear(one);
+        }
+      }
+      News::Proof(name, proof) => {
+        if let Some(part) = named(&name).and_then(|name| self.tokens.get(&name)) {
+          part.it.seen().hear(proof);
+        }
+      }
+    }
   }
 
   #[must_use]
@@ -209,21 +286,21 @@ mod tests {
       Config::parse(&text).expect("a config")
     };
     let web = |_: Option<&PathBuf>| Ok::<AnyWeb, _>(Arc::new(Pretend::default()));
-    let first = Access::load(&config(5), None, web).expect("access");
+    let first = Access::load(&config(5), None, None, web).expect("access");
     let staff = "staff".try_into().expect("a name");
     let server = "web".try_into().expect("a name");
     assert_eq!(first.of_server(&server).count(), 1);
     assert!(!first.have_new_files());
     let api = |all: &Access| Arc::clone(&all.tokens.values().next().expect("one").it);
-    let same = Access::load(&config(5), Some(&first), web).expect("access");
+    let same = Access::load(&config(5), Some(&first), None, web).expect("access");
     assert!(Arc::ptr_eq(&api(&first), &api(&same)));
-    let other = Access::load(&config(6), Some(&first), web).expect("access");
+    let other = Access::load(&config(6), Some(&first), None, web).expect("access");
     assert!(!Arc::ptr_eq(&api(&first), &api(&other)));
     let sign_in = |all: &Access| Arc::clone(&all.sign_ins.get(&staff).expect("one").it);
     assert!(Arc::ptr_eq(&sign_in(&first), &sign_in(&other)));
     write("link", "abcd");
     assert!(first.have_new_files());
-    let newer = Access::load(&config(5), Some(&first), web).expect("access");
+    let newer = Access::load(&config(5), Some(&first), None, web).expect("access");
     assert_eq!(newer.link_secret(Path::new(&file("link"))), Some("abcd"));
     let _ = std::fs::remove_dir_all(folder);
   }

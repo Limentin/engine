@@ -45,7 +45,7 @@ servers = ["127.0.0.1:1", "127.0.0.1:2"]
   }
 
   async fn start(folder: &Folder) -> Arc<Admin> {
-    Admin::start(folder.file()).await.expect("a gateway")
+    Admin::start(folder.file(), "one").await.expect("a gateway")
   }
 
   async fn ask(socket: &Path, method: &str, path: &str, body: &str) -> Result<String, String> {

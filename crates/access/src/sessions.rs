@@ -2,12 +2,53 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::jwt::name_in;
 
 /// How often the table is searched for sessions that are over.
 const TIDY: Duration = Duration::from_secs(60);
+
+/// How long a session that is over must not come back from another gateway.
+const MOST_ENDED: usize = 10_000;
+
+/// A session as other gateways get it.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Kept {
+  claims: Value,
+  access: Option<String>,
+  refresh: Option<String>,
+  id: Option<String>,
+  /// All in milliseconds.
+  good: u64,
+  due_in: u64,
+  unused: u64,
+  age: u64,
+}
+
+/// What changed about a session. The first says it by its hash.
+#[derive(Clone, Deserialize, Serialize)]
+pub enum SessionNews {
+  Is(String, Box<Kept>),
+  Used(String),
+  Over(String),
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Change {
+  Used,
+  Is,
+  Over,
+}
+
+fn milliseconds(time: Duration) -> u64 {
+  u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn ago(now: Instant, time: u64) -> Instant {
+  now.checked_sub(Duration::from_millis(time)).unwrap_or(now)
+}
 
 /// Somebody who signed in.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,6 +96,8 @@ struct State {
   /// When the provider is asked again.
   due: Instant,
   used: Instant,
+  /// When the other gateways heard that it is in use.
+  told: Instant,
 }
 
 impl Session {
@@ -66,6 +109,7 @@ impl Session {
         due: now + tokens.good,
         tokens,
         used: now,
+        told: now,
       }),
       renewing: tokio::sync::Mutex::new(()),
       began: now,
@@ -74,6 +118,43 @@ impl Session {
 
   fn state(&self) -> MutexGuard<'_, State> {
     self.state.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  fn keep(&self) -> Kept {
+    let now = Instant::now();
+    let state = self.state();
+    let since = |moment| milliseconds(now.saturating_duration_since(moment));
+    Kept {
+      claims: Value::clone(&state.claims),
+      access: state.tokens.access.clone(),
+      refresh: state.tokens.refresh.clone(),
+      id: state.tokens.id.clone(),
+      good: milliseconds(state.tokens.good),
+      due_in: milliseconds(state.due.saturating_duration_since(now)),
+      unused: since(state.used),
+      age: since(self.began),
+    }
+  }
+
+  fn from_kept(kept: Kept) -> Self {
+    let now = Instant::now();
+    let used = ago(now, kept.unused);
+    Self {
+      state: Mutex::new(State {
+        claims: Arc::new(kept.claims),
+        tokens: Tokens {
+          access: kept.access,
+          refresh: kept.refresh,
+          id: kept.id,
+          good: Duration::from_millis(kept.good),
+        },
+        due: now + Duration::from_millis(kept.due_in),
+        used,
+        told: used,
+      }),
+      renewing: tokio::sync::Mutex::new(()),
+      began: ago(now, kept.age),
+    }
   }
 
   pub fn is_due(&self) -> bool {
@@ -138,6 +219,28 @@ pub struct Sessions {
 struct Table {
   sessions: HashMap<String, Arc<Session>>,
   tidied: Instant,
+  /// For the other gateways, if there are any.
+  unsaid: Option<HashMap<String, Change>>,
+  /// Another gateway may not know yet that they are over.
+  ended: HashMap<String, Instant>,
+}
+
+impl Table {
+  fn say(&mut self, key: &str, change: Change) {
+    let Some(unsaid) = &mut self.unsaid else {
+      return;
+    };
+    let known = unsaid.entry(key.to_owned()).or_insert(change);
+    *known = change.max(*known);
+    if change == Change::Over {
+      if self.ended.len() >= MOST_ENDED {
+        let some = self.ended.iter().take(16);
+        let oldest = some.min_by_key(|(_, at)| **at).map(|(key, _)| key.clone());
+        oldest.and_then(|oldest| self.ended.remove(&oldest));
+      }
+      self.ended.insert(key.to_owned(), Instant::now());
+    }
+  }
 }
 
 impl Sessions {
@@ -146,6 +249,8 @@ impl Sessions {
       Arc::new(Mutex::new(Table {
         sessions: HashMap::new(),
         tidied: Instant::now(),
+        unsaid: None,
+        ended: HashMap::new(),
       }))
     };
     Self {
@@ -166,6 +271,11 @@ impl Sessions {
 
   pub fn add(&self, key: String, session: Session) {
     let mut all = self.all();
+    all.say(&key, Change::Is);
+    self.insert(&mut all, key, session);
+  }
+
+  fn insert(&self, all: &mut Table, key: String, session: Session) {
     if all.sessions.len() >= self.most || all.tidied.elapsed() >= TIDY {
       all.sessions.retain(|_, session| !self.is_over(session));
       all.tidied = Instant::now();
@@ -189,12 +299,93 @@ impl Sessions {
       all.sessions.remove(key);
       return None;
     }
-    session.state().used = Instant::now();
+    let is_told = {
+      let mut state = session.state();
+      state.used = Instant::now();
+      let is_told = state.told.elapsed() < self.idle / 20;
+      if !is_told {
+        state.told = state.used;
+      }
+      is_told
+    };
+    if !is_told {
+      all.say(key, Change::Used);
+    }
     Some(session)
   }
 
+  /// Something about it has changed.
+  pub fn is_new(&self, key: &str) {
+    self.all().say(key, Change::Is);
+  }
+
+  /// Whether the provider has to be asked before it can be used.
+  pub fn is_due(&self, key: &str) -> bool {
+    let session = self.all().sessions.get(key).map(Arc::clone);
+    session.is_some_and(|session| session.is_due())
+  }
+
+  /// What changed since the last time, for the other gateways, or all there is.
+  pub fn news(&self, everything: bool) -> Vec<SessionNews> {
+    let mut all = self.all();
+    let unsaid = all.unsaid.replace(HashMap::new()).unwrap_or_default();
+    if everything {
+      let is = all.sessions.iter();
+      let is = is.map(|(key, session)| SessionNews::Is(key.clone(), Box::new(session.keep())));
+      let over = all.ended.keys().cloned().map(SessionNews::Over);
+      let news = is.chain(over).collect();
+      // Those who are here already have not heard it.
+      all.unsaid = Some(unsaid);
+      return news;
+    }
+    let news = unsaid.into_iter().filter_map(|(key, change)| match change {
+      Change::Over => Some(SessionNews::Over(key)),
+      Change::Used => Some(SessionNews::Used(key)),
+      Change::Is => {
+        let session = all.sessions.get(&key)?;
+        Some(SessionNews::Is(key, Box::new(session.keep())))
+      }
+    });
+    news.collect()
+  }
+
+  /// Hears from another gateway.
+  pub fn hear(&self, news: SessionNews) {
+    let mut all = self.all();
+    match news {
+      SessionNews::Over(key) => {
+        all.sessions.remove(&key);
+      }
+      SessionNews::Used(key) => {
+        if let Some(session) = all.sessions.get(&key) {
+          let mut state = session.state();
+          state.used = Instant::now();
+          state.told = state.used;
+        }
+      }
+      SessionNews::Is(key, kept) => {
+        let longest = self.longest;
+        all.ended.retain(|_, at| at.elapsed() < longest);
+        if all.ended.contains_key(&key) {
+          all.say(&key, Change::Over);
+          return;
+        }
+        let new = Session::from_kept(*kept);
+        let known = all.sessions.get(&key);
+        // The one that was renewed last has the tokens that are still good.
+        let is_older = known.is_some_and(|known| known.state().due >= new.state().due);
+        if !is_older && !self.is_over(&new) {
+          self.insert(&mut all, key, new);
+        }
+      }
+    }
+  }
+
   pub fn remove(&self, key: &str) -> Option<Arc<Session>> {
-    self.all().sessions.remove(key)
+    let mut all = self.all();
+    let session = all.sessions.remove(key)?;
+    all.say(key, Change::Over);
+    Some(session)
   }
 
   /// Ends those with this value. Returns how many there were.
@@ -207,9 +398,13 @@ impl Sessions {
 
   pub fn end_where(&self, is_meant: impl Fn(&Session) -> bool) -> usize {
     let mut all = self.all();
-    let before = all.sessions.len();
-    all.sessions.retain(|_, session| !is_meant(session));
-    before - all.sessions.len()
+    let meant = all.sessions.iter().filter(|(_, session)| is_meant(session));
+    let meant: Vec<String> = meant.map(|(key, _)| key.clone()).collect();
+    for key in &meant {
+      all.sessions.remove(key);
+      all.say(key, Change::Over);
+    }
+    meant.len()
   }
 
   pub fn count(&self) -> usize {

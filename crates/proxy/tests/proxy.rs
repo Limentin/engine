@@ -96,6 +96,8 @@ mod tests {
     String::from_utf8_lossy(&all).into_owned()
   }
 
+  const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: example.com\r\n\r\n";
+
   fn status(answer: &str) -> &str {
     answer.get(9..12).unwrap_or("")
   }
@@ -383,6 +385,33 @@ mod tests {
       .await
       .expect("it ends")
       .expect("without a panic");
+  }
+
+  #[tokio::test]
+  async fn a_client_that_pauses_when_the_gateway_stops_gets_one_more_answer() {
+    let (api, _api_got) = backend(OK).await;
+    let limits = "shutdown_timeout_seconds = 3";
+    let (address, stop, running) = gateway(api, api, limits).await;
+    let mut asks = TcpStream::connect(address).await.expect("a connection");
+    let mut silent = TcpStream::connect(address).await.expect("a connection");
+    for stream in [&mut asks, &mut silent] {
+      stream.write_all(GET).await.expect("a write");
+      let answer = read(stream).await;
+      assert!(
+        status(&answer) == "200" && !answer.contains("close"),
+        "{answer}"
+      );
+    }
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    asks.write_all(GET).await.expect("a write");
+    let answer = read(&mut asks).await;
+    assert_eq!(status(&answer), "200");
+    assert!(answer.contains("connection: close"), "{answer}");
+    timeout(Duration::from_secs(2), running)
+      .await
+      .expect("a silent client doesn't hold it for long")
+      .expect("no panic");
   }
 
   #[tokio::test]

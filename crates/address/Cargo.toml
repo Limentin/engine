@@ -1,0 +1,17 @@
+[package]
+name = "limentin-address"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+limentin-base.workspace = true
+limentin-config.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pnet_datalink.workspace = true
+rustix.workspace = true
+
+[lints]
+workspace = true

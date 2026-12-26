@@ -1,11 +1,11 @@
 //! Keys for programs, and how much each may use.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use limentin_base::write_secret;
+use limentin_base::{Name, Tally, write_secret};
 use limentin_config::{ApiKeys as Config, Quota};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,8 +27,10 @@ pub struct ApiKeys {
 #[derive(Default)]
 struct Usage {
   /// The start of the period in seconds since 1970, and the requests in it.
-  used: HashMap<String, (u64, u32)>,
+  used: HashMap<String, (u64, Tally)>,
   is_new: bool,
+  /// Whose count the other gateways don't know yet. There are never more than holders.
+  unsaid: HashSet<String>,
 }
 
 /// What is left of a quota.
@@ -117,6 +119,7 @@ impl ApiKeys {
       usage: Mutex::new(Usage {
         used,
         is_new: false,
+        unsaid: HashSet::new(),
       }),
     })
   }
@@ -140,20 +143,57 @@ impl ApiKeys {
     // Two keys of the same name share it. There are never more names than lines in the file.
     let used = usage.used.entry(holder.name.clone()).or_default();
     if used.0 != start {
-      *used = (start, 0);
+      *used = (start, Tally::default());
     }
-    let is_over = used.1 >= quota.requests;
+    let is_over = used.1.sum() >= u64::from(quota.requests);
     if !is_over {
-      used.1 += 1;
+      used.1.add(1);
     }
+    let sum = u32::try_from(used.1.sum()).unwrap_or(u32::MAX);
     let left = Left {
       quota: quota.requests,
-      requests: quota.requests.saturating_sub(used.1),
+      requests: quota.requests.saturating_sub(sum),
       seconds: end.saturating_sub(now.as_secs()),
       is_over,
     };
     usage.is_new |= !is_over;
+    if !is_over && !usage.unsaid.contains(&holder.name) {
+      usage.unsaid.insert(holder.name.clone());
+    }
     Some(left)
+  }
+
+  /// How far everybody is whose count changed since the last time, or all of them: the holder,
+  /// the start of the period, the gateway and its count.
+  #[must_use]
+  pub fn news(&self, me: &Name, all: bool) -> Vec<(String, u64, Name, u64)> {
+    let mut usage = self.usage();
+    let changed = std::mem::take(&mut usage.unsaid);
+    let used = usage.used.iter();
+    let used = used.filter(|(name, _)| all || changed.contains(*name));
+    let news = used.flat_map(|(name, (start, tally))| {
+      let of_all = tally.all(me).into_iter();
+      let of_all = of_all.filter(|(whose, _)| all || whose == me);
+      of_all.map(|(whose, count)| (name.clone(), *start, whose, count))
+    });
+    news.collect()
+  }
+
+  /// Hears from another gateway how far somebody is.
+  pub fn hear(&self, me: &Name, news: (String, u64, Name, u64)) {
+    let (holder, start, whose, count) = news;
+    if !self.holders.values().any(|known| known.name == holder) {
+      return;
+    }
+    let mut usage = self.usage();
+    let used = usage.used.entry(holder).or_default();
+    if used.0 < start {
+      *used = (start, Tally::default());
+    }
+    if used.0 == start {
+      used.1.hear(me, &whose, count);
+      usage.is_new = true;
+    }
   }
 
   #[must_use]
@@ -177,20 +217,28 @@ impl ApiKeys {
       }
       usage.used.retain(|name, _| names.contains(&name));
       let used = usage.used.iter();
-      let used = used.map(|(name, (start, count))| (name.clone(), json!([start, count])));
+      let used = used.map(|(name, (start, count))| (name.clone(), json!([start, count.own()])));
       Value::Object(used.collect()).to_string()
     };
     write_secret(file, &text).inspect_err(|_| self.usage().is_new = true)
   }
 }
 
-fn read_usage(file: &Path) -> Result<HashMap<String, (u64, u32)>, String> {
+fn read_usage(file: &Path) -> Result<HashMap<String, (u64, Tally)>, String> {
   match std::fs::read_to_string(file) {
     // Before the first request.
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
     Err(error) => Err(format!("{}: {error}", file.display())),
-    Ok(text) => serde_json::from_str(&text)
-      .map_err(|_| format!("{}: this is no usage of ours", file.display())),
+    Ok(text) => {
+      let read: Result<HashMap<String, (u64, u64)>, _> = serde_json::from_str(&text);
+      let read = read.map_err(|_| format!("{}: this is no usage of ours", file.display()))?;
+      let read = read.into_iter();
+      Ok(
+        read
+          .map(|(name, (start, own))| (name, (start, Tally::new(own))))
+          .collect(),
+      )
+    }
   }
 }
 

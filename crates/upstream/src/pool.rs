@@ -16,7 +16,7 @@ use crate::dial::Dial;
 use crate::member::{Member, lock};
 use crate::protect::{Budget, Failures};
 use crate::send::Server;
-use crate::sticky::{self, Table};
+use crate::sticky::{self, StickyNews, Table};
 use crate::vitals::Readiness;
 
 /// The servers of one pool, as one config describes them.
@@ -455,6 +455,27 @@ impl Pool {
     }
   }
 
+  /// Which clients went where, as far as the other gateways don't know yet, or all of them.
+  #[must_use]
+  pub fn news(&self, everything: bool) -> Vec<StickyNews> {
+    if !self.has_table() {
+      return Vec::new();
+    }
+    lock(&self.shared.table).news(everything, Instant::now())
+  }
+
+  /// Hears from another gateway where a client went.
+  pub fn hear(&self, news: StickyNews) {
+    if self.has_table() {
+      lock(&self.shared.table).hear(news, Instant::now());
+    }
+  }
+
+  fn has_table(&self) -> bool {
+    let sticky = self.config.sticky.as_ref();
+    sticky.is_some_and(|sticky| matches!(sticky.by, StickyBy::Table { .. }))
+  }
+
   /// Remembers a client by a cookie that its server just gave it.
   pub fn learn(&self, taken: &Taken, answer: &HeaderMap) {
     if let Some(config::Sticky {
@@ -686,7 +707,7 @@ mod tests {
     );
     let config = Config::parse(&text).expect("a good config");
     let tls = limentin_tls::Tls::load(&config, None).expect("no TLS");
-    Pools::new(&config, &tls, before, |_| None)
+    Pools::new(&config, &tls, before, None, |_| None)
       .await
       .expect("pools")
   }

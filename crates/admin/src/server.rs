@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -15,33 +15,45 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::log;
-use limentin_config::Config;
-use limentin_proxy::{Purge, address_in_cache};
+use limentin_config::Role;
+use limentin_proxy::{Api, ApiAnswering, Purge, User, address_in_cache};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
+use crate::changes::{Who, shorten};
 use crate::edit::{self, Change};
+use crate::handover;
 use crate::look;
 use crate::show;
-use crate::versions::{Admin, Applied, Refused};
+use crate::versions::{Admin, Applied, Refused, age};
 
 const LARGEST_BODY: usize = 1024 * 1024;
 const CONNECTIONS: usize = 32;
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The open socket of the config API. Dropping it closes the API.
-pub struct Api {
+pub struct Opened {
   task: tokio::task::JoinHandle<()>,
   path: PathBuf,
+  is_taken: bool,
 }
 
-impl Drop for Api {
+impl Opened {
+  /// Another process has the socket now, so it stays.
+  pub fn leave(mut self) {
+    self.is_taken = true;
+  }
+}
+
+impl Drop for Opened {
   fn drop(&mut self) {
     self.task.abort();
-    let _ = fs::remove_file(&self.path);
+    if !self.is_taken {
+      let _ = fs::remove_file(&self.path);
+    }
   }
 }
 
@@ -49,8 +61,20 @@ impl Drop for Api {
 ///
 /// # Errors
 /// When something else is there, or the folder can't be written.
-pub async fn open(admin: Arc<Admin>, path: &Path) -> Result<Api, String> {
-  let listener = bind(path)
+pub async fn open(admin: Arc<Admin>, path: &Path) -> Result<Opened, String> {
+  open_at(admin, path, false).await
+}
+
+/// The same in the place of the gateway that this one has replaced.
+///
+/// # Errors
+/// Like [`open`].
+pub async fn open_after(admin: Arc<Admin>, path: &Path) -> Result<Opened, String> {
+  open_at(admin, path, true).await
+}
+
+async fn open_at(admin: Arc<Admin>, path: &Path, is_after: bool) -> Result<Opened, String> {
+  let listener = bind(path, is_after)
     .await
     .map_err(|error| format!("{}: {error}", path.display()))?;
   let task = tokio::spawn(async move {
@@ -71,17 +95,19 @@ pub async fn open(admin: Arc<Admin>, path: &Path) -> Result<Api, String> {
       }
     }
   });
-  Ok(Api {
+  Ok(Opened {
     task,
     path: path.to_owned(),
+    is_taken: false,
   })
 }
 
-async fn bind(path: &Path) -> io::Result<UnixListener> {
+pub async fn bind(path: &Path, is_after: bool) -> io::Result<UnixListener> {
   match fs::symlink_metadata(path) {
     Ok(there) if !there.file_type().is_socket() => {
       return Err(io::Error::other("something that is no socket is there"));
     }
+    Ok(_) if is_after => {}
     Ok(_) if UnixStream::connect(path).await.is_ok() => {
       return Err(io::Error::other("another gateway uses it"));
     }
@@ -103,7 +129,7 @@ async fn bind(path: &Path) -> io::Result<UnixListener> {
   Ok(listener)
 }
 
-async fn serve(admin: &Admin, stream: UnixStream) {
+async fn serve(admin: &Arc<Admin>, stream: UnixStream) {
   let service =
     service_fn(|request| async move { Ok::<_, Infallible>(answer(admin, request).await) });
   let _ = http1::Builder::new()
@@ -113,16 +139,90 @@ async fn serve(admin: &Admin, stream: UnixStream) {
     .await;
 }
 
-type Reply = Result<Response<Full<Bytes>>, (StatusCode, String)>;
+type Reply = Result<Response<Bytes>, (StatusCode, String)>;
 
-async fn answer(admin: &Admin, request: Request<Incoming>) -> Response<Full<Bytes>> {
-  route(admin, request)
-    .await
-    .unwrap_or_else(|(status, reason)| {
-      let mut response = as_json(&json!({ "error": reason }));
-      *response.status_mut() = status;
-      response
+async fn answer(admin: &Arc<Admin>, request: Request<Incoming>) -> Response<Full<Bytes>> {
+  let (parts, body) = request.into_parts();
+  let body = timeout(TIMEOUT, Limited::new(body, LARGEST_BODY).collect()).await;
+  let body = match body {
+    Ok(Ok(body)) => body.to_bytes(),
+    Ok(Err(error)) => return refuse(bad(&error.to_string())),
+    Err(_) => return refuse(bad("the body did not come in time")),
+  };
+  let request = Request::from_parts(parts, body);
+  let answer = answer_to(admin, &Who::at_the_socket(), request).await;
+  answer.map(Full::new)
+}
+
+fn refuse((status, reason): (StatusCode, String)) -> Response<Full<Bytes>> {
+  refusal(status, &reason).map(Full::new)
+}
+
+fn refusal(status: StatusCode, reason: &str) -> Response<Bytes> {
+  let mut response = as_json(&json!({ "error": reason }));
+  *response.status_mut() = status;
+  response
+}
+
+/// The same for everybody, wherever they come from. Whatever changes something is written down.
+pub async fn answer_to(admin: &Arc<Admin>, who: &Who, request: Request<Bytes>) -> Response<Bytes> {
+  let (method, path) = (request.method().clone(), request.uri().path().to_owned());
+  let steps: Vec<&str> = path.trim_matches('/').split('/').collect();
+  let needs = needed(&method, &steps, who);
+  let changes = !matches!(needs, Some(Role::Viewer));
+  let with = match steps.as_slice() {
+    ["config"] => String::new(),
+    _ => shorten(&String::from_utf8_lossy(request.body())),
+  };
+  let reply = match needs {
+    Some(role) if role <= who.role => route(admin, who, &steps, request).await,
+    Some(role) => {
+      let text = format!("only somebody with the role {} may do that", role.name());
+      Err((StatusCode::FORBIDDEN, text))
+    }
+    None => Err((
+      StatusCode::FORBIDDEN,
+      "that only works at the socket".to_owned(),
+    )),
+  };
+  if changes {
+    let refused = reply.as_ref().err().map(|(_, reason)| reason.clone());
+    let did = format!("{method} {path}");
+    admin.write_down(who, did, with, refused).await;
+  }
+  reply.unwrap_or_else(|(status, reason)| refusal(status, &reason))
+}
+
+/// Which role somebody needs at least. Without one, nobody can do it from elsewhere.
+fn needed(method: &Method, steps: &[&str], who: &Who) -> Option<Role> {
+  match (method, steps) {
+    (&Method::GET, _) | (_, ["explain"] | ["config", "check"]) => Some(Role::Viewer),
+    (_, ["handover"]) if who.name.is_some() => None,
+    (&Method::PATCH, ["pools" | "tables", ..])
+    | (_, ["caches", _, "purge"] | ["sign-ins", _, "sign-out"] | ["capture"]) => {
+      Some(Role::Operator)
+    }
+    _ => Some(Role::Admin),
+  }
+}
+
+/// The API for whoever comes over a route of the gateway.
+pub struct Remote(pub Weak<Admin>);
+
+impl Api for Remote {
+  fn answer(&self, user: User, request: Request<Bytes>) -> ApiAnswering<'_> {
+    Box::pin(async move {
+      let who = Who {
+        name: Some(user.name),
+        role: user.role,
+        client: Some(user.client),
+      };
+      match self.0.upgrade() {
+        Some(admin) => answer_to(&admin, &who, request).await,
+        None => refusal(StatusCode::SERVICE_UNAVAILABLE, "the gateway is stopping"),
+      }
     })
+  }
 }
 
 #[derive(Deserialize)]
@@ -143,29 +243,28 @@ enum What {
 }
 
 #[derive(Deserialize)]
-struct Who {
+struct SignedIn {
   user: String,
 }
 
-async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
+async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<Bytes>) -> Reply {
   let (parts, body) = request.into_parts();
   let expected = expected_version(&parts.headers)?;
-  let steps: Vec<&str> = parts.uri.path().trim_matches('/').split('/').collect();
-  let body = || async {
-    let body = tokio::time::timeout(TIMEOUT, Limited::new(body, LARGEST_BODY).collect())
-      .await
-      .map_err(|_| bad("the body did not come in time"))?
-      .map_err(|error| bad(&error.to_string()))?;
-    String::from_utf8(body.to_bytes().to_vec()).map_err(|_| bad("the body is not text"))
-  };
-  match (parts.method.clone(), steps.as_slice()) {
+  let title = who.title();
+  let body = || String::from_utf8(body.to_vec()).map_err(|_| bad("the body is not text"));
+  match (parts.method.clone(), steps) {
     (Method::GET, ["status"]) => {
       let status = admin.status();
       if parts.uri.query() == Some("format=text") {
-        let version = admin.history().await.first().map_or(0, |now| now.number);
-        return Ok(as_text(show::text(&status, version)));
+        let others = admin.others();
+        let text = show::text(&status, admin.number(), others.as_ref());
+        return Ok(as_text(text));
       }
-      serde_json::to_value(&status)
+      let mut status = serde_json::to_value(&status);
+      if let (Ok(Value::Object(status)), Some(others)) = (&mut status, admin.others()) {
+        status.insert("cluster".to_owned(), json!(others));
+      }
+      status
         .map(|status| as_json(&status))
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
     }
@@ -181,18 +280,27 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
       Ok(response)
     }
     (Method::PUT, ["config"]) => {
-      let text = body().await?;
-      applied(admin.change("the API", expected, |_| Ok(text)).await)
+      let text = body()?;
+      applied(admin.change(title, expected, |_| Ok(text.clone())).await)
     }
-    (Method::POST, ["config", "check"]) => match Config::parse(&body().await?) {
+    (Method::POST, ["config", "check"]) => match admin.parse(&body()?) {
       Ok(_) => Ok(as_json(&json!({ "good": true }))),
-      Err(error) => Err(refused(&error.to_string())),
+      Err(error) => Err(refused(&error)),
+    },
+    (Method::POST, ["handover"]) => match handover::offer(admin).await {
+      Ok(place) => Ok(as_text(place)),
+      Err(error) => Err((StatusCode::CONFLICT, error)),
+    },
+    (Method::POST, ["upgrade"]) => match handover::upgrade(admin).await {
+      Ok(done) => Ok(as_text(done)),
+      Err(error) => Err((StatusCode::CONFLICT, error)),
     },
     (Method::POST, ["config", "reload"]) => applied(admin.reload().await),
     (Method::POST, ["config", "save"]) => match admin.save().await {
       Ok(()) => Ok(as_json(&json!({ "saved": true }))),
       Err(error) => Err((StatusCode::INTERNAL_SERVER_ERROR, error)),
     },
+    (Method::GET, ["changes"]) => Ok(as_json(&json!(admin.changes()))),
     (Method::GET, ["history"]) => {
       let history = admin.history().await;
       let list: Vec<Value> = history
@@ -201,7 +309,7 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
           json!({
             "version": version.number,
             "from": version.from,
-            "seconds_ago": version.age().as_secs(),
+            "seconds_ago": age(version).as_secs(),
           })
         })
         .collect();
@@ -217,25 +325,25 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
     }
     (Method::POST, ["history", number]) => {
       let number = number.parse().map_err(|_| not_found())?;
-      applied(admin.return_to(number).await)
+      applied(admin.return_to(title, number).await)
     }
     (Method::POST, ["pools", pool, "servers"]) => {
-      let new: NewServer = from_json(&body().await?)?;
+      let new: NewServer = from_json(&body()?)?;
       let change: Change = serde_json::from_value(Value::Object(new.change))
         .map_err(|error| bad(&error.to_string()))?;
-      let from = format!("the API: new server {} in {pool}", new.address);
+      let from = format!("{title}: new server {} in {pool}", new.address);
       let add = |text: &str| edit::add_server(text, pool, &new.address, &change);
       applied(admin.change(&from, expected, add).await)
     }
     (Method::PATCH, ["pools", pool, "servers", address]) => {
-      let text = body().await?;
+      let text = body()?;
       let change: Change = from_json(&text)?;
-      let from = format!("the API: {address} in {pool}: {}", text.trim());
+      let from = format!("{title}: {address} in {pool}: {}", text.trim());
       let edit = |text: &str| edit::change_server(text, pool, address, &change);
       applied(admin.change(&from, expected, edit).await)
     }
     (Method::DELETE, ["pools", pool, "servers", address]) => {
-      let from = format!("the API: without {address} in {pool}");
+      let from = format!("{title}: without {address} in {pool}");
       let remove = |text: &str| edit::remove_server(text, pool, address);
       applied(admin.change(&from, expected, remove).await)
     }
@@ -246,7 +354,7 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
         .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
     (Method::PATCH, ["tables", table]) => {
-      let changes: BTreeMap<String, Option<String>> = from_json(&body().await?)?;
+      let changes: BTreeMap<String, Option<String>> = from_json(&body()?)?;
       for (key, value) in changes {
         let change = admin.gateway().change_table(table, &key, value).await;
         change.map_err(|error| refused(&error))?;
@@ -254,7 +362,7 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
       Ok(as_json(&json!({ "changed": true })))
     }
     (Method::POST, ["caches", cache, "purge"]) => {
-      let what: What = from_json(&body().await?)?;
+      let what: What = from_json(&body()?)?;
       let purge = match what {
         What::All(true) => Purge::All,
         What::All(false) => return Err(bad("all can only be true")),
@@ -268,8 +376,8 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
         .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
     (Method::POST, ["sign-ins", sign_in, "sign-out"]) => {
-      let who: Who = from_json(&body().await?)?;
-      let ended = admin.gateway().sign_out(sign_in, &who.user);
+      let signed_in: SignedIn = from_json(&body()?)?;
+      let ended = admin.gateway().sign_out(sign_in, &signed_in.user).await;
       ended
         .map(|count| as_json(&json!({ "ended": count })))
         .map_err(|error| (StatusCode::NOT_FOUND, error))
@@ -281,13 +389,13 @@ async fn route(admin: &Admin, request: Request<Incoming>) -> Reply {
         .map_err(|error| (StatusCode::NOT_FOUND, error))
     }
     (Method::POST, ["explain"]) => {
-      let asked = from_json(&body().await?)?;
+      let asked = from_json(&body()?)?;
       look::explain(admin.gateway(), asked)
         .map(as_text)
         .map_err(|error| bad(&error))
     }
     (Method::POST, ["capture"]) => {
-      let asked = from_json(&body().await?)?;
+      let asked = from_json(&body()?)?;
       let lines = look::capture(admin.gateway(), asked).await;
       lines.map(as_text).map_err(|error| bad(&error))
     }
@@ -320,6 +428,7 @@ fn applied(result: Result<Applied, Refused>) -> Reply {
     Err(outdated @ Refused::Outdated(_)) => {
       Err((StatusCode::PRECONDITION_FAILED, outdated.to_string()))
     }
+    Err(busy @ Refused::Busy) => Err((StatusCode::CONFLICT, busy.to_string())),
     Err(Refused::Config(reason)) => Err(refused(&reason)),
   }
 }
@@ -336,16 +445,16 @@ fn not_found() -> (StatusCode, String) {
   (StatusCode::NOT_FOUND, "there is no such thing".to_owned())
 }
 
-fn as_json(value: &Value) -> Response<Full<Bytes>> {
+fn as_json(value: &Value) -> Response<Bytes> {
   with_type(format!("{value}\n"), "application/json")
 }
 
-fn as_text(text: String) -> Response<Full<Bytes>> {
+fn as_text(text: String) -> Response<Bytes> {
   with_type(text, "text/plain; charset=utf-8")
 }
 
-fn with_type(body: String, kind: &'static str) -> Response<Full<Bytes>> {
-  let mut response = Response::new(Full::from(body));
+fn with_type(body: String, kind: &'static str) -> Response<Bytes> {
+  let mut response = Response::new(Bytes::from(body));
   response
     .headers_mut()
     .insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));

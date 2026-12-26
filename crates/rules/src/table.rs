@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use limentin_base::Name;
 use limentin_config::{Network, Table, TableKind, Template, read_range};
@@ -24,9 +24,13 @@ struct One {
 type Changes = Arc<RwLock<Changed>>;
 type Stamp = (SystemTime, u64);
 
+/// A change as gateways tell each other: the table, the key, the value and when it was made, in
+/// milliseconds since 1970.
+pub type TableChange = (String, String, Option<String>, u64);
+
 #[derive(Default)]
 struct Changed {
-  written: BTreeMap<String, Option<String>>,
+  written: BTreeMap<String, (Option<String>, u64)>,
   /// `written`, or the config with it, ready to be asked.
   read: Option<Read>,
 }
@@ -102,16 +106,52 @@ impl Tables {
   ///
   /// # Errors
   /// When there is no such table, or it can't have this key.
-  pub fn change(&self, name: &str, key: &str, value: Option<String>) -> Result<(), String> {
-    let one = self.one(name)?;
-    one.settings.kind.check(key)?;
+  pub fn change(
+    &self,
+    name: &str,
+    key: &str,
+    value: Option<String>,
+  ) -> Result<TableChange, String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_millis());
+    let now = u64::try_from(now).unwrap_or(0);
+    let change = (name.to_owned(), key.to_owned(), value, now);
+    self.hear(change.clone())?;
+    Ok(change)
+  }
+
+  /// Makes a change that began on another gateway. The latest one counts.
+  ///
+  /// # Errors
+  /// When there is no such table, or it can't have this key.
+  pub fn hear(&self, (name, key, value, at): TableChange) -> Result<(), String> {
+    let one = self.one(&name)?;
+    one.settings.kind.check(&key)?;
     let entries = one.entries()?;
     {
       let mut changes = one.changes.write().unwrap_or_else(PoisonError::into_inner);
-      changes.written.insert(key.to_owned(), value);
+      let known = changes.written.get(&key);
+      if known.is_some_and(|known| (known.1, &known.0) >= (at, &value)) {
+        return Ok(());
+      }
+      changes.written.insert(key, (value, at));
     }
     one.refresh(entries);
     Ok(())
+  }
+
+  /// All changes since the start.
+  #[must_use]
+  pub fn changes(&self) -> Vec<TableChange> {
+    let mut all = Vec::new();
+    for (name, one) in &self.0 {
+      let changes = one.changes.read().unwrap_or_else(PoisonError::into_inner);
+      let written = changes.written.iter();
+      all.extend(
+        written.map(|(key, (value, at))| (name.to_string(), key.clone(), value.clone(), *at)),
+      );
+    }
+    all
   }
 
   /// All entries, with the changes.
@@ -135,8 +175,11 @@ impl Tables {
   }
 }
 
-fn apply(entries: &mut BTreeMap<String, String>, changes: &BTreeMap<String, Option<String>>) {
-  for (key, value) in changes {
+fn apply(
+  entries: &mut BTreeMap<String, String>,
+  changes: &BTreeMap<String, (Option<String>, u64)>,
+) {
+  for (key, (value, _)) in changes {
     match value {
       Some(value) => drop(entries.insert(key.clone(), value.clone())),
       None => drop(entries.remove(key)),

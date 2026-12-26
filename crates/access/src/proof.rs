@@ -36,6 +36,8 @@ pub struct Seen(Mutex<Used>);
 
 #[derive(Default)]
 struct Used {
+  /// For the other gateways, if there are any.
+  unsaid: Option<Vec<String>>,
   now: HashMap<String, ()>,
   before: HashMap<String, ()>,
   since: Duration,
@@ -50,7 +52,28 @@ impl Seen {
       used.before = std::mem::take(&mut used.now);
       used.since = now;
     }
-    !used.before.contains_key(&proof) && used.now.insert(proof, ()).is_none()
+    if used.before.contains_key(&proof) {
+      return false;
+    }
+    let is_new = used.now.insert(proof.clone(), ()).is_none();
+    if is_new && let Some(unsaid) = &mut used.unsaid {
+      unsaid.push(proof);
+    }
+    is_new
+  }
+
+  /// Proofs that came since the last time, for the other gateways.
+  pub fn news(&self) -> Vec<String> {
+    let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    used.unsaid.replace(Vec::new()).unwrap_or_default()
+  }
+
+  /// Another gateway saw this one.
+  pub fn hear(&self, proof: String) {
+    let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+    if used.now.len() < REMEMBERED {
+      used.now.insert(proof, ());
+    }
   }
 }
 

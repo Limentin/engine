@@ -425,8 +425,8 @@ mod tests {
     );
     assert_eq!(ask(web, "GET /page", &browser).await.status, "401");
     assert_eq!(ask(web, "GET /.sign-in/bye", "").await.status, "200");
-    assert_eq!(gateway.sign_out("staff", "kim"), Ok(0));
-    assert!(gateway.sign_out("other", "kim").is_err());
+    assert_eq!(gateway.sign_out("staff", "kim").await, Ok(0));
+    assert!(gateway.sign_out("other", "kim").await.is_err());
   }
 
   #[tokio::test]

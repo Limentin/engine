@@ -1,5 +1,6 @@
 //! The request path: from a client connection, through the config, to a backend and back.
 
+mod api;
 mod backend;
 mod cached;
 mod calls;
@@ -24,16 +25,23 @@ mod session;
 mod snapshot;
 mod streams;
 mod tell;
+mod together;
 mod tunnels;
 mod visit;
 mod web;
 
+pub use api::{Answering as ApiAnswering, Api, User};
 pub use explain::Question;
 pub use gateway::{
-  CertificateStatus, FilterStatus, Gateway, SignInStatus, Status, TlsStatus, VirtualServerStatus,
+  Before, CertificateStatus, FilterStatus, Gateway, SignInStatus, Status, TlsStatus,
+  VirtualServerStatus,
 };
 pub use limentin_cache::{CacheStatus, Purge, address as address_in_cache};
 pub use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};
 pub use limentin_devices::MqttStatus;
 pub use limentin_models::{AiStatus, McpStatus};
+pub use limentin_quic::{Elsewhere, Moved};
+pub use limentin_stream::{Place, Purpose, Sockets};
 pub use limentin_tunnels::ForwardProxyStatus;
+pub use limentin_webrtc::CallNews;
+pub use together::{Others, Parts, Said, Waiting};

@@ -1,14 +1,15 @@
 //! How a client gets back to the server it had before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, header};
 use limentin_base::Name;
 use limentin_config::Key;
+use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 /// Longer keys aren't kept, so that clients can't fill the memory.
@@ -17,6 +18,12 @@ const LONGEST_KEY: usize = 256;
 /// Signs sticky cookies.
 #[derive(Clone)]
 pub struct Secret(Vec<u8>);
+
+impl From<[u8; 32]> for Secret {
+  fn from(key: [u8; 32]) -> Self {
+    Self(key.to_vec())
+  }
+}
 
 impl Secret {
   /// The content of a file, or a new one that lasts until the gateway stops.
@@ -100,9 +107,28 @@ pub fn key(key: &Key, client: IpAddr, path: &str, headers: &HeaderMap) -> Option
   (!value.is_empty()).then(|| value.to_owned())
 }
 
+struct Entry {
+  server: SocketAddr,
+  /// In milliseconds since 1970. When two gateways chose at the same time, the later one is right.
+  chosen: u64,
+  until: Instant,
+  /// When the others were told last.
+  said: Instant,
+}
+
+/// Which client went where, as gateways tell each other.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StickyNews {
+  key: String,
+  server: SocketAddr,
+  chosen: u64,
+}
+
 /// Which client went where. It never holds more than `most` entries.
 pub struct Table {
-  entries: HashMap<String, (SocketAddr, Instant)>,
+  entries: HashMap<String, Entry>,
+  /// Whose server the other gateways don't know yet, if there are any.
+  unsaid: Option<HashSet<String>>,
   most: usize,
   lifetime: Duration,
 }
@@ -111,6 +137,7 @@ impl Table {
   pub fn new(most: usize, lifetime: Duration) -> Self {
     Self {
       entries: HashMap::new(),
+      unsaid: None,
       most,
       lifetime,
     }
@@ -128,47 +155,107 @@ impl Table {
 
   /// Every use makes an entry live longer.
   pub fn find(&mut self, key: &str, now: Instant) -> Option<SocketAddr> {
-    let (server, until) = self.entries.get_mut(key)?;
-    if *until <= now {
+    let entry = self.entries.get_mut(key)?;
+    if entry.until <= now {
       self.entries.remove(key);
       return None;
     }
-    *until = now + self.lifetime;
-    Some(*server)
+    entry.until = now + self.lifetime;
+    let server = entry.server;
+    // The others have to know now and then that it is still in use.
+    if now.duration_since(entry.said) > self.lifetime / 4 {
+      entry.said = now;
+      self.say(key);
+    }
+    Some(server)
+  }
+
+  fn say(&mut self, key: &str) {
+    if let Some(unsaid) = self.unsaid.as_mut().filter(|all| all.len() < self.most) {
+      unsaid.insert(key.to_owned());
+    }
+  }
+
+  /// What the other gateways don't know yet, or everything.
+  pub fn news(&mut self, everything: bool, now: Instant) -> Vec<StickyNews> {
+    let news = |(key, entry): (&String, &Entry)| StickyNews {
+      key: key.clone(),
+      server: entry.server,
+      chosen: entry.chosen,
+    };
+    if everything {
+      let all = self.entries.iter().filter(|(_, entry)| entry.until > now);
+      return all.map(news).collect();
+    }
+    let unsaid = self.unsaid.replace(HashSet::new()).unwrap_or_default();
+    let unsaid = unsaid
+      .iter()
+      .filter_map(|key| self.entries.get_key_value(key));
+    unsaid.map(news).collect()
+  }
+
+  /// Hears from another gateway.
+  pub fn hear(&mut self, news: StickyNews, now: Instant) {
+    let known = self
+      .entries
+      .get(&news.key)
+      .filter(|entry| entry.until > now);
+    if known.is_none_or(|known| (known.chosen, known.server) <= (news.chosen, news.server)) {
+      self.put(&news.key, news.server, news.chosen, now);
+    }
   }
 
   pub fn keep(&mut self, key: &str, server: SocketAddr, now: Instant) {
-    if key.is_empty() || key.len() > LONGEST_KEY {
+    let same = self.entries.get(key).filter(|entry| entry.server == server);
+    if same.is_some_and(|entry| entry.until > now) {
+      self.find(key, now);
       return;
     }
-    let until = now + self.lifetime;
-    if let Some(entry) = self.entries.get_mut(key) {
-      *entry = (server, until);
-      return;
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    let since = since.map_or(0, |since| since.as_millis());
+    if self.put(key, server, u64::try_from(since).unwrap_or(0), now) {
+      self.say(key);
+    }
+  }
+
+  fn put(&mut self, key: &str, server: SocketAddr, chosen: u64, now: Instant) -> bool {
+    if key.is_empty() || key.len() > LONGEST_KEY {
+      return false;
+    }
+    let entry = Entry {
+      server,
+      chosen,
+      until: now + self.lifetime,
+      said: now,
+    };
+    if let Some(known) = self.entries.get_mut(key) {
+      *known = entry;
+      return true;
     }
     if self.entries.len() >= self.most {
       self.make_room(now);
     }
-    self.entries.insert(key.to_owned(), (server, until));
+    self.entries.insert(key.to_owned(), entry);
+    true
   }
 
   /// Drops what has expired. If that is little, the oldest too, so that a full table isn't searched
   /// again for each new client.
   fn make_room(&mut self, now: Instant) {
-    self.entries.retain(|_, (_, until)| *until > now);
+    self.entries.retain(|_, entry| entry.until > now);
     let spare = (self.most / 10).max(1);
     if self.entries.len() + spare <= self.most {
       return;
     }
-    let mut ends: Vec<Instant> = self.entries.values().map(|(_, until)| *until).collect();
+    let mut ends: Vec<Instant> = self.entries.values().map(|entry| entry.until).collect();
     ends.sort_unstable();
     let surplus = (self.entries.len() + spare).saturating_sub(self.most);
     let Some(last) = surplus.checked_sub(1).and_then(|index| ends.get(index)) else {
       return;
     };
     let mut left = surplus;
-    self.entries.retain(|_, (_, until)| {
-      let goes = left > 0 && *until <= *last;
+    self.entries.retain(|_, entry| {
+      let goes = left > 0 && entry.until <= *last;
       left -= usize::from(goes);
       !goes
     });
@@ -226,6 +313,37 @@ mod tests {
     assert_eq!(table.find("a", start + second * 18), Some(server(1)));
     assert_eq!(table.find("a", start + second * 28), None);
     assert_eq!(table.len(), 0);
+  }
+
+  #[test]
+  fn two_gateways_send_a_client_to_the_same_server() {
+    let now = Instant::now();
+    let table = || Table::new(10, Duration::from_secs(8));
+    let (mut one, mut other) = (table(), table());
+    assert!(one.news(false, now).is_empty());
+    one.keep("a", server(1), now);
+    let news = one.news(false, now);
+    assert_eq!(news.len(), 1);
+    assert!(one.news(false, now).is_empty(), "it is told once");
+    news.iter().for_each(|news| other.hear(news.clone(), now));
+    assert_eq!(other.find("a", now), Some(server(1)));
+    assert!(other.news(false, now).is_empty(), "it isn't its own");
+    assert_eq!(other.news(true, now), news);
+    // Both chose at once: afterwards they agree.
+    let choice = |port, chosen| StickyNews {
+      key: "b".to_owned(),
+      server: server(port),
+      chosen,
+    };
+    one.hear(choice(1, 5), now);
+    one.hear(choice(2, 6), now);
+    other.hear(choice(2, 6), now);
+    other.hear(choice(1, 5), now);
+    assert_eq!(one.find("b", now), other.find("b", now));
+    // It is still in use, and the other one hears of it.
+    let later = now + Duration::from_secs(3);
+    one.find("a", later);
+    assert_eq!(one.news(false, later).len(), 1);
   }
 
   #[test]

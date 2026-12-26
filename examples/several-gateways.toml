@@ -1,0 +1,74 @@
+# Two gateways that work as one. The file is the same on both of them:
+#   limentin run several-gateways.toml --name left
+# Without --name, a gateway has the name of its computer.
+
+[cluster]
+# Whoever knows it belongs to them. Make one with `openssl rand -hex 32`. Up to four lines, the
+# newest first, so that it can be changed without a pause.
+secret_file = "/etc/limentin/cluster-secret"
+# Where they talk to each other, over TCP and UDP. `values` are what differs between them.
+members = [
+  { name = "left", address = "192.0.2.1:7946", values = { inside = "10.0.0.1" } },
+  { name = "right", address = "192.0.2.2:7946", values = { inside = "10.0.0.2" } },
+]
+# members_from = "gateways.internal:7946"   # instead: a name in DNS that stands for all of them
+# listen = "0.0.0.0:7946"          # if that isn't the address above
+silence_seconds = 3                # nothing came for so long: it is gone
+# same_config = false              # each gets its config from elsewhere
+
+# Addresses that one of them has, and the other one when that one is gone. Linux only, and the
+# gateway needs the rights CAP_NET_ADMIN and CAP_NET_RAW.
+[[cluster.addresses]]
+address = "192.0.2.10/24"
+interface = "eth0"
+first = "left"                     # it gets it back. Without this, the address stays where it is
+
+[[cluster.addresses]]
+address = "192.0.2.11/24"
+interface = "eth0"
+first = "right"
+
+# --- The config API ---
+
+[admin]
+# Only for whoever runs the gateway: limentin status|reload|save|upgrade|changes <socket>
+socket = "/run/limentin/admin.sock"
+# A line for each change, and for each that was refused.
+change_log = "/var/log/limentin/changes.log"
+# For everybody else, by the route with `admin` below. viewer: only looks. operator: also drains
+# servers, changes tables, purges and signs out. admin: also changes the config.
+users = [
+  { name = "vera", role = "viewer" },
+  { name = "omar@example.com", role = "operator" },
+  { name = "adam@example.com", role = "admin" },
+]
+
+[[virtual_servers]]
+name = "admin"
+listen = "${gateway.inside}:8443"
+# These rules find out who it is. A sign-in, a token or a certificate does too.
+rules = [{ api_key = "staff" }]
+routes = [{ path = "/", admin = true }]
+
+[[api_keys]]
+name = "staff"
+file = "/etc/limentin/staff-keys"
+
+# --- The site ---
+
+[[virtual_servers]]
+name = "shop"
+listen = ["192.0.2.10:80", "192.0.2.11:80"]
+rules = [{ limit = "per-client" }]
+routes = [{ path = "/", pool = "shop" }]
+
+# All gateways count together.
+[[limiters]]
+name = "per-client"
+by = "${client}"
+requests = 20
+
+[[pools]]
+name = "shop"
+servers = ["10.0.1.1:8000", "10.0.1.2:8000"]
+sticky = { by = "header:x-session" }   # both know who belongs where

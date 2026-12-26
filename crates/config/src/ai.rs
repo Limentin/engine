@@ -17,7 +17,6 @@ use crate::check_stream::check_http_pool;
 use crate::file_ai as file;
 use crate::rule::Share;
 
-/// Models that clients can ask for on some routes.
 /// Chooses a server of the pool for each request: an endpoint picker of the Gateway API Inference
 /// Extension.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -31,6 +30,7 @@ pub struct Picker {
   pub largest_request: usize,
 }
 
+/// Models that clients can ask for on some routes.
 #[derive(Clone, Debug)]
 pub struct Ai {
   pub name: Name,

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,35 @@ pub struct Keys<V> {
 struct Entry<V> {
   value: V,
   used: Instant,
+}
+
+/// The keys with something that the other gateways don't know yet. Without others, it costs nothing.
+#[derive(Default)]
+pub struct Unsaid {
+  is_on: AtomicBool,
+  keys: Mutex<Vec<String>>,
+}
+
+impl Unsaid {
+  pub fn start(&self) {
+    self.is_on.store(true, Ordering::Relaxed);
+  }
+
+  /// `count` belongs to the key, and is locked with it.
+  pub fn count(&self, key: &str, count: &mut u32) {
+    if !self.is_on.load(Ordering::Relaxed) {
+      return;
+    }
+    if *count == 0 {
+      let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+      keys.push(key.to_owned());
+    }
+    *count = count.saturating_add(1);
+  }
+
+  pub fn take(&self) -> Vec<String> {
+    std::mem::take(&mut *self.keys.lock().unwrap_or_else(PoisonError::into_inner))
+  }
 }
 
 impl<V> Keys<V> {
@@ -68,6 +98,14 @@ impl<V> Keys<V> {
 
   pub fn look<R>(&self, key: &str, work: impl FnOnce(&V) -> R) -> Option<R> {
     self.part(key)?.get(key).map(|entry| work(&entry.value))
+  }
+
+  /// Changes the value of a key that is there, without counting that as a use.
+  pub fn change<R>(&self, key: &str, work: impl FnOnce(&mut V) -> R) -> Option<R> {
+    self
+      .part(key)?
+      .get_mut(key)
+      .map(|entry| work(&mut entry.value))
   }
 
   /// Looks at all of them, in no order.

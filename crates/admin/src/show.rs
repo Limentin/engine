@@ -5,9 +5,42 @@ use std::fmt::Write;
 use limentin_proxy::{
   AiStatus, CacheStatus, ForwardProxyStatus, McpStatus, MqttStatus, Status, Sum, WebRtcStatus,
 };
+use limentin_share::ShareStatus;
 
-pub fn text(status: &Status, version: u64) -> String {
+pub fn text(status: &Status, version: u64, others: Option<&ShareStatus>) -> String {
   let mut out = format!("config {version}\n");
+  if let Some(others) = others {
+    let mut rows = vec![
+      [
+        "GATEWAY",
+        "ADDRESS",
+        "STATE",
+        "SECONDS",
+        "ROUND TRIP",
+        "CONFIG",
+      ]
+      .map(str::to_owned)
+      .to_vec(),
+    ];
+    let own = [&others.name, "", "this one", "", "", &version.to_string()];
+    rows.push(own.map(str::to_owned).to_vec());
+    for other in &others.others {
+      let member = &other.member;
+      let trip = member.round_trip_ms.filter(|_| member.is_here);
+      rows.push(vec![
+        member.name.clone(),
+        member.address.clone(),
+        if member.is_here { "here" } else { "gone" }.to_owned(),
+        member.seconds.to_string(),
+        trip.map_or_else(String::new, |trip| format!("{trip:.1} ms")),
+        other
+          .config
+          .map_or_else(String::new, |number| number.to_string()),
+      ]);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+  }
   let mut rows = vec![
     [
       "VIRTUAL SERVER",

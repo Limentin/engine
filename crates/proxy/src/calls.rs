@@ -37,7 +37,8 @@ impl Announcer {
   pub fn new(visit: &Visit<'_>, pool: &Name, door: Arc<Door>, taken: Arc<Taken>) -> Option<Self> {
     let known = &visit.known;
     let start = Start {
-      virtual_server: known.virtual_server.clone(),
+      virtual_server: known.virtual_server.as_ref().map(ToString::to_string),
+      pool: pool.to_string(),
       route: known.route.clone(),
       request_id: known.request_id().to_owned(),
       client: known.client,
@@ -49,7 +50,7 @@ impl Announcer {
     let (held, begin) = (Arc::clone(&taken), start.clone());
     let keeper = move || Keeper {
       gateway: gateway.clone(),
-      _taken: Arc::clone(&held),
+      _taken: Some(Arc::clone(&held)),
       dial: dial.clone(),
       start: begin.clone(),
     };

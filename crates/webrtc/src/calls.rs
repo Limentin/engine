@@ -1,5 +1,7 @@
 //! The calls that were announced. Only their packets get in.
 
+mod together;
+
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -11,9 +13,12 @@ use aws_lc_rs::rand;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
+pub use self::together::CallNews;
+use self::together::Unsaid;
 use crate::rtp::{StreamReport, Streams};
 use crate::sdp::Description;
 use crate::stun::{Id, Kind, Message, Sender};
+use serde::{Deserialize, Serialize};
 
 /// Names of one call. Each new start of its connection checks brings another one.
 const MOST_LEGS: usize = 16;
@@ -21,7 +26,7 @@ const MOST_LEGS: usize = 16;
 const MOST_CHECKS: usize = 32;
 
 /// One end of a connection: how the server names it, and the password that signs its checks.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Leg {
   pub name: String,
   pub password: String,
@@ -80,6 +85,9 @@ pub trait Host: Send + Sync {
 
   /// Called once.
   fn is_over(&self, report: &Report);
+
+  /// What another gateway needs to make the same one.
+  fn about(&self) -> String;
 }
 
 /// Why a call can't be announced.
@@ -203,6 +211,8 @@ pub struct Call {
   bytes_to_client: AtomicU64,
   quality: Mutex<Quality>,
   over: watch::Sender<Option<End>>,
+  /// Another gateway knows more about it.
+  is_from_another: bool,
   host: Box<dyn Host>,
 }
 
@@ -211,6 +221,26 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Call {
+  fn new(id: u128, server: String, home: SocketAddr, owner: IpAddr, host: Box<dyn Host>) -> Self {
+    Self {
+      id,
+      server,
+      home,
+      owner,
+      started: Instant::now(),
+      silent: Mutex::new(Some(Instant::now())),
+      paths: AtomicUsize::new(0),
+      all_paths: AtomicUsize::new(0),
+      client: Mutex::new(None),
+      bytes_from_client: AtomicU64::new(0),
+      bytes_to_client: AtomicU64::new(0),
+      quality: Mutex::default(),
+      over: watch::Sender::new(None),
+      is_from_another: true,
+      host,
+    }
+  }
+
   /// Opens a way to its server.
   ///
   /// # Errors
@@ -296,7 +326,8 @@ impl Call {
       over.get_or_insert(end);
       is_first
     });
-    if is_first {
+    let had_none = self.all_paths.load(Ordering::Relaxed) == 0;
+    if is_first && !(self.is_from_another && had_none) {
       self.host.is_over(&self.report());
     }
   }
@@ -332,6 +363,21 @@ struct Inner {
   clients: HashMap<IpAddr, usize>,
   /// Of the calls that are over.
   over: [Sum; 2],
+  /// For the other gateways, if there are any.
+  unsaid: Option<Unsaid>,
+}
+
+impl Inner {
+  fn add(&mut self, call: Call) -> Arc<Call> {
+    let call = Arc::new(call);
+    let known = Known {
+      call: Arc::clone(&call),
+      names: HashSet::new(),
+    };
+    self.calls.insert(call.id, known);
+    *self.clients.entry(call.owner).or_default() += 1;
+    call
+  }
 }
 
 struct Known {
@@ -371,29 +417,11 @@ impl Calls {
     }
     let id = u128::from_be_bytes(id);
     self.announced.fetch_add(1, Ordering::Relaxed);
-    let call = Arc::new(Call {
-      id,
-      server,
-      home,
-      owner: client,
-      started: Instant::now(),
-      silent: Mutex::new(Some(Instant::now())),
-      paths: AtomicUsize::new(0),
-      all_paths: AtomicUsize::new(0),
-      client: Mutex::new(None),
-      bytes_from_client: AtomicU64::new(0),
-      bytes_to_client: AtomicU64::new(0),
-      quality: Mutex::default(),
-      over: watch::Sender::new(None),
-      host,
-    });
-    let known = Known {
-      call: Arc::clone(&call),
-      names: HashSet::new(),
+    let call = Call {
+      is_from_another: false,
+      ..Call::new(id, server, home, client, host)
     };
-    inner.calls.insert(id, known);
-    *inner.clients.entry(client).or_default() += 1;
-    Ok(call)
+    Ok(inner.add(call))
   }
 
   /// Whether a client can have one more call, before a server is asked for it.
@@ -444,6 +472,11 @@ impl Calls {
 
   /// Adds what a new description says about a call.
   pub fn describe(&self, call: &Call, said: &Description) {
+    self.describe_here(call, said);
+    lock(&self.inner).say(call.id);
+  }
+
+  fn describe_here(&self, call: &Call, said: &Description) {
     lock(&call.quality).clocks.extend(&said.clocks);
     let mut inner = lock(&self.inner);
     let inner = &mut *inner;
@@ -484,6 +517,7 @@ impl Calls {
       }
     };
     inner.names.iter_mut().for_each(of_call);
+    inner.say(id);
   }
 
   /// The call of a connection check, if it is signed for one.
@@ -534,6 +568,12 @@ impl Calls {
   }
 
   pub fn end(&self, id: u128, end: End) {
+    let limits = *lock(&self.limits);
+    lock(&self.inner).say_over(id, end, limits);
+    self.end_here(id, end);
+  }
+
+  fn end_here(&self, id: u128, end: End) {
     let mut inner = lock(&self.inner);
     let Some(known) = inner.calls.remove(&id) else {
       return;
@@ -622,6 +662,10 @@ mod tests {
 
     fn is_over(&self, report: &Report) {
       lock(&self.0).push(report.clone());
+    }
+
+    fn about(&self) -> String {
+      String::new()
     }
   }
 
