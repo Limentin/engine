@@ -9,9 +9,9 @@ use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
 use crate::{
-  Balance, Config, Health, HealthRequest, HostPattern, Key, Limits, Listener, Network, Passive,
-  Pool, ProxyProtocol, Queue, Retry, Route, Server, ServerState, Sticky, StickyBy, Unavailable,
-  VirtualServer, file,
+  Acme, Balance, Certificate, ClientCertificates, Config, Health, HealthRequest, HostPattern, Key,
+  Limits, Listener, Network, Passive, Pool, PoolTls, PostQuantum, ProxyProtocol, Queue, Retry,
+  Route, Server, ServerState, Sticky, StickyBy, Tls, TlsVersion, Unavailable, VirtualServer, file,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -94,8 +94,33 @@ pub fn check(file: file::File) -> Result<Config> {
     .iter()
     .flat_map(|server| server.listen.iter().copied())
     .collect();
+  let acme = file.acme.map(check_acme).transpose()?;
+  let mut certificates: Vec<Certificate> = Vec::new();
+  for certificate in file.certificates {
+    let name = check_name("certificate", &certificate.name)?;
+    if certificates.iter().any(|other| other.name == name) {
+      return wrong(format!("two certificates are named {name}"));
+    }
+    certificates.push(check_certificate(name, certificate, acme.as_ref())?);
+  }
+  let listeners = check_listeners(
+    file.listeners,
+    &used,
+    &written,
+    &certificates,
+    !trusted_proxies.is_empty(),
+  )?;
+  let in_use = |name: &Name| {
+    let mut tls = listeners
+      .iter()
+      .filter_map(|listener| listener.tls.as_ref());
+    tls.any(|tls| tls.certificates.contains(name))
+  };
+  certificates.retain(|certificate| in_use(&certificate.name));
   Ok(Config {
-    listeners: check_listeners(file.listeners, &used, &written, !trusted_proxies.is_empty())?,
+    listeners,
+    certificates,
+    acme,
     virtual_servers,
     pools,
     trusted_proxies,
@@ -130,6 +155,7 @@ fn check_listeners(
   listeners: Vec<file::Listener>,
   used: &HashSet<SocketAddr>,
   written: &HashSet<SocketAddr>,
+  certificates: &[Certificate],
   trusts_someone: bool,
 ) -> Result<Vec<Listener>> {
   let mut checked: Vec<Listener> = Vec::new();
@@ -149,7 +175,13 @@ fn check_listeners(
         "{what}: proxy_protocol needs trusted_proxies, or every client could choose its address"
       ));
     }
+    let tls = listener
+      .tls
+      .map(|tls| check_tls(&what, tls, certificates))
+      .transpose()?;
     checked.push(Listener {
+      http2: listener.http2.unwrap_or(tls.is_some()),
+      tls,
       address,
       proxy_protocol: listener.proxy_protocol,
       backlog: above_zero(&format!("{what}: backlog"), listener.backlog)?,
@@ -172,8 +204,148 @@ fn check_listeners(
     keepalive: true,
     receive_buffer: None,
     send_buffer: None,
+    http2: false,
+    tls: None,
   }));
   Ok(checked)
+}
+
+fn check_acme(acme: file::Acme) -> Result<Acme> {
+  if !acme.terms_agreed {
+    return wrong(
+      "acme: read the terms of the authority, then write terms_agreed = true".to_owned(),
+    );
+  }
+  if !acme.directory.starts_with("https://") {
+    return wrong(format!("acme: {:?} is not a directory", acme.directory));
+  }
+  Ok(Acme {
+    folder: acme.folder.into(),
+    contact: acme.contact,
+    directory: acme.directory,
+    authorities: acme.authorities.map(PathBuf::from),
+    dns_command: acme.dns_command.map(PathBuf::from),
+    dns_wait: Duration::from_secs(u64::from(acme.dns_seconds)),
+  })
+}
+
+fn check_certificate(
+  name: Name,
+  certificate: file::Certificate,
+  acme: Option<&Acme>,
+) -> Result<Certificate> {
+  let what = format!("certificate {name}");
+  let (chain, key) = match (certificate.certificate, certificate.key) {
+    (Some(chain), Some(key)) if certificate.hosts.is_empty() => (chain.into(), key.into()),
+    (None, None) if !certificate.hosts.is_empty() => {
+      let Some(acme) = acme else {
+        return wrong(format!(
+          "{what}: automatic certificates need an [acme] table"
+        ));
+      };
+      for host in &certificate.hosts {
+        let Some(pattern) = check_host(host).filter(|_| host.contains('.')) else {
+          return wrong(format!("{what}: {host:?} is not a public host"));
+        };
+        if matches!(pattern, HostPattern::Below(_)) && acme.dns_command.is_none() {
+          return wrong(format!("{what}: {host} needs a dns_command under [acme]"));
+        }
+      }
+      // One file for both, so that a new pair is there at once or not at all.
+      let file = acme.folder.join(format!("{name}.pem"));
+      (file.clone(), file)
+    }
+    _ => {
+      return wrong(format!(
+        "{what}: write certificate and key, or hosts for an automatic one"
+      ));
+    }
+  };
+  Ok(Certificate {
+    name,
+    chain,
+    key,
+    ocsp: certificate.ocsp.map(PathBuf::from),
+    automatic: certificate
+      .hosts
+      .iter()
+      .map(|host| host.to_ascii_lowercase())
+      .collect(),
+  })
+}
+
+fn check_tls(what: &str, tls: file::Tls, known: &[Certificate]) -> Result<Tls> {
+  let mut certificates = Vec::new();
+  for name in &tls.certificates {
+    let name = check_name("certificate", name)?;
+    if !known.iter().any(|certificate| certificate.name == name) {
+      return wrong(format!("{what}: there is no certificate named {name}"));
+    }
+    certificates.push(name);
+  }
+  if certificates.is_empty() {
+    return wrong(format!("{what}: tls needs at least one certificate"));
+  }
+  Ok(Tls {
+    certificates,
+    min_version: check_version(what, &tls.min_version)?,
+    post_quantum: check_post_quantum(what, &tls.post_quantum, &tls.min_version)?,
+    client_certificates: tls.client_certificates.map(|clients| ClientCertificates {
+      authorities: clients.authorities.into(),
+      required: clients.required,
+      revoked: clients.revoked.map(PathBuf::from),
+    }),
+  })
+}
+
+fn check_version(what: &str, text: &str) -> Result<TlsVersion> {
+  match text {
+    "1.2" => Ok(TlsVersion::V1_2),
+    "1.3" => Ok(TlsVersion::V1_3),
+    other => wrong(format!("{what}: min_version is 1.2 or 1.3, not {other:?}")),
+  }
+}
+
+fn check_post_quantum(what: &str, text: &str, min_version: &str) -> Result<PostQuantum> {
+  match text {
+    "required" if min_version != "1.3" => wrong(format!(
+      "{what}: post_quantum = \"required\" needs min_version = \"1.3\", older versions can't do it"
+    )),
+    "required" => Ok(PostQuantum::Required),
+    "preferred" => Ok(PostQuantum::Preferred),
+    "off" => Ok(PostQuantum::Off),
+    other => wrong(format!(
+      "{what}: post_quantum is required, preferred or off, not {other:?}"
+    )),
+  }
+}
+
+fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
+  let what = format!("{what}: tls");
+  let name = match tls.name {
+    None => None,
+    Some(name) => match check_host(&name) {
+      Some(HostPattern::Exact(name)) => Some(name),
+      _ => return wrong(format!("{what}: {name:?} is not the name of a server")),
+    },
+  };
+  if !tls.verify && (tls.authorities.is_some() || name.is_some()) {
+    return wrong(format!(
+      "{what}: with verify = false, name and authorities would do nothing"
+    ));
+  }
+  Ok(PoolTls {
+    name,
+    authorities: tls.authorities.map(PathBuf::from),
+    verify: tls.verify,
+    client: match (tls.certificate, tls.key) {
+      (None, None) => None,
+      (Some(certificate), Some(key)) => Some((certificate.into(), key.into())),
+      _ => return wrong(format!("{what}: certificate and key belong together")),
+    },
+    min_version: check_version(&what, &tls.min_version)?,
+    post_quantum: check_post_quantum(&what, &tls.post_quantum, &tls.min_version)?,
+  })
 }
 
 fn check_pool(pool: file::Pool) -> Result<Pool> {
@@ -217,7 +389,21 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
   if retry.attempts > MOST_ATTEMPTS {
     return wrong(format!("{what}: at most {MOST_ATTEMPTS} attempts"));
   }
+  let tls = pool.tls.map(|tls| check_pool_tls(&what, tls)).transpose()?;
+  let http2 = pool.http2.unwrap_or(tls.is_some());
+  if pool
+    .health
+    .as_ref()
+    .is_some_and(|health| health.grpc.is_some())
+    && !http2
+  {
+    return wrong(format!(
+      "{what}: a health check with grpc needs http2 = true"
+    ));
+  }
   Ok(Pool {
+    http2,
+    tls,
     servers,
     balance,
     sticky: pool
@@ -397,6 +583,12 @@ fn check_health(what: &str, health: &file::Health) -> Result<Health> {
       health.statuses
     ));
   };
+  if health.grpc.is_some() && (health.path.is_some() || health.host.is_some()) {
+    return wrong(format!("{what}: write either path or grpc"));
+  }
+  if health.grpc.as_ref().is_some_and(|name| name.len() > 127) {
+    return wrong(format!("{what}: the name for grpc is too long"));
+  }
   let http = match (&health.path, &health.host) {
     (None, None) => None,
     (None, Some(_)) => return wrong(format!("{what}: host needs a path")),
@@ -419,6 +611,7 @@ fn check_health(what: &str, health: &file::Health) -> Result<Health> {
   };
   Ok(Health {
     http,
+    grpc: health.grpc.clone(),
     interval: seconds(
       &format!("{what}: interval_seconds"),
       health.interval_seconds,
@@ -518,6 +711,10 @@ fn check_routes(
       path,
       pool,
       strip_prefix: route.strip_prefix,
+      idle: route
+        .idle_seconds
+        .map(|value| seconds(&format!("virtual server {server}: idle_seconds"), value))
+        .transpose()?,
     });
   }
   Ok(routes)
@@ -783,6 +980,83 @@ mod tests {
         .expect_err(to)
         .to_string();
       assert!(error.contains(words), "{error:?} doesn't say {words:?}");
+    }
+  }
+
+  #[test]
+  fn a_listener_takes_known_certificates_and_offers_http2() {
+    const TLS: &str = r#"
+      [[certificates]]
+      name = "a"
+      certificate = "a.pem"
+      key = "a.key"
+      [[certificates]]
+      name = "unused"
+      certificate = "b.pem"
+      key = "b.key"
+      [[listeners]]
+      address = "127.0.0.1:8080"
+      tls = { certificates = ["a"], min_version = "1.3" }
+    "#;
+    let parse = |tls: &str| Config::parse(&format!("{GOOD}{tls}"));
+    let config = parse(TLS).expect("a good config");
+    assert!(config.listeners.iter().all(|listener| listener.http2));
+    assert_eq!(config.certificates.len(), 1);
+    for (from, to, words) in [
+      ("[\"a\"]", "[\"c\"]", "no certificate named c"),
+      (
+        "\"1.3\"",
+        "\"1.2\", post_quantum = \"required\"",
+        "needs min_version",
+      ),
+      ("[\"a\"]", "[]", "at least one certificate"),
+      ("\"1.3\"", "\"1.1\"", "1.2 or 1.3"),
+      ("\"unused\"", "\"a\"", "two certificates"),
+    ] {
+      let error = parse(&TLS.replace(from, to)).expect_err(words).to_string();
+      assert!(error.contains(words), "{error}");
+    }
+  }
+
+  #[test]
+  fn automatic_certificates_need_an_authority() {
+    const AUTOMATIC: &str = r#"
+      [acme]
+      folder = "/f"
+      terms_agreed = true
+      [[certificates]]
+      name = "a"
+      hosts = ["A.com"]
+      [[listeners]]
+      address = "127.0.0.1:8080"
+      tls = { certificates = ["a"] }
+    "#;
+    let parse = |text: &str| Config::parse(&format!("{GOOD}{text}"));
+    let config = parse(AUTOMATIC).expect("a good config");
+    let certificate = config.certificates.first().expect("one");
+    assert_eq!(certificate.automatic, ["a.com"]);
+    assert_eq!(certificate.chain, PathBuf::from("/f/a.pem"));
+    for (from, to, words) in [
+      ("\"A.com\"", "\"*.a.com\"", "dns_command"),
+      ("\"A.com\"", "\"localhost\"", "public host"),
+      ("terms_agreed = true", "terms_agreed = false", "terms"),
+      ("hosts = [\"A.com\"]", "", "write certificate and key"),
+      (
+        "hosts = [\"A.com\"]",
+        "hosts = [\"A.com\"]\nkey = \"k\"",
+        "write certificate and key",
+      ),
+      (
+        "[acme]\n      folder = \"/f\"\n      terms_agreed = true",
+        "",
+        "[acme] table",
+      ),
+    ] {
+      assert!(AUTOMATIC.contains(from), "{from}");
+      let error = parse(&AUTOMATIC.replace(from, to))
+        .expect_err(words)
+        .to_string();
+      assert!(error.contains(words), "{error}");
     }
   }
 }

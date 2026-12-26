@@ -1,17 +1,24 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
-use limentin_base::log;
+use limentin_acme::{Challenges, needs_renewal, obtain};
+use limentin_base::{Name, log};
 use limentin_config::Config;
 use limentin_upstream::PoolStatus;
 use serde::Serialize;
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::{sleep, timeout};
 
 use crate::listen::{Places, Running, open};
 use crate::snapshot::Snapshot;
+
+const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
+const FIRST_WAIT: Duration = Duration::from_secs(60);
+const LONGEST_WAIT: Duration = Duration::from_secs(6 * 60 * 60);
+const WARN_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The running gateway: its config, and the addresses it has open.
 pub struct Gateway {
@@ -19,6 +26,7 @@ pub struct Gateway {
   /// Held while a config is applied, so that two never mix.
   addresses: Mutex<Addresses>,
   pub(crate) places: Places,
+  pub(crate) challenges: Challenges,
 }
 
 #[derive(Default)]
@@ -30,8 +38,28 @@ struct Addresses {
 
 #[derive(Debug, Serialize)]
 pub struct Status {
+  pub certificates: Vec<CertificateStatus>,
+  /// Addresses with TLS.
+  pub tls: Vec<TlsStatus>,
   pub virtual_servers: Vec<VirtualServerStatus>,
   pub pools: Vec<PoolStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CertificateStatus {
+  pub name: String,
+  pub hosts: Vec<String>,
+  pub issuer: String,
+  pub days_left: u64,
+  pub ends_soon: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TlsStatus {
+  pub address: SocketAddr,
+  pub connections: u64,
+  /// Those whose keys a quantum computer can't find.
+  pub post_quantum: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -57,8 +85,11 @@ impl Gateway {
       snapshot: RwLock::new(Arc::new(snapshot)),
       addresses: Mutex::new(Addresses::default()),
       places,
+      challenges: Challenges::default(),
     });
     gateway.apply(config).await?;
+    tokio::spawn(look_after_certificates(Arc::downgrade(&gateway)));
+    tokio::spawn(renew_certificates(Arc::downgrade(&gateway)));
     Ok(gateway)
   }
 
@@ -73,6 +104,31 @@ impl Gateway {
   /// Says why the config can't be used. The one before stays as it was.
   pub async fn apply(self: &Arc<Self>, config: Config) -> Result<Vec<String>, String> {
     let mut addresses = self.addresses.lock().await;
+    self.apply_to(&mut addresses, config).await
+  }
+
+  /// Uses the files of certificates again if they changed.
+  async fn read_new_files(self: &Arc<Self>) {
+    let mut addresses = self.addresses.lock().await;
+    let now = self.snapshot();
+    let tls = Arc::clone(&now.tls);
+    if !matches!(spawn_blocking(move || tls.have_new_files()).await, Ok(true)) {
+      return;
+    }
+    match self.apply_to(&mut addresses, now.config.clone()).await {
+      Ok(_) => log("the certificates were read again"),
+      // Often a file that somebody is still writing.
+      Err(error) => log(&format!(
+        "new certificates, but the old ones stay in use: {error}"
+      )),
+    }
+  }
+
+  async fn apply_to(
+    self: &Arc<Self>,
+    addresses: &mut Addresses,
+    config: Config,
+  ) -> Result<Vec<String>, String> {
     let old = self.snapshot();
     let mut notes = Vec::new();
     if old.config.admin_socket != config.admin_socket {
@@ -171,6 +227,25 @@ impl Gateway {
   pub fn status(&self) -> Status {
     let snapshot = self.snapshot();
     let pools = snapshot.pools.status();
+    let certificates = snapshot
+      .tls
+      .status()
+      .into_iter()
+      .map(|one| CertificateStatus {
+        name: one.name,
+        hosts: one.hosts,
+        issuer: one.issuer,
+        days_left: one.days_left,
+        ends_soon: one.ends_soon,
+      });
+    let tls = snapshot.config.listeners.iter().filter_map(|listener| {
+      let numbers = snapshot.tls.get(listener.address)?.counts.numbers();
+      Some(TlsStatus {
+        address: listener.address,
+        connections: numbers.all,
+        post_quantum: numbers.post_quantum,
+      })
+    });
     let has_server = |name: &str| {
       pools.iter().any(|pool| {
         pool.name == name
@@ -210,9 +285,90 @@ impl Gateway {
       })
       .collect();
     Status {
+      certificates: certificates.collect(),
+      tls: tls.collect(),
       virtual_servers,
       pools,
     }
+  }
+}
+
+async fn look_after_certificates(gateway: Weak<Gateway>) {
+  let mut warned: Option<Instant> = None;
+  loop {
+    let Some(gateway) = gateway.upgrade() else {
+      return;
+    };
+    gateway.read_new_files().await;
+    if warned.is_none_or(|warned| warned.elapsed() > WARN_AGAIN) {
+      for certificate in gateway.snapshot().tls.status() {
+        if certificate.ends_soon {
+          log(&format!(
+            "certificate {} ends in {} days",
+            certificate.name, certificate.days_left
+          ));
+          warned = Some(Instant::now());
+        }
+      }
+    }
+    drop(gateway);
+    sleep(LOOK_FOR_FILES).await;
+  }
+}
+
+/// Keeps automatic certificates new. It only writes their files, which are noticed like any others.
+async fn renew_certificates(gateway: Weak<Gateway>) {
+  let mut waiting: HashMap<Name, (Instant, u32)> = HashMap::new();
+  let mut tried = None;
+  loop {
+    let Some((config, challenges)) = gateway
+      .upgrade()
+      .map(|gateway| (gateway.config(), gateway.challenges.clone()))
+    else {
+      return;
+    };
+    let settings = (config.acme.clone(), config.certificates.clone());
+    if tried.as_ref() != Some(&settings) {
+      // Whatever failed before may work now.
+      waiting.clear();
+      tried = Some(settings);
+    }
+    for certificate in &config.certificates {
+      let Some(acme) = &config.acme else { continue };
+      let name = &certificate.name;
+      if waiting
+        .get(name)
+        .is_some_and(|(next, _)| *next > Instant::now())
+      {
+        continue;
+      }
+      let known = certificate.clone();
+      if !matches!(
+        spawn_blocking(move || needs_renewal(&known)).await,
+        Ok(true)
+      ) {
+        continue;
+      }
+      match obtain(acme, certificate, &challenges).await {
+        Ok(()) => {
+          log(&format!("certificate {name}: a new one is here"));
+          waiting.remove(name);
+        }
+        Err(error) => {
+          // Authorities count failures, and stop answering after too many.
+          let failed = waiting.get(name).map_or(1, |(_, failed)| failed + 1);
+          let wait = FIRST_WAIT
+            .saturating_mul(1 << failed.min(10))
+            .min(LONGEST_WAIT);
+          log(&format!(
+            "certificate {name}: no new one, next try in {} minutes: {error}",
+            wait.as_secs() / 60
+          ));
+          waiting.insert(name.clone(), (Instant::now() + wait, failed));
+        }
+      }
+    }
+    sleep(LOOK_FOR_FILES).await;
   }
 }
 

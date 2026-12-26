@@ -6,4 +6,4 @@ mod gateway;
 mod listen;
 mod snapshot;
 
-pub use gateway::{Gateway, Status, VirtualServerStatus};
+pub use gateway::{CertificateStatus, Gateway, Status, TlsStatus, VirtualServerStatus};

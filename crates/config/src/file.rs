@@ -15,6 +15,9 @@ pub struct File {
   #[serde(default)]
   pub listeners: Vec<Listener>,
   #[serde(default)]
+  pub certificates: Vec<Certificate>,
+  pub acme: Option<Acme>,
+  #[serde(default)]
   pub trusted_proxies: Vec<String>,
   pub cookie_secret_file: Option<String>,
   #[serde(default)]
@@ -73,6 +76,53 @@ pub struct Listener {
   pub keepalive: bool,
   pub receive_buffer: Option<u32>,
   pub send_buffer: Option<u32>,
+  pub http2: Option<bool>,
+  pub tls: Option<Tls>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Certificate {
+  pub name: String,
+  pub certificate: Option<String>,
+  pub key: Option<String>,
+  pub ocsp: Option<String>,
+  #[serde(default)]
+  pub hosts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Acme {
+  pub folder: String,
+  pub terms_agreed: bool,
+  pub contact: Option<String>,
+  #[serde(default = "lets_encrypt")]
+  pub directory: String,
+  pub authorities: Option<String>,
+  pub dns_command: Option<String>,
+  #[serde(default = "thirty")]
+  pub dns_seconds: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+  pub certificates: Vec<String>,
+  #[serde(default = "oldest_tls")]
+  pub min_version: String,
+  pub client_certificates: Option<ClientCertificates>,
+  #[serde(default = "preferred")]
+  pub post_quantum: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientCertificates {
+  pub authorities: String,
+  #[serde(default = "yes")]
+  pub required: bool,
+  pub revoked: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +132,7 @@ pub struct Route {
   pub pool: String,
   #[serde(default)]
   pub strip_prefix: bool,
+  pub idle_seconds: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +155,8 @@ pub struct Pool {
   #[serde(default = "one")]
   pub min_available: u32,
   pub send_proxy_protocol: Option<String>,
+  pub http2: Option<bool>,
+  pub tls: Option<PoolTls>,
   #[serde(default = "ten")]
   pub resolve_seconds: u32,
 }
@@ -123,6 +176,21 @@ pub struct Server {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct PoolTls {
+  pub name: Option<String>,
+  pub authorities: Option<String>,
+  #[serde(default = "yes")]
+  pub verify: bool,
+  pub certificate: Option<String>,
+  pub key: Option<String>,
+  #[serde(default = "oldest_tls")]
+  pub min_version: String,
+  #[serde(default = "preferred")]
+  pub post_quantum: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Sticky {
   pub by: String,
   pub cookie: Option<String>,
@@ -137,6 +205,7 @@ pub struct Sticky {
 #[serde(deny_unknown_fields)]
 pub struct Health {
   pub path: Option<String>,
+  pub grpc: Option<String>,
   pub host: Option<String>,
   #[serde(default = "good_statuses")]
   pub statuses: String,
@@ -233,6 +302,18 @@ fn ten() -> u32 {
 }
 fn backlog() -> u32 {
   1024
+}
+fn thirty() -> u32 {
+  30
+}
+fn lets_encrypt() -> String {
+  "https://acme-v02.api.letsencrypt.org/directory".to_owned()
+}
+fn preferred() -> String {
+  "preferred".to_owned()
+}
+fn oldest_tls() -> String {
+  "1.2".to_owned()
 }
 fn entries() -> u32 {
   100_000

@@ -167,6 +167,7 @@ mod tests {
   fn health() -> Health {
     Health {
       http: None,
+      grpc: None,
       interval: SECOND,
       timeout: SECOND,
       rise: 2,

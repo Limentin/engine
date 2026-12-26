@@ -23,6 +23,9 @@ pub struct Config {
   pub pools: Vec<Pool>,
   /// One for every address that an enabled virtual server listens on.
   pub listeners: Vec<Listener>,
+  /// Those that a listener uses.
+  pub certificates: Vec<Certificate>,
+  pub acme: Option<Acme>,
   /// Who may say, in a header or with the PROXY protocol, which client it speaks for.
   pub trusted_proxies: Vec<Network>,
   pub limits: Limits,
@@ -65,6 +68,74 @@ pub struct Listener {
   pub keepalive: bool,
   pub receive_buffer: Option<u32>,
   pub send_buffer: Option<u32>,
+  /// With TLS the client chooses, without it the client has to know.
+  pub http2: bool,
+  pub tls: Option<Tls>,
+}
+
+/// The files of a certificate with its key, in PEM.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Certificate {
+  pub name: Name,
+  /// The certificate, then those that lead to an authority.
+  pub chain: PathBuf,
+  pub key: PathBuf,
+  /// An answer of the authority that says the certificate is still good, in DER.
+  pub ocsp: Option<PathBuf>,
+  /// Hosts for which the gateway gets the certificate by itself. Empty: somebody else writes the
+  /// files.
+  pub automatic: Vec<String>,
+}
+
+/// An authority that gives out certificates automatically (RFC 8555), such as Let's Encrypt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Acme {
+  /// For our account there, and the certificates.
+  pub folder: PathBuf,
+  /// Where the authority writes to when something is wrong, such as `mailto:me@example.com`.
+  pub contact: Option<String>,
+  pub directory: String,
+  /// Who signs the certificate of the directory itself, in PEM, if the system doesn't know.
+  pub authorities: Option<PathBuf>,
+  /// Changes a DNS record, for names with a star and for gateways without port 80. It runs as
+  /// `command add|remove <name> <value>`.
+  pub dns_command: Option<PathBuf>,
+  /// Until the world sees a new DNS record.
+  pub dns_wait: Duration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tls {
+  /// At least one. The client gets the one for the host it asks for, or the first.
+  pub certificates: Vec<Name>,
+  pub min_version: TlsVersion,
+  pub post_quantum: PostQuantum,
+  pub client_certificates: Option<ClientCertificates>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TlsVersion {
+  V1_2,
+  V1_3,
+}
+
+/// The key exchange that also holds against a quantum computer (X25519MLKEM768).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostQuantum {
+  /// Whoever can't do it is refused.
+  Required,
+  Preferred,
+  Off,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClientCertificates {
+  /// Who signs them, in PEM.
+  pub authorities: PathBuf,
+  /// Without it, a client may also have none.
+  pub required: bool,
+  /// Lists of certificates that no longer count, in PEM.
+  pub revoked: Option<PathBuf>,
 }
 
 /// Lowercase, without a port.
@@ -83,6 +154,8 @@ pub struct Route {
   pub pool: Name,
   /// The backend gets the path without `path` in front.
   pub strip_prefix: bool,
+  /// Instead of the general limit: how long an answer or a WebSocket may stay silent.
+  pub idle: Option<Duration>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,8 +174,26 @@ pub struct Pool {
   /// With fewer usable servers in the first group, the next group joins in.
   pub min_available: usize,
   pub send_proxy_protocol: Option<ProxyProtocol>,
+  /// With TLS the server chooses, without it the server has to understand it.
+  pub http2: bool,
+  pub tls: Option<PoolTls>,
   /// How often the names of servers are looked up again.
   pub resolve_every: Duration,
+}
+
+/// TLS between the gateway and the servers of a pool.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolTls {
+  /// The name in the certificates. Without it, each server's own.
+  pub name: Option<String>,
+  /// Who signs them, in PEM. Without it, those that the system trusts.
+  pub authorities: Option<PathBuf>,
+  /// Without it, anybody between the gateway and the server can pretend to be the server.
+  pub verify: bool,
+  /// Our own certificate and its key, for servers that ask who we are.
+  pub client: Option<(PathBuf, PathBuf)>,
+  pub min_version: TlsVersion,
+  pub post_quantum: PostQuantum,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -167,6 +258,8 @@ pub enum StickyBy {
 pub struct Health {
   /// Without it, a server that accepts a connection is healthy.
   pub http: Option<HealthRequest>,
+  /// Asks the health service of gRPC about this service. Empty: about the server as a whole.
+  pub grpc: Option<String>,
   pub interval: Duration,
   pub timeout: Duration,
   /// Good checks in a row before a server that was down is used again.

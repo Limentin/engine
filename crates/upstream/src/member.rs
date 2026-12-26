@@ -10,6 +10,7 @@ use tokio::task::AbortHandle;
 
 use crate::balance::fingerprint;
 use crate::check;
+use crate::dial::Dial;
 use crate::sticky::Secret;
 use crate::vitals::{Change, Vitals};
 
@@ -33,7 +34,7 @@ pub struct State {
   pub requests: AtomicU64,
   pub failures: AtomicU64,
   vitals: Mutex<Vitals>,
-  checks: Mutex<Option<(Health, Task)>>,
+  checks: Mutex<Option<(Health, Dial, Task)>>,
 }
 
 /// Ends its task when dropped.
@@ -114,9 +115,14 @@ impl Member {
   }
 
   /// Checks go on as they are if the config didn't change them. Otherwise they start again.
-  pub(crate) fn check_with(self: &Arc<Self>, pool: &Name, health: Option<&Health>) {
+  pub(crate) fn check_with(self: &Arc<Self>, pool: &Name, health: Option<&Health>, dial: &Dial) {
     let mut checks = lock(&self.state.checks);
-    if checks.as_ref().map(|(before, _)| before) == health {
+    let same = match (checks.as_ref(), health) {
+      (None, None) => true,
+      (Some((before, dialed, _)), Some(health)) => before == health && dialed.is_like(dial),
+      _ => false,
+    };
+    if same {
       return;
     }
     self.state.vitals().forget_checks();
@@ -126,12 +132,13 @@ impl Member {
       let line = format!("pool {pool}: {}", self.label);
       let task = tokio::spawn(check_again_and_again(
         state,
+        dial.clone(),
         self.address,
         self.host(),
         health.clone(),
         line,
       ));
-      (health.clone(), Task(task.abort_handle()))
+      (health.clone(), dial.clone(), Task(task.abort_handle()))
     });
   }
 
@@ -155,13 +162,14 @@ impl Member {
 
 async fn check_again_and_again(
   state: Weak<State>,
+  dial: Dial,
   address: SocketAddr,
   host: Authority,
   health: Health,
   line: String,
 ) {
   loop {
-    let result = check::check(address, &host, &health).await;
+    let result = check::check(&dial, address, &host, &health).await;
     let Some(state) = state.upgrade() else {
       return;
     };

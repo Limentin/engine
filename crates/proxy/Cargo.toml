@@ -6,23 +6,30 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
+limentin-acme.workspace = true
 limentin-base.workspace = true
 limentin-client.workspace = true
 limentin-config.workspace = true
 limentin-http.workspace = true
 limentin-request.workspace = true
 limentin-rules.workspace = true
+limentin-tls.workspace = true
 limentin-upstream.workspace = true
 serde.workspace = true
 tokio.workspace = true
 tokio-io-timeout.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
+h2.workspace = true
+hyper = { workspace = true, features = ["client"] }
+rcgen.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [lints]

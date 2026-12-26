@@ -32,11 +32,14 @@ name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
 allowed_internal_dependencies = ["limentin-base"]
-allowed_external_dependencies = [
-  "http",
-  "serde",
-  "toml",
-]
+allowed_external_dependencies = ["http", "serde", "toml"]
+
+[[packages]]
+name = "limentin-tls"
+path = "crates/tls"
+layer = "foundation"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["rcgen", "rustls", "rustls-native-certs", "x509-parser"]
 
 [[packages]]
 name = "limentin-request"
@@ -57,10 +60,7 @@ name = "limentin-client"
 path = "crates/client"
 layer = "part"
 allowed_internal_dependencies = ["limentin-config"]
-allowed_external_dependencies = [
-  "http",
-  "tokio",
-]
+allowed_external_dependencies = ["http", "tokio"]
 
 [[packages]]
 name = "limentin-http"
@@ -68,10 +68,13 @@ path = "crates/http"
 layer = "part"
 allowed_internal_dependencies = []
 allowed_external_dependencies = [
+  "base64",
   "bytes",
+  "fastrand",
   "http",
   "http-body",
   "http-body-util",
+  "hyper",
   "tokio",
 ]
 
@@ -79,11 +82,12 @@ allowed_external_dependencies = [
 name = "limentin-upstream"
 path = "crates/upstream"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls"]
 allowed_external_dependencies = [
   "bytes",
   "fastrand",
   "getrandom",
+  "h2",
   "hmac",
   "http",
   "http-body",
@@ -93,41 +97,51 @@ allowed_external_dependencies = [
   "serde",
   "sha2",
   "tokio",
+  "tokio-rustls",
 ]
+
+[[packages]]
+name = "limentin-acme"
+path = "crates/acme"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config", "limentin-tls"]
+allowed_external_dependencies = ["instant-acme", "rcgen", "serde_json", "tokio"]
 
 [[packages]]
 name = "limentin-proxy"
 path = "crates/proxy"
 layer = "assembly"
 allowed_internal_dependencies = [
+  "limentin-acme",
   "limentin-base",
   "limentin-client",
   "limentin-config",
   "limentin-http",
   "limentin-request",
   "limentin-rules",
+  "limentin-tls",
   "limentin-upstream",
 ]
 allowed_external_dependencies = [
+  "base64",
   "bytes",
+  "h2",
   "http",
   "http-body-util",
   "hyper",
   "hyper-util",
+  "rcgen",
   "serde",
   "tokio",
   "tokio-io-timeout",
+  "tokio-rustls",
 ]
 
 [[packages]]
 name = "limentin-admin"
 path = "crates/admin"
 layer = "assembly"
-allowed_internal_dependencies = [
-  "limentin-base",
-  "limentin-config",
-  "limentin-proxy",
-]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-proxy"]
 allowed_external_dependencies = [
   "bytes",
   "http",
@@ -144,12 +158,5 @@ allowed_external_dependencies = [
 name = "limentin"
 path = "limentin"
 layer = "composition"
-allowed_internal_dependencies = [
-  "limentin-admin",
-  "limentin-base",
-  "limentin-config",
-]
-allowed_external_dependencies = [
-  "http",
-  "tokio",
-]
+allowed_internal_dependencies = ["limentin-admin", "limentin-base", "limentin-config"]
+allowed_external_dependencies = ["http", "tokio"]

@@ -6,9 +6,11 @@ use std::time::Duration;
 use http::uri::Authority;
 use limentin_base::{Name, log};
 use limentin_config::{self as config, Config};
+use limentin_tls::Tls;
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout};
 
+use crate::dial::Dial;
 use crate::member::{Member, State, Task};
 use crate::pool::{Pool, PoolStatus, Shared};
 use crate::sticky::Secret;
@@ -30,21 +32,27 @@ impl Pools {
   ///
   /// # Errors
   /// When the file with the cookie secret can't be used.
-  pub async fn new(config: &Config, before: Option<&Self>) -> Result<Self, String> {
+  pub async fn new(config: &Config, tls: &Tls, before: Option<&Self>) -> Result<Self, String> {
     let secret = match (&config.cookie_secret_file, before) {
       (None, Some(before)) => before.secret.clone(),
       (file, _) => Secret::load(file.as_deref())?,
     };
     let mut pools = HashMap::new();
     let mut lookups = Vec::new();
-    for config in &config.pools {
+    for pool in &config.pools {
+      let dial = Dial {
+        tls: tls.backend(&pool.name).cloned(),
+        http2: pool.http2,
+        timeout: config.limits.connect_timeout,
+      };
+      let config = pool;
       let old = before.and_then(|before| before.get(&config.name));
       let known = old.map(|old| addresses(&old.members())).unwrap_or_default();
       let found = look_up(config, known).await;
       let old_members = old.map(|old| old.members()).unwrap_or_default();
       let members = members(config, &found, &old_members, &secret);
       let shared = old.map_or_else(|| Arc::new(Shared::new()), |old| old.shared());
-      let pool = Arc::new(Pool::new(config.clone(), shared, members));
+      let pool = Arc::new(Pool::new(config.clone(), dial, shared, members));
       if config.servers.iter().any(|server| fixed(server).is_none()) {
         let task = tokio::spawn(look_up_again_and_again(
           Arc::downgrade(&pool),
@@ -85,7 +93,7 @@ impl Pools {
 
 fn start_checks(pool: &Pool) {
   for member in pool.members().iter() {
-    member.check_with(&pool.config.name, pool.config.health.as_ref());
+    member.check_with(&pool.config.name, pool.config.health.as_ref(), &pool.dial);
   }
 }
 

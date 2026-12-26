@@ -3,6 +3,7 @@
 
 mod balance;
 mod check;
+mod dial;
 mod member;
 mod pool;
 mod pools;
@@ -10,6 +11,7 @@ mod send;
 mod sticky;
 mod vitals;
 
-pub use pool::{Ask, NoServer, Pool, PoolStatus, ServerStatus, Taken};
+pub use dial::{Dial, Purpose, Stream, Wire};
+pub use pool::{Ask, NoServer, Pool, PoolStatus, ServerStatus, Taken, TlsStatus};
 pub use pools::Pools;
-pub use send::{Backends, SendError};
+pub use send::{Answer, Backends, SendError, Server};

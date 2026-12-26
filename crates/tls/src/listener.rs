@@ -1,0 +1,407 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use limentin_base::Name;
+use limentin_config::{self as config, ClientCertificates, Config};
+use rustls::crypto::aws_lc_rs::{Ticketer, default_provider};
+use rustls::pki_types::CertificateRevocationListDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::server::danger::ClientCertVerifier;
+use rustls::server::{ClientHello, ProducesTickets, ResolvesServerCert, WebPkiClientVerifier};
+use rustls::sign::CertifiedKey;
+use rustls::{RootCertStore, ServerConfig};
+
+use crate::backend::BackendTls;
+use crate::certificate::{Certificate, CertificateStatus, read_chain};
+use crate::counts::Counts;
+use crate::{provider, read, versions, wrong};
+
+/// Everything that a config says about TLS, with its files read.
+pub struct Tls {
+  all: HashMap<SocketAddr, Arc<Listener>>,
+  backends: HashMap<Name, Arc<BackendTls>>,
+  certificates: Vec<Arc<Certificate>>,
+  /// Every file that was read, with its state at that time.
+  files: Vec<(PathBuf, Option<Stamp>)>,
+}
+
+/// The TLS side of one address.
+pub struct Listener {
+  pub config: Arc<ServerConfig>,
+  pub counts: Arc<Counts>,
+  chooser: Arc<Chooser>,
+  sessions: Sessions,
+}
+
+pub type Stamp = (SystemTime, u64);
+
+/// What lets a client come back without a whole handshake. It outlives a reload, but only while the
+/// demands on clients are the same: who comes back isn't asked for a certificate again.
+#[derive(Clone)]
+struct Sessions {
+  clients: Option<(ClientCertificates, Option<Stamp>, Option<Stamp>)>,
+  /// Encrypts tickets with keys that change every few hours.
+  tickets: Arc<dyn ProducesTickets>,
+}
+
+impl Tls {
+  /// Reads all files, so not for a thread that serves requests.
+  ///
+  /// # Errors
+  /// Says which file is wrong.
+  pub fn load(config: &Config, before: Option<&Self>) -> Result<Self, String> {
+    let files = files(config);
+    let mut certificates = HashMap::new();
+    for certificate in &config.certificates {
+      let loaded = Arc::new(Certificate::load(certificate)?);
+      certificates.insert(certificate.name.clone(), loaded);
+    }
+    let mut all = HashMap::new();
+    for listener in &config.listeners {
+      let Some(tls) = &listener.tls else { continue };
+      let before = before.and_then(|before| before.all.get(&listener.address));
+      let loaded = Listener::load(listener.http2, tls, &certificates, before)
+        .map_err(|error| format!("{}: {error}", listener.address))?;
+      all.insert(listener.address, Arc::new(loaded));
+    }
+    let mut backends = HashMap::new();
+    for pool in &config.pools {
+      let Some(tls) = &pool.tls else { continue };
+      let before = before.and_then(|before| before.backends.get(&pool.name));
+      let loaded = BackendTls::load(tls, before.map(AsRef::as_ref))
+        .map_err(|error| format!("pool {}: {error}", pool.name))?;
+      backends.insert(pool.name.clone(), Arc::new(loaded));
+    }
+    let certificates = config
+      .certificates
+      .iter()
+      .filter_map(|certificate| certificates.remove(&certificate.name))
+      .collect();
+    Ok(Self {
+      all,
+      backends,
+      certificates,
+      files: files
+        .into_iter()
+        .map(|file| (file.clone(), stamp(&file)))
+        .collect(),
+    })
+  }
+
+  #[must_use]
+  pub fn get(&self, address: SocketAddr) -> Option<&Arc<Listener>> {
+    self.all.get(&address)
+  }
+
+  #[must_use]
+  pub fn backend(&self, pool: &Name) -> Option<&Arc<BackendTls>> {
+    self.backends.get(pool)
+  }
+
+  /// Whether a file is no longer the one that was read.
+  #[must_use]
+  pub fn have_new_files(&self) -> bool {
+    self
+      .files
+      .iter()
+      .any(|(file, before)| stamp(file) != *before)
+  }
+
+  #[must_use]
+  pub fn status(&self) -> Vec<CertificateStatus> {
+    let now = SystemTime::now();
+    self
+      .certificates
+      .iter()
+      .map(|one| one.status(now))
+      .collect()
+  }
+}
+
+fn files(config: &Config) -> Vec<PathBuf> {
+  let mut files = Vec::new();
+  for certificate in &config.certificates {
+    files.extend([certificate.chain.clone(), certificate.key.clone()]);
+    files.extend(certificate.ocsp.clone());
+  }
+  for tls in config.listeners.iter().filter_map(|one| one.tls.as_ref()) {
+    if let Some(clients) = &tls.client_certificates {
+      files.push(clients.authorities.clone());
+      files.extend(clients.revoked.clone());
+    }
+  }
+  for tls in config.pools.iter().filter_map(|pool| pool.tls.as_ref()) {
+    files.extend(tls.authorities.clone());
+    if let Some((certificate, key)) = &tls.client {
+      files.extend([certificate.clone(), key.clone()]);
+    }
+  }
+  files
+}
+
+pub fn stamp(file: &PathBuf) -> Option<Stamp> {
+  let about = std::fs::metadata(file).ok()?;
+  Some((about.modified().ok()?, about.len()))
+}
+
+impl Listener {
+  fn load(
+    http2: bool,
+    tls: &config::Tls,
+    certificates: &HashMap<Name, Arc<Certificate>>,
+    before: Option<&Arc<Self>>,
+  ) -> Result<Self, String> {
+    let chooser = Arc::new(Chooser(
+      tls
+        .certificates
+        .iter()
+        .filter_map(|name| certificates.get(name).cloned())
+        .collect(),
+    ));
+    let builder = ServerConfig::builder_with_provider(provider(tls.post_quantum))
+      .with_protocol_versions(versions(tls.min_version))
+      .map_err(|error| error.to_string())?;
+    let builder = match &tls.client_certificates {
+      Some(clients) => builder.with_client_cert_verifier(verifier(clients)?),
+      None => builder.with_no_client_auth(),
+    };
+    let mut config = builder.with_cert_resolver(Arc::clone(&chooser) as Arc<_>);
+    config.alpn_protocols = if http2 {
+      vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    } else {
+      vec![b"http/1.1".to_vec()]
+    };
+
+    let clients = tls.client_certificates.clone().map(|clients| {
+      let authorities = stamp(&clients.authorities);
+      let revoked = clients.revoked.as_ref().and_then(stamp);
+      (clients, authorities, revoked)
+    });
+    let same = |sessions: &&Sessions| sessions.clients == clients;
+    let sessions = match before.map(|before| &before.sessions).filter(same) {
+      Some(sessions) => sessions.clone(),
+      None => Sessions {
+        clients,
+        tickets: Ticketer::new().map_err(|error| error.to_string())?,
+      },
+    };
+    config.ticketer = Arc::clone(&sessions.tickets);
+    Ok(Self {
+      config: Arc::new(config),
+      counts: before
+        .map(|before| Arc::clone(&before.counts))
+        .unwrap_or_default(),
+      chooser,
+      sessions,
+    })
+  }
+
+  /// The certificate that a client gets who asks for `host`.
+  #[must_use]
+  pub fn certificate(&self, host: Option<&str>) -> Option<&Arc<Certificate>> {
+    self.chooser.choose(host)
+  }
+}
+
+fn verifier(clients: &ClientCertificates) -> Result<Arc<dyn ClientCertVerifier>, String> {
+  let mut authorities = RootCertStore::empty();
+  for authority in read_chain(&clients.authorities)? {
+    authorities
+      .add(authority)
+      .map_err(|error| wrong(&clients.authorities, &error))?;
+  }
+  let mut builder = WebPkiClientVerifier::builder_with_provider(
+    Arc::new(authorities),
+    Arc::new(default_provider()),
+  );
+  if let Some(path) = &clients.revoked {
+    let lists = CertificateRevocationListDer::pem_slice_iter(&read(path)?)
+      .collect::<Result<Vec<_>, _>>()
+      .map_err(|error| wrong(path, &error))?;
+    if lists.is_empty() {
+      return Err(wrong(path, &"no revocation list in PEM"));
+    }
+    builder = builder
+      .with_crls(lists)
+      .allow_unknown_revocation_status()
+      .enforce_revocation_expiration();
+  }
+  if !clients.required {
+    builder = builder.allow_unauthenticated();
+  }
+  builder.build().map_err(|error| error.to_string())
+}
+
+/// Chooses by the host that the client asks for.
+#[derive(Debug)]
+struct Chooser(Vec<Arc<Certificate>>);
+
+impl Chooser {
+  fn choose(&self, host: Option<&str>) -> Option<&Arc<Certificate>> {
+    let host = host.map(str::to_ascii_lowercase);
+    host
+      .and_then(|host| self.0.iter().find(|certificate| certificate.covers(&host)))
+      .or(self.0.first())
+  }
+}
+
+impl ResolvesServerCert for Chooser {
+  fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+    let certificate = self.choose(hello.server_name())?;
+    Some(Arc::clone(&certificate.key))
+  }
+}
+
+#[cfg(test)]
+pub mod testing {
+  use std::fs;
+  use std::path::PathBuf;
+  use std::sync::Arc;
+
+  use limentin_config::Config;
+  use rcgen::{CertificateParams, KeyPair, date_time_ymd};
+
+  use super::{Listener, Tls};
+
+  /// A folder with certificates, gone at the end of a test.
+  pub struct Files(pub PathBuf);
+
+  impl Files {
+    pub fn new(test: &str) -> Self {
+      let folder = std::env::temp_dir().join(format!("limentin-tls-{}-{test}", std::process::id()));
+      fs::create_dir_all(&folder).expect("a folder");
+      Self(folder)
+    }
+
+    /// `a` for a.com and `b` for everything under b.com, as [`config`] wants them.
+    pub fn pair(test: &str) -> Self {
+      let files = Self::new(test);
+      files.certificate("a", &["a.com"]);
+      files.certificate("b", &["*.b.com"]);
+      files
+    }
+
+    pub fn certificate(&self, name: &str, hosts: &[&str]) -> limentin_config::Certificate {
+      let hosts: Vec<String> = hosts.iter().map(|&host| host.to_owned()).collect();
+      let mut params = CertificateParams::new(hosts).expect("parameters");
+      params.not_after = date_time_ymd(2090, 1, 1);
+      let key = KeyPair::generate().expect("a key");
+      let certificate = params.self_signed(&key).expect("a certificate");
+      let file = |end: &str, text: String| {
+        let path = self.0.join(format!("{name}.{end}"));
+        fs::write(&path, text).expect("a file");
+        path
+      };
+      limentin_config::Certificate {
+        name: limentin_base::Name::try_from(name).expect("a name"),
+        chain: file("pem", certificate.pem()),
+        key: file("key", key.serialize_pem()),
+        ocsp: None,
+        automatic: Vec::new(),
+      }
+    }
+  }
+
+  pub fn config(files: &Files, tls: &str) -> Config {
+    let folder = files.0.display();
+    let text = format!(
+      r#"
+      [[certificates]]
+      name = "a"
+      certificate = "{folder}/a.pem"
+      key = "{folder}/a.key"
+      [[certificates]]
+      name = "b"
+      certificate = "{folder}/b.pem"
+      key = "{folder}/b.key"
+      [[listeners]]
+      address = "127.0.0.1:443"
+      tls = {{ certificates = ["a", "b"] {tls} }}
+      [[virtual_servers]]
+      name = "v"
+      listen = "127.0.0.1:443"
+      routes = [{{ path = "/", pool = "p" }}]
+      [[pools]]
+      name = "p"
+      servers = ["127.0.0.1:1"]
+      "#
+    );
+    Config::parse(&text).expect("a config")
+  }
+
+  pub fn only(listeners: &Tls) -> &Arc<Listener> {
+    let address = "127.0.0.1:443".parse().expect("an address");
+    listeners.get(address).expect("a listener")
+  }
+
+  impl Drop for Files {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::testing::{Files, config, only};
+  use super::*;
+
+  #[test]
+  fn chooses_by_host_or_takes_the_first() {
+    let files = Files::pair("choose");
+    let all = Tls::load(&config(&files, ""), None).expect("listeners");
+    for (host, name) in [
+      (Some("a.com"), "a"),
+      (Some("X.b.com"), "b"),
+      (Some("c.com"), "a"),
+      (None, "a"),
+    ] {
+      let certificate = only(&all).certificate(host).expect("one");
+      assert_eq!(certificate.status(SystemTime::now()).name, name, "{host:?}");
+    }
+  }
+
+  #[test]
+  fn notices_a_new_file_and_keeps_the_sessions() {
+    let files = Files::pair("new");
+    let config = config(&files, "");
+    let first = Tls::load(&config, None).expect("listeners");
+    assert!(!first.have_new_files());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    files.certificate("a", &["new.com"]);
+    assert!(first.have_new_files());
+    let second = Tls::load(&config, Some(&first)).expect("listeners");
+    assert!(
+      only(&second)
+        .certificate(None)
+        .expect("one")
+        .covers("new.com")
+    );
+    let tickets = |all: &Tls| Arc::clone(&only(all).config.ticketer);
+    assert!(Arc::ptr_eq(&tickets(&first), &tickets(&second)));
+  }
+
+  #[test]
+  fn other_demands_on_clients_end_the_old_sessions() {
+    let files = Files::pair("demands");
+    let first = Tls::load(&config(&files, ""), None).expect("listeners");
+    let clients = format!(
+      ", client_certificates = {{ authorities = \"{}/a.pem\" }}",
+      files.0.display()
+    );
+    let second = Tls::load(&config(&files, &clients), Some(&first)).expect("listeners");
+    let tickets = |all: &Tls| Arc::clone(&only(all).config.ticketer);
+    assert!(!Arc::ptr_eq(&tickets(&first), &tickets(&second)));
+  }
+
+  #[test]
+  fn says_which_file_is_missing() {
+    let files = Files::pair("missing");
+    std::fs::remove_file(files.0.join("b.key")).expect("a file");
+    let error = Tls::load(&config(&files, ""), None).err().expect("one");
+    assert!(error.contains("b.key"), "{error}");
+  }
+}

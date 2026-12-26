@@ -26,8 +26,33 @@ pub fn remove_connection_headers(headers: &mut HeaderMap) {
     // A client can't use this to take away what the backend needs to read the request.
     .filter(|name| name != header::HOST && name != header::CONTENT_LENGTH)
     .collect();
+  // The one wish about a connection that every gateway has to repeat: gRPC depends on it.
+  let wants_trailers = headers
+    .get_all(header::TE)
+    .iter()
+    .filter_map(|value| value.to_str().ok())
+    .flat_map(|value| value.split(','))
+    .any(|wish| wish.trim().eq_ignore_ascii_case("trailers"));
   for name in named.iter().chain(&OF_THE_CONNECTION) {
     headers.remove(name);
+  }
+  if wants_trailers {
+    headers.insert(header::TE, HeaderValue::from_static("trailers"));
+  }
+}
+
+/// HTTP/2 may send the cookies one by one. HTTP/1 knows only one header with all of them.
+pub fn join_cookies(headers: &mut HeaderMap) {
+  if headers.get_all(header::COOKIE).iter().nth(1).is_none() {
+    return;
+  }
+  let all: Vec<&[u8]> = headers
+    .get_all(header::COOKIE)
+    .iter()
+    .map(HeaderValue::as_bytes)
+    .collect();
+  if let Ok(all) = HeaderValue::from_bytes(&all.join(b"; ".as_slice())) {
+    headers.insert(header::COOKIE, all);
   }
 }
 
@@ -92,6 +117,24 @@ mod tests {
     ]);
     remove_connection_headers(&mut map);
     assert_eq!(map, headers(&[("accept", "*/*")]));
+  }
+
+  #[test]
+  fn keeps_the_wish_for_trailers_and_no_other_one() {
+    let mut map = headers(&[("te", "gzip, Trailers"), ("connection", "te")]);
+    remove_connection_headers(&mut map);
+    assert_eq!(map, headers(&[("te", "trailers")]));
+    let mut map = headers(&[("te", "gzip")]);
+    remove_connection_headers(&mut map);
+    assert!(map.is_empty());
+  }
+
+  #[test]
+  fn joins_cookies_in_their_order() {
+    let mut map = headers(&[("cookie", "a=1")]);
+    map.append("cookie", HeaderValue::from_static("b=2; c=3"));
+    join_cookies(&mut map);
+    assert_eq!(map, headers(&[("cookie", "a=1; b=2; c=3")]));
   }
 
   #[test]

@@ -17,11 +17,11 @@ python3 scripts/check_crates.py          # after a change to a Cargo.toml or the
 | Layer | Crates, once their code exists | Holds |
 |---|---|---|
 | Foundation | `base`, `request`, `config`, `tls` | Names and errors, the request model, the config model, certificates |
-| Part | `http`, `client`, `upstream`, `rules`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and rewriting, WebRTC packets and sessions |
+| Part | `http`, `client`, `upstream`, `rules`, `acme`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and rewriting, certificates that the gateway gets by itself, WebRTC packets and sessions |
 | Assembly | `proxy`, `admin` | The request path and the listeners, the config API |
 | Composition | `limentin` | The command line. Wiring only |
 
-`tls` and `webrtc` don't exist yet. **Create a crate when its first code lands, not before, and change the manifest in the same change.** Packages are named `limentin-<crate>`.
+`webrtc` doesn't exist yet. **Create a crate when its first code lands, not before, and change the manifest in the same change.** Packages are named `limentin-<crate>`.
 
 Before adding code, pick its owner:
 
@@ -34,7 +34,7 @@ A part never uses another part. An outside library is listed in the manifest for
 
 ## How a request goes through
 
-`proxy::listen` accepts and `client` finds out who the client is, `request::read` refuses what can be read in two ways, `rules` picks the virtual server and the route and rewrites the path, `http` cleans the headers, `upstream` picks a server and sends. One `Snapshot` holds a checked config and all that is made from it: a request keeps the one it started with, and `Gateway::apply` swaps it as a whole. What has to survive that (health, counters, sticky clients) lives outside of it. A `Config` that exists is valid: put checks in `config::check`, not in the code that uses it.
+`proxy::listen` accepts, `tls` has the certificates, and `client` finds out who the client is, `request::read` refuses what can be read in two ways, `rules` picks the virtual server and the route and rewrites the path, `http` cleans the headers, `upstream` picks a server and sends over connections that it keeps open. `acme` only writes files, which are noticed like any others. One `Snapshot` holds a checked config and all that is made from it: a request keeps the one it started with, and `Gateway::apply` swaps it as a whole. What has to survive that (health, counters, sticky clients) lives outside of it. A `Config` that exists is valid: put checks in `config::check`, not in the code that uses it.
 
 ## Code rules
 

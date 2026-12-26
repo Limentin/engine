@@ -1,0 +1,224 @@
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use limentin_config as config;
+use rustls::crypto::aws_lc_rs::sign::any_supported_type;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::sign::CertifiedKey;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::{read, wrong};
+
+/// The issuer of a certificate that nobody else vouches for, such as the one that we make until a
+/// real one is there.
+const ITSELF: &str = "itself";
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Most certificates are renewed a month before their end.
+const WARN_BEFORE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+
+/// A certificate with its key, ready to use.
+#[derive(Debug)]
+pub struct Certificate {
+  name: String,
+  /// Lowercase. `*.example.com` is kept as `.example.com`.
+  hosts: Vec<String>,
+  issuer: String,
+  starts: SystemTime,
+  ends: SystemTime,
+  pub(crate) key: Arc<CertifiedKey>,
+}
+
+/// A certificate as people want to see it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CertificateStatus {
+  pub name: String,
+  pub hosts: Vec<String>,
+  pub issuer: String,
+  /// 0 once it has ended.
+  pub days_left: u64,
+  pub ends_soon: bool,
+}
+
+impl Certificate {
+  /// # Errors
+  /// When a file is missing, the key belongs to another certificate, or it names no host.
+  pub fn load(config: &config::Certificate) -> Result<Self, String> {
+    let chain = read_chain(&config.chain)?;
+    let key = read_key(&config.key)?;
+    let mut certified = CertifiedKey::new(
+      chain,
+      any_supported_type(&key).map_err(|error| wrong(&config.key, &error))?,
+    );
+    certified
+      .keys_match()
+      .map_err(|_| wrong(&config.key, &"the key of another certificate"))?;
+    if let Some(path) = &config.ocsp {
+      certified.ocsp = Some(read(path)?);
+    }
+    let first = certified
+      .cert
+      .first()
+      .ok_or_else(|| wrong(&config.chain, &"no certificate"))?;
+    let (_, parsed) =
+      X509Certificate::from_der(first).map_err(|error| wrong(&config.chain, &error))?;
+    let hosts = hosts(&parsed);
+    if hosts.is_empty() {
+      return Err(wrong(&config.chain, &"the certificate names no host"));
+    }
+    let time = |seconds: i64| {
+      SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+    };
+    let validity = parsed.validity();
+    let (starts, ends) = (
+      time(validity.not_before.timestamp()),
+      time(validity.not_after.timestamp()),
+    );
+    Ok(Self {
+      name: config.name.to_string(),
+      hosts,
+      issuer: if parsed.issuer() == parsed.subject() {
+        ITSELF.to_owned()
+      } else {
+        parsed.issuer().to_string()
+      },
+      starts,
+      ends,
+      key: Arc::new(certified),
+    })
+  }
+
+  /// Whether a client that asks for `host` (lowercase) accepts it.
+  #[must_use]
+  pub fn covers(&self, host: &str) -> bool {
+    // An address in a certificate is written without the brackets of a URL.
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // A `*` stands for one label.
+    let above = host.find('.').and_then(|dot| host.get(dot..));
+    self
+      .hosts
+      .iter()
+      .any(|name| name == host || (name.starts_with('.') && Some(name.as_str()) == above))
+  }
+
+  /// Whether nobody needs to ask for a new one: it is real, names exactly these hosts and has more
+  /// than a third of its time left.
+  #[must_use]
+  pub fn is_enough_for(&self, hosts: &[String], now: SystemTime) -> bool {
+    let left = self.ends.duration_since(now).unwrap_or_default();
+    let whole = self.ends.duration_since(self.starts).unwrap_or_default();
+    let mut wanted: Vec<&str> = hosts
+      .iter()
+      .map(|host| host.strip_prefix('*').unwrap_or(host))
+      .collect();
+    let mut named: Vec<&str> = self.hosts.iter().map(String::as_str).collect();
+    wanted.sort_unstable();
+    named.sort_unstable();
+    self.issuer != ITSELF && wanted == named && left > whole / 3
+  }
+
+  #[must_use]
+  pub fn status(&self, now: SystemTime) -> CertificateStatus {
+    let left = self.ends.duration_since(now).unwrap_or_default();
+    let whole = self.ends.duration_since(self.starts).unwrap_or_default();
+    CertificateStatus {
+      name: self.name.clone(),
+      hosts: self
+        .hosts
+        .iter()
+        .map(|host| match host.strip_prefix('.') {
+          Some(host) => format!("*.{host}"),
+          None => host.clone(),
+        })
+        .collect(),
+      issuer: self.issuer.clone(),
+      days_left: left.as_secs() / DAY.as_secs(),
+      // Some certificates live for only a few days.
+      ends_soon: left < WARN_BEFORE.min(whole / 5),
+    }
+  }
+}
+
+pub fn read_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+  let chain = CertificateDer::pem_slice_iter(&read(path)?)
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|error| wrong(path, &error))?;
+  if chain.is_empty() {
+    return Err(wrong(path, &"no certificate in PEM"));
+  }
+  Ok(chain)
+}
+
+pub fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+  PrivateKeyDer::from_pem_slice(&read(path)?).map_err(|error| wrong(path, &error))
+}
+
+fn hosts(certificate: &X509Certificate) -> Vec<String> {
+  let Ok(Some(names)) = certificate.subject_alternative_name() else {
+    return Vec::new();
+  };
+  names
+    .value
+    .general_names
+    .iter()
+    .filter_map(|name| match name {
+      GeneralName::DNSName(name) => {
+        let name = name.to_ascii_lowercase();
+        Some(name.strip_prefix('*').map(str::to_owned).unwrap_or(name))
+      }
+      GeneralName::IPAddress(bytes) => <[u8; 4]>::try_from(*bytes)
+        .map(std::net::IpAddr::from)
+        .or_else(|_| <[u8; 16]>::try_from(*bytes).map(std::net::IpAddr::from))
+        .ok()
+        .map(|address| address.to_string()),
+      _ => None,
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::listener::testing::Files;
+
+  #[test]
+  fn covers_its_names_and_one_label_under_a_star() {
+    let files = Files::new("covers");
+    let config = files.certificate("a", &["Example.com", "*.example.com", "10.0.0.1"]);
+    let certificate = Certificate::load(&config).expect("a certificate");
+    for host in ["example.com", "a.example.com", "10.0.0.1"] {
+      assert!(certificate.covers(host), "{host}");
+    }
+    for host in [
+      "a.b.example.com",
+      "xexample.com",
+      ".example.com.",
+      "com",
+      "",
+    ] {
+      assert!(!certificate.covers(host), "{host}");
+    }
+  }
+
+  #[test]
+  fn refuses_the_key_of_another_certificate() {
+    let files = Files::new("mixed");
+    let mut config = files.certificate("a", &["a"]);
+    config.key = files.certificate("b", &["b"]).key;
+    let error = Certificate::load(&config).expect_err("wrong key");
+    assert!(error.contains("another certificate"), "{error}");
+  }
+
+  #[test]
+  fn warns_before_the_end() {
+    let files = Files::new("ends");
+    let certificate = Certificate::load(&files.certificate("a", &["a"])).expect("a certificate");
+    let status = |days: u32| certificate.status(certificate.ends - DAY * days);
+    assert!(!status(20).ends_soon);
+    assert!(status(13).ends_soon);
+    assert_eq!(status(13).days_left, 13);
+    assert_eq!(certificate.status(certificate.ends + DAY).days_left, 0);
+  }
+}

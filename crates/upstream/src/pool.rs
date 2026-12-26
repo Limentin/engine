@@ -12,13 +12,16 @@ use tokio::sync::Notify;
 use tokio::time::timeout_at;
 
 use crate::balance::{self, Candidate};
+use crate::dial::Dial;
 use crate::member::{Member, lock};
+use crate::send::Server;
 use crate::sticky::{self, Table};
 use crate::vitals::Readiness;
 
 /// The servers of one pool, as one config describes them.
 pub struct Pool {
   pub(crate) config: config::Pool,
+  pub(crate) dial: Dial,
   /// Changes when a name gets other addresses.
   members: RwLock<Arc<Vec<Arc<Member>>>>,
   shared: Arc<Shared>,
@@ -66,7 +69,16 @@ pub struct PoolStatus {
   pub name: String,
   pub waiting: usize,
   pub sticky_clients: usize,
+  /// TLS connections to the servers.
+  pub tls: Option<TlsStatus>,
   pub servers: Vec<ServerStatus>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TlsStatus {
+  pub connections: u64,
+  /// Those whose keys a quantum computer can't find.
+  pub post_quantum: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -96,7 +108,12 @@ impl Shared {
 }
 
 impl Pool {
-  pub(crate) fn new(config: config::Pool, shared: Arc<Shared>, members: Vec<Arc<Member>>) -> Self {
+  pub(crate) fn new(
+    config: config::Pool,
+    dial: Dial,
+    shared: Arc<Shared>,
+    members: Vec<Arc<Member>>,
+  ) -> Self {
     if let Some(config::Sticky {
       by: StickyBy::Table { entries, .. },
       lifetime: Some(lifetime),
@@ -107,6 +124,7 @@ impl Pool {
     }
     Self {
       config,
+      dial,
       members: RwLock::new(Arc::new(members)),
       shared,
     }
@@ -128,6 +146,11 @@ impl Pool {
   #[must_use]
   pub fn retry(&self) -> &config::Retry {
     &self.config.retry
+  }
+
+  #[must_use]
+  pub fn dial(&self) -> &Dial {
+    &self.dial
   }
 
   #[must_use]
@@ -399,6 +422,13 @@ impl Pool {
       name: self.config.name.to_string(),
       waiting: self.shared.waiting.load(Ordering::Relaxed),
       sticky_clients: lock(&self.shared.table).len(),
+      tls: self.dial.tls.as_ref().map(|tls| {
+        let numbers = tls.counts.numbers();
+        TlsStatus {
+          connections: numbers.all,
+          post_quantum: numbers.post_quantum,
+        }
+      }),
       servers,
     }
   }
@@ -406,8 +436,11 @@ impl Pool {
 
 impl Taken {
   #[must_use]
-  pub fn address(&self) -> SocketAddr {
-    self.member.address
+  pub fn server(&self) -> Server<'_> {
+    Server {
+      address: self.member.address,
+      host: self.member.server.address.host(),
+    }
   }
 
   /// The server, for the log.
@@ -479,7 +512,8 @@ mod tests {
       "#
     );
     let config = Config::parse(&text).expect("a good config");
-    Pools::new(&config, before).await.expect("pools")
+    let tls = limentin_tls::Tls::load(&config, None).expect("no TLS");
+    Pools::new(&config, &tls, before).await.expect("pools")
   }
 
   fn pool(pools: &Pools) -> &Pool {
@@ -511,7 +545,7 @@ mod tests {
     let mut ports = Vec::new();
     for _ in 0..count {
       let taken = take(pools, &HeaderMap::new()).await.expect("a server");
-      ports.push(taken.address().port());
+      ports.push(taken.server().address.port());
     }
     ports
   }
@@ -561,7 +595,7 @@ mod tests {
     let all = pools(GROUPS, None).await;
     let tried = [([10, 0, 0, 1], 1).into(), ([10, 0, 0, 1], 2).into()];
     let taken = take_after(&all, &HeaderMap::new(), &tried).await;
-    assert_eq!(taken.expect("the backup").address().port(), 3);
+    assert_eq!(taken.expect("the backup").server().address.port(), 3);
   }
 
   #[tokio::test]
@@ -633,7 +667,7 @@ mod tests {
     let headers = sent_back(&first);
     for _ in 0..3 {
       let again = take(&all, &headers).await.expect("a server");
-      assert_eq!(again.address(), first.address());
+      assert_eq!(again.server().address, first.server().address);
       assert_eq!(again.set_cookie, None);
     }
     let drain = COOKIE.replace(
@@ -642,11 +676,11 @@ mod tests {
     );
     let all = pools(&drain, Some(&all)).await;
     let again = take(&all, &headers).await.expect("a server");
-    assert_eq!(again.address().port(), 1);
+    assert_eq!(again.server().address.port(), 1);
     assert_eq!(ports(&all, 4).await, [2; 4], "nobody new");
     let all = pools(&drain.replace("drain", "offline"), Some(&all)).await;
     let moved = take(&all, &headers).await.expect("a server");
-    assert_eq!(moved.address().port(), 2);
+    assert_eq!(moved.server().address.port(), 2);
     assert!(moved.set_cookie.is_some());
   }
 
@@ -665,7 +699,7 @@ mod tests {
     for (lines, refused) in [(COOKIE, false), (refuse.as_str(), true)] {
       let all = pools(lines, None).await;
       let first = take(&all, &HeaderMap::new()).await.expect("a server");
-      fail(&all, first.address().port());
+      fail(&all, first.server().address.port());
       let again = take(&all, &sent_back(&first)).await;
       assert_eq!(again.err() == Some(NoServer::Down), refused, "{lines}");
     }
@@ -687,7 +721,7 @@ mod tests {
     let all = pools(lines, Some(&all)).await;
     for _ in 0..3 {
       let again = take(&all, &cookies("SESSION=abc")).await.expect("a server");
-      assert_eq!(again.address(), first.address());
+      assert_eq!(again.server().address, first.server().address);
     }
   }
 
@@ -722,7 +756,7 @@ mod tests {
     )
     .await;
     let taken = take(&all, &HeaderMap::new()).await.expect("a server");
-    assert!(taken.address().ip().is_loopback());
+    assert!(taken.server().address.ip().is_loopback());
     let status = pool(&all).status();
     let last = status.servers.last().expect("a server");
     assert_eq!(

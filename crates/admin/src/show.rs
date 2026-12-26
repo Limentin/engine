@@ -32,6 +32,49 @@ pub fn text(status: &Status, version: u64) -> String {
   out.push('\n');
   table(&mut out, &rows);
 
+  if !status.certificates.is_empty() {
+    let mut rows = vec![
+      ["CERTIFICATE", "DAYS LEFT", "HOSTS", "ISSUER"]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    for certificate in &status.certificates {
+      rows.push(vec![
+        certificate.name.clone(),
+        certificate.days_left.to_string(),
+        certificate.hosts.join(" "),
+        certificate.issuer.clone(),
+      ]);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+  }
+  let tls: Vec<(String, u64, u64)> = status
+    .tls
+    .iter()
+    .map(|one| (one.address.to_string(), one.connections, one.post_quantum))
+    .chain(status.pools.iter().filter_map(|pool| {
+      let tls = pool.tls.as_ref()?;
+      Some((
+        format!("to pool {}", pool.name),
+        tls.connections,
+        tls.post_quantum,
+      ))
+    }))
+    .collect();
+  if !tls.is_empty() {
+    let mut rows = vec![
+      ["TLS", "CONNECTIONS", "POST-QUANTUM"]
+        .map(str::to_owned)
+        .to_vec(),
+    ];
+    for (what, all, post_quantum) in tls {
+      rows.push(vec![what, all.to_string(), post_quantum.to_string()]);
+    }
+    out.push('\n');
+    table(&mut out, &rows);
+  }
+
   let mut rows = vec![
     [
       "POOL", "SERVER", "STATE", "GROUP", "WEIGHT", "ACTIVE", "REQUESTS", "FAILED", "MS", "WHY",
