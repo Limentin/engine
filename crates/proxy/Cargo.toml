@@ -27,6 +27,8 @@ tokio-io-timeout.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
+rustls.workspace = true
+limentin-authority.workspace = true
 h2.workspace = true
 hyper = { workspace = true, features = ["client"] }
 rcgen.workspace = true

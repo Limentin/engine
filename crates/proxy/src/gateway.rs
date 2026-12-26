@@ -50,6 +50,9 @@ pub struct CertificateStatus {
   pub name: String,
   pub hosts: Vec<String>,
   pub issuer: String,
+  /// Such as `ML-DSA-65` or `P-256`.
+  pub key: String,
+  pub post_quantum: bool,
   pub days_left: u64,
   pub ends_soon: bool,
 }
@@ -166,6 +169,7 @@ impl Gateway {
       .snapshot
       .write()
       .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
+    old.make_way_for(&new);
     self.places.resize(limits.connections);
     for (options, listener) in opened {
       let address = options.address;
@@ -235,6 +239,8 @@ impl Gateway {
         name: one.name,
         hosts: one.hosts,
         issuer: one.issuer,
+        key: one.key,
+        post_quantum: one.post_quantum,
         days_left: one.days_left,
         ends_soon: one.ends_soon,
       });

@@ -36,6 +36,7 @@ x509-parser = "0.18"
 
 limentin-acme = { path = "crates/acme" }
 limentin-admin = { path = "crates/admin" }
+limentin-authority = { path = "crates/authority" }
 limentin-base = { path = "crates/base" }
 limentin-client = { path = "crates/client" }
 limentin-config = { path = "crates/config" }

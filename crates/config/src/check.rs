@@ -294,6 +294,7 @@ fn check_tls(what: &str, tls: file::Tls, known: &[Certificate]) -> Result<Tls> {
       authorities: clients.authorities.into(),
       required: clients.required,
       revoked: clients.revoked.map(PathBuf::from),
+      post_quantum_certificates: clients.post_quantum_certificates,
     }),
   })
 }
@@ -329,9 +330,10 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
       _ => return wrong(format!("{what}: {name:?} is not the name of a server")),
     },
   };
-  if !tls.verify && (tls.authorities.is_some() || name.is_some()) {
+  let checks = tls.authorities.is_some() || name.is_some() || tls.post_quantum_certificates;
+  if !tls.verify && checks {
     return wrong(format!(
-      "{what}: with verify = false, name and authorities would do nothing"
+      "{what}: with verify = false, name, authorities and post_quantum_certificates would do nothing"
     ));
   }
   Ok(PoolTls {
@@ -345,6 +347,7 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
     },
     min_version: check_version(&what, &tls.min_version)?,
     post_quantum: check_post_quantum(&what, &tls.post_quantum, &tls.min_version)?,
+    post_quantum_certificates: tls.post_quantum_certificates,
   })
 }
 

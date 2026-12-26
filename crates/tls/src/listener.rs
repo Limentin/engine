@@ -12,12 +12,12 @@ use rustls::pki_types::pem::PemObject;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ClientHello, ProducesTickets, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
-use rustls::{RootCertStore, ServerConfig};
+use rustls::{RootCertStore, ServerConfig, SignatureScheme};
 
 use crate::backend::BackendTls;
 use crate::certificate::{Certificate, CertificateStatus, read_chain};
 use crate::counts::Counts;
-use crate::{provider, read, versions, wrong};
+use crate::{believing_only_post_quantum, provider, read, versions, wrong};
 
 /// Everything that a config says about TLS, with its files read.
 pub struct Tls {
@@ -199,10 +199,16 @@ impl Listener {
     })
   }
 
-  /// The certificate that a client gets who asks for `host`.
+  /// Whether both let in the same clients. If not, whoever came in by one has to ask again.
   #[must_use]
-  pub fn certificate(&self, host: Option<&str>) -> Option<&Arc<Certificate>> {
-    self.chooser.choose(host)
+  pub fn has_demands_of(&self, other: &Self) -> bool {
+    self.sessions.clients == other.sessions.clients
+  }
+
+  /// The certificates that a client may have got who asked for `host`.
+  #[must_use]
+  pub fn certificates(&self, host: Option<&str>) -> Vec<Arc<Certificate>> {
+    self.chooser.candidates(host).cloned().collect()
   }
 }
 
@@ -213,10 +219,12 @@ fn verifier(clients: &ClientCertificates) -> Result<Arc<dyn ClientCertVerifier>,
       .add(authority)
       .map_err(|error| wrong(&clients.authorities, &error))?;
   }
-  let mut builder = WebPkiClientVerifier::builder_with_provider(
-    Arc::new(authorities),
-    Arc::new(default_provider()),
-  );
+  let mut provider = default_provider();
+  if clients.post_quantum_certificates {
+    provider = believing_only_post_quantum(&provider);
+  }
+  let mut builder =
+    WebPkiClientVerifier::builder_with_provider(Arc::new(authorities), Arc::new(provider));
   if let Some(path) = &clients.revoked {
     let lists = CertificateRevocationListDer::pem_slice_iter(&read(path)?)
       .collect::<Result<Vec<_>, _>>()
@@ -235,22 +243,36 @@ fn verifier(clients: &ClientCertificates) -> Result<Arc<dyn ClientCertVerifier>,
   builder.build().map_err(|error| error.to_string())
 }
 
-/// Chooses by the host that the client asks for.
+/// Chooses by the host that the client asks for, and by what the client can check.
 #[derive(Debug)]
 struct Chooser(Vec<Arc<Certificate>>);
 
 impl Chooser {
-  fn choose(&self, host: Option<&str>) -> Option<&Arc<Certificate>> {
+  /// Those for this host, or else those for the host of the first one.
+  fn candidates(&self, host: Option<&str>) -> impl Iterator<Item = &Arc<Certificate>> {
     let host = host.map(str::to_ascii_lowercase);
-    host
-      .and_then(|host| self.0.iter().find(|certificate| certificate.covers(&host)))
-      .or(self.0.first())
+    let known = |host: &String| self.0.iter().any(|one| one.covers(host));
+    let host = host.filter(known);
+    let first = self.0.first();
+    self.0.iter().filter(move |one| match &host {
+      Some(host) => one.covers(host),
+      None => first.is_some_and(|first| one.has_hosts_of(first)),
+    })
+  }
+
+  /// A post-quantum certificate for clients that can check it, another one for everybody else.
+  fn choose(&self, host: Option<&str>, schemes: &[SignatureScheme]) -> Option<&Arc<Certificate>> {
+    let usable = |one: &&Arc<Certificate>| one.key.key.choose_scheme(schemes).is_some();
+    self
+      .candidates(host)
+      .filter(usable)
+      .min_by_key(|one| !one.is_post_quantum())
   }
 }
 
 impl ResolvesServerCert for Chooser {
   fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-    let certificate = self.choose(hello.server_name())?;
+    let certificate = self.choose(hello.server_name(), hello.signature_schemes())?;
     Some(Arc::clone(&certificate.key))
   }
 }
@@ -359,8 +381,12 @@ mod tests {
       (Some("c.com"), "a"),
       (None, "a"),
     ] {
-      let certificate = only(&all).certificate(host).expect("one");
-      assert_eq!(certificate.status(SystemTime::now()).name, name, "{host:?}");
+      let certificates = only(&all).certificates(host);
+      let names: Vec<_> = certificates
+        .iter()
+        .map(|one| one.status(SystemTime::now()).name)
+        .collect();
+      assert_eq!(names, [name], "{host:?}");
     }
   }
 
@@ -376,7 +402,8 @@ mod tests {
     let second = Tls::load(&config, Some(&first)).expect("listeners");
     assert!(
       only(&second)
-        .certificate(None)
+        .certificates(None)
+        .first()
         .expect("one")
         .covers("new.com")
     );

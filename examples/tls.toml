@@ -33,6 +33,8 @@ certificates = ["shop", "blog"]
 min_version = "1.2"
 # Keys that a quantum computer can't find: preferred, required (needs min_version 1.3) or off.
 post_quantum = "preferred"
+# Only clients whose certificate a quantum computer can't fake: add
+# post_quantum_certificates = true. `limentin authority` makes such certificates.
 # client_certificates = { authorities = "/etc/limentin/staff.pem", required = false, revoked = "/etc/limentin/revoked.pem" }
 
 [[virtual_servers]]
@@ -60,5 +62,6 @@ name = "orders.internal"           # what the certificate of the servers has to 
 authorities = "/etc/limentin/internal.pem"
 # certificate = "/etc/limentin/gateway.pem"   # shown to the servers
 # key = "/etc/limentin/gateway.key"
+# post_quantum_certificates = true  # the same for these servers, with an authority of your own
 post_quantum = "required"
 min_version = "1.3"

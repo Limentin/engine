@@ -2,9 +2,11 @@
 
 mod name;
 mod quiet;
+mod secret;
 
 pub use name::{Name, NameError};
 pub use quiet::QuietLog;
+pub use secret::write_secret;
 
 use std::io::Write;
 

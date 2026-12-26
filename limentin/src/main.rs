@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use http::Method;
 use limentin_admin::{Admin, call, open};
+use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
 use limentin_config::Config;
 use tokio::runtime::Runtime;
@@ -15,6 +16,11 @@ const USAGE: &str = "\
 usage: limentin run <config.toml>
        limentin check <config.toml>
        limentin --version
+
+certificates of your own, for backends, clients and tests:
+       limentin authority create <folder> [--classic]
+       limentin authority sign <folder> <name> <host>...
+       limentin authority revoke <folder> <name>
 
 with a running gateway, by the socket that its config names under [admin]:
        limentin status <socket>
@@ -31,6 +37,12 @@ fn main() -> ExitCode {
     ["--version"] => say(&format!("limentin {}", env!("CARGO_PKG_VERSION"))),
     ["check", path] => read(path).and_then(|_| say("the config is good")),
     ["run", path] => run(Path::new(path)),
+    ["authority", "create", folder] => create(Path::new(folder), Kind::PostQuantum),
+    ["authority", "create", folder, "--classic"] => create(Path::new(folder), Kind::Classic),
+    ["authority", "sign", folder, name, hosts @ ..] if !hosts.is_empty() => {
+      sign(Path::new(folder), name, hosts)
+    }
+    ["authority", "revoke", folder, name] => revoke(Path::new(folder), name),
     ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
     ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
     ["save", socket] => ask(socket, Method::POST, "/config/save", ""),

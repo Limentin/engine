@@ -22,6 +22,7 @@ use limentin_http::{
 };
 use limentin_tls::Certificate;
 use limentin_upstream::{Ask, Backends, Pool, Purpose, SendError, Taken};
+use tokio::sync::watch;
 use tokio::time::{timeout, timeout_at};
 
 use crate::caps;
@@ -43,6 +44,8 @@ pub struct Ends {
   /// The other end, or whom it speaks for by the PROXY protocol.
   pub client: SocketAddr,
   pub tls: Option<TlsFacts>,
+  /// Turns true when the address lets in other clients than before.
+  pub outdated: Option<watch::Receiver<bool>>,
   pub held: Arc<Held>,
 }
 
@@ -50,8 +53,8 @@ pub struct Ends {
 pub struct TlsFacts {
   /// The host it wanted to reach, lowercase.
   pub host: Option<String>,
-  /// The certificate it got for that.
-  pub certificate: Option<Arc<Certificate>>,
+  /// The certificates that it may have got for that.
+  pub certificates: Vec<Arc<Certificate>>,
   /// Its own certificate, ready for a header.
   pub client: Option<HeaderValue>,
 }
@@ -113,9 +116,9 @@ fn belongs_here(tls: &TlsFacts, host: &str) -> bool {
   };
   asked == host
     || tls
-      .certificate
-      .as_ref()
-      .is_some_and(|certificate| certificate.covers(host))
+      .certificates
+      .iter()
+      .any(|certificate| certificate.covers(host))
 }
 
 async fn forward(
@@ -238,10 +241,20 @@ async fn forward(
     *response.status_mut() = status;
     response.extensions_mut().clear();
     let held = Arc::clone(&ends.held);
+    let have_to_leave = ends.have_to_leave();
     tokio::spawn(async move {
       if let Ok((client, backend)) = tokio::try_join!(upgrade, backend) {
         let (client, backend) = (TokioIo::new(client), TokioIo::new(backend));
-        let _ = carry_websocket(client, backend, idle, held.stopping.clone()).await;
+        let (stop, stopping) = watch::channel(false);
+        let leave = async {
+          have_to_leave.await;
+          let _ = stop.send(true);
+          std::future::pending::<()>().await;
+        };
+        tokio::select! {
+          _ = carry_websocket(client, backend, idle, stopping) => {}
+          () = leave => {}
+        }
       }
       drop((held, taken, inside, guard));
     });

@@ -11,12 +11,13 @@ pub use counts::{Counts, Handshakes};
 pub use listener::{Listener, Tls};
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use limentin_config::{PostQuantum, TlsVersion};
-use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
-use rustls::{NamedGroup, SupportedProtocolVersion, version};
+use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
+use rustls::pki_types::SignatureVerificationAlgorithm;
+use rustls::{NamedGroup, SignatureScheme, SupportedProtocolVersion, version};
 
 static TLS12_AND_13: [&SupportedProtocolVersion; 2] = [&version::TLS13, &version::TLS12];
 static ONLY_TLS13: [&SupportedProtocolVersion; 1] = [&version::TLS13];
@@ -41,6 +42,37 @@ fn provider(post_quantum: PostQuantum) -> Arc<CryptoProvider> {
     kx_groups,
     ..default_provider()
   })
+}
+
+type Schemes = Vec<(
+  SignatureScheme,
+  &'static [&'static dyn SignatureVerificationAlgorithm],
+)>;
+
+/// The ways of signing that a quantum computer can't fake: ML-DSA, in its three sizes.
+static ONLY_ML_DSA: LazyLock<(Vec<&dyn SignatureVerificationAlgorithm>, Schemes)> =
+  LazyLock::new(|| {
+    let mut schemes = default_provider()
+      .signature_verification_algorithms
+      .mapping
+      .to_vec();
+    schemes.retain(|(scheme, _)| is_ml_dsa(*scheme));
+    let all = schemes.iter().flat_map(|(_, ways)| ways.iter().copied());
+    (all.collect(), schemes)
+  });
+
+fn is_ml_dsa(scheme: SignatureScheme) -> bool {
+  use SignatureScheme::{ML_DSA_44, ML_DSA_65, ML_DSA_87};
+  matches!(scheme, ML_DSA_44 | ML_DSA_65 | ML_DSA_87)
+}
+
+/// The same, but it believes a certificate only if every signature behind it is post-quantum.
+fn believing_only_post_quantum(provider: &CryptoProvider) -> CryptoProvider {
+  let (all, mapping) = &*ONLY_ML_DSA;
+  CryptoProvider {
+    signature_verification_algorithms: WebPkiSupportedAlgorithms { all, mapping },
+    ..provider.clone()
+  }
 }
 
 /// Whether a connection agreed on its keys in a way that a quantum computer can't undo.

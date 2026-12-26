@@ -4,9 +4,6 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
@@ -15,6 +12,7 @@ use instant_acme::{
   Account, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder, OrderStatus,
   RetryPolicy,
 };
+use limentin_base::write_secret;
 use limentin_config::{Acme, Certificate, Config};
 use rcgen::generate_simple_self_signed;
 use tokio::process::Command;
@@ -263,32 +261,6 @@ async fn change_dns(acme: &Acme, change: &str, name: &str, value: &str) -> Resul
 
 fn write_pair(certificate: &Certificate, chain: &str, key: &str) -> Result<(), String> {
   write_secret(&certificate.chain, &format!("{key}{chain}"))
-}
-
-/// Only for our own user, and never half of it.
-fn write_secret(file: &Path, text: &str) -> Result<(), String> {
-  let write = || -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-      fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(folder)?;
-    }
-    let mut name = file.file_name().unwrap_or_default().to_owned();
-    name.push(".new");
-    let new = file.with_file_name(name);
-    // One that was left behind could be open for others.
-    let _ = fs::remove_file(&new);
-    let mut out = fs::OpenOptions::new()
-      .write(true)
-      .create_new(true)
-      .mode(0o600)
-      .open(&new)?;
-    out.write_all(text.as_bytes())?;
-    out.sync_all()?;
-    fs::rename(&new, file)
-  };
-  write().map_err(|error| format!("{}: {error}", file.display()))
 }
 
 #[cfg(test)]

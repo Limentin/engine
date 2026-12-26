@@ -123,6 +123,8 @@ pub struct ClientCertificates {
   #[serde(default = "yes")]
   pub required: bool,
   pub revoked: Option<String>,
+  #[serde(default)]
+  pub post_quantum_certificates: bool,
 }
 
 #[derive(Deserialize)]
@@ -187,6 +189,8 @@ pub struct PoolTls {
   pub min_version: String,
   #[serde(default = "preferred")]
   pub post_quantum: String,
+  #[serde(default)]
+  pub post_quantum_certificates: bool,
 }
 
 #[derive(Deserialize)]

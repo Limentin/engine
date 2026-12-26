@@ -136,6 +136,7 @@ pub struct ClientCertificates {
   pub required: bool,
   /// Lists of certificates that no longer count, in PEM.
   pub revoked: Option<PathBuf>,
+  pub post_quantum_certificates: bool,
 }
 
 /// Lowercase, without a port.
@@ -194,6 +195,8 @@ pub struct PoolTls {
   pub client: Option<(PathBuf, PathBuf)>,
   pub min_version: TlsVersion,
   pub post_quantum: PostQuantum,
+  /// Accepts a server only if every signature behind its certificate is post-quantum.
+  pub post_quantum_certificates: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

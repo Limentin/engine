@@ -34,7 +34,7 @@ pub fn text(status: &Status, version: u64) -> String {
 
   if !status.certificates.is_empty() {
     let mut rows = vec![
-      ["CERTIFICATE", "DAYS LEFT", "HOSTS", "ISSUER"]
+      ["CERTIFICATE", "DAYS LEFT", "KEY", "HOSTS", "ISSUER"]
         .map(str::to_owned)
         .to_vec(),
     ];
@@ -42,6 +42,7 @@ pub fn text(status: &Status, version: u64) -> String {
       rows.push(vec![
         certificate.name.clone(),
         certificate.days_left.to_string(),
+        certificate.key.clone(),
         certificate.hosts.join(" "),
         certificate.issuer.clone(),
       ]);

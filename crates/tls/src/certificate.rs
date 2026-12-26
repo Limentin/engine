@@ -9,6 +9,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use x509_parser::extensions::GeneralName;
 use x509_parser::prelude::{FromDer, X509Certificate};
+use x509_parser::x509::AlgorithmIdentifier;
 
 use crate::{read, wrong};
 
@@ -26,6 +27,8 @@ pub struct Certificate {
   /// Lowercase. `*.example.com` is kept as `.example.com`.
   hosts: Vec<String>,
   issuer: String,
+  kind: KeyKind,
+  post_quantum: bool,
   starts: SystemTime,
   ends: SystemTime,
   pub(crate) key: Arc<CertifiedKey>,
@@ -37,6 +40,10 @@ pub struct CertificateStatus {
   pub name: String,
   pub hosts: Vec<String>,
   pub issuer: String,
+  /// Such as `ML-DSA-65` or `P-256`.
+  pub key: String,
+  /// Its key and the signature under it.
+  pub post_quantum: bool,
   /// 0 once it has ended.
   pub days_left: u64,
   pub ends_soon: bool,
@@ -64,6 +71,8 @@ impl Certificate {
       .ok_or_else(|| wrong(&config.chain, &"no certificate"))?;
     let (_, parsed) =
       X509Certificate::from_der(first).map_err(|error| wrong(&config.chain, &error))?;
+    let kind = KeyKind::of(&parsed.tbs_certificate.subject_pki.algorithm);
+    let signed = KeyKind::of(&parsed.signature_algorithm);
     let hosts = hosts(&parsed);
     if hosts.is_empty() {
       return Err(wrong(&config.chain, &"the certificate names no host"));
@@ -84,6 +93,8 @@ impl Certificate {
       } else {
         parsed.issuer().to_string()
       },
+      kind,
+      post_quantum: kind.is_ml_dsa() && signed.is_ml_dsa(),
       starts,
       ends,
       key: Arc::new(certified),
@@ -101,6 +112,16 @@ impl Certificate {
       .hosts
       .iter()
       .any(|name| name == host || (name.starts_with('.') && Some(name.as_str()) == above))
+  }
+
+  #[must_use]
+  pub fn is_post_quantum(&self) -> bool {
+    self.post_quantum
+  }
+
+  /// Whether the two are for the same hosts, or for some of them.
+  pub(crate) fn has_hosts_of(&self, other: &Self) -> bool {
+    self.hosts.iter().any(|host| other.hosts.contains(host))
   }
 
   /// Whether nobody needs to ask for a new one: it is real, names exactly these hosts and has more
@@ -134,9 +155,63 @@ impl Certificate {
         })
         .collect(),
       issuer: self.issuer.clone(),
+      key: self.kind.name().to_owned(),
+      post_quantum: self.post_quantum,
       days_left: left.as_secs() / DAY.as_secs(),
       // Some certificates live for only a few days.
       ends_soon: left < WARN_BEFORE.min(whole / 5),
+    }
+  }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyKind {
+  MlDsa44,
+  MlDsa65,
+  MlDsa87,
+  P256,
+  P384,
+  P521,
+  Ed25519,
+  Rsa,
+  Other,
+}
+
+impl KeyKind {
+  /// For the algorithm of a key. Of the algorithm of a signature, it only knows ML-DSA for sure.
+  fn of(algorithm: &AlgorithmIdentifier) -> Self {
+    let curve = || algorithm.parameters.as_ref()?.as_oid().ok();
+    match algorithm.algorithm.to_id_string().as_str() {
+      "2.16.840.1.101.3.4.3.17" => Self::MlDsa44,
+      "2.16.840.1.101.3.4.3.18" => Self::MlDsa65,
+      "2.16.840.1.101.3.4.3.19" => Self::MlDsa87,
+      "1.2.840.113549.1.1.1" => Self::Rsa,
+      "1.3.101.112" => Self::Ed25519,
+      "1.2.840.10045.2.1" => match curve().map(|curve| curve.to_id_string()).as_deref() {
+        Some("1.2.840.10045.3.1.7") => Self::P256,
+        Some("1.3.132.0.34") => Self::P384,
+        Some("1.3.132.0.35") => Self::P521,
+        _ => Self::Other,
+      },
+      _ => Self::Other,
+    }
+  }
+
+  fn is_ml_dsa(self) -> bool {
+    matches!(self, Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87)
+  }
+
+  fn name(self) -> &'static str {
+    match self {
+      Self::MlDsa44 => "ML-DSA-44",
+      Self::MlDsa65 => "ML-DSA-65",
+      Self::MlDsa87 => "ML-DSA-87",
+      Self::P256 => "P-256",
+      Self::P384 => "P-384",
+      Self::P521 => "P-521",
+      Self::Ed25519 => "Ed25519",
+      Self::Rsa => "RSA",
+      Self::Other => "other",
     }
   }
 }

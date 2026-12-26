@@ -104,8 +104,15 @@ allowed_external_dependencies = [
 name = "limentin-acme"
 path = "crates/acme"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config", "limentin-tls"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls"]
 allowed_external_dependencies = ["instant-acme", "rcgen", "serde_json", "tokio"]
+
+[[packages]]
+name = "limentin-authority"
+path = "crates/authority"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base"]
+allowed_external_dependencies = ["getrandom", "rcgen"]
 
 [[packages]]
 name = "limentin-proxy"
@@ -113,6 +120,7 @@ path = "crates/proxy"
 layer = "assembly"
 allowed_internal_dependencies = [
   "limentin-acme",
+  "limentin-authority",
   "limentin-base",
   "limentin-client",
   "limentin-config",
@@ -131,6 +139,7 @@ allowed_external_dependencies = [
   "hyper",
   "hyper-util",
   "rcgen",
+  "rustls",
   "serde",
   "tokio",
   "tokio-io-timeout",
@@ -158,5 +167,5 @@ allowed_external_dependencies = [
 name = "limentin"
 path = "limentin"
 layer = "composition"
-allowed_internal_dependencies = ["limentin-admin", "limentin-base", "limentin-config"]
+allowed_internal_dependencies = ["limentin-admin", "limentin-authority", "limentin-base", "limentin-config"]
 allowed_external_dependencies = ["http", "tokio"]

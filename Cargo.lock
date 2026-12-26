@@ -636,6 +636,7 @@ version = "0.1.0"
 dependencies = [
  "http",
  "limentin-admin",
+ "limentin-authority",
  "limentin-base",
  "limentin-config",
  "tokio",
@@ -646,6 +647,7 @@ name = "limentin-acme"
 version = "0.1.0"
 dependencies = [
  "instant-acme",
+ "limentin-base",
  "limentin-config",
  "limentin-tls",
  "rcgen",
@@ -669,6 +671,15 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml_edit",
+]
+
+[[package]]
+name = "limentin-authority"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "limentin-base",
+ "rcgen",
 ]
 
 [[package]]
@@ -720,6 +731,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "limentin-acme",
+ "limentin-authority",
  "limentin-base",
  "limentin-client",
  "limentin-config",
@@ -729,6 +741,7 @@ dependencies = [
  "limentin-tls",
  "limentin-upstream",
  "rcgen",
+ "rustls",
  "serde",
  "tokio",
  "tokio-io-timeout",

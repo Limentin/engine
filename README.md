@@ -9,6 +9,7 @@ cargo run -- run examples/api-and-ui.toml
 cargo run -- status /tmp/limentin-shop.sock   # with examples/pools.toml running
 ./demos/step-1.sh             # two backends, the gateway and four requests
 python3 demos/step_2.py       # servers die, drain and get replaced under load, 100 reloads
+python3 demos/step_3b.py      # certificates that a quantum computer can't fake
 python3 demos/step_3.py       # chats and gRPC calls go on while the certificate is replaced
 ```
 

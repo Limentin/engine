@@ -17,7 +17,7 @@ python3 scripts/check_crates.py          # after a change to a Cargo.toml or the
 | Layer | Crates, once their code exists | Holds |
 |---|---|---|
 | Foundation | `base`, `request`, `config`, `tls` | Names and errors, the request model, the config model, certificates |
-| Part | `http`, `client`, `upstream`, `rules`, `acme`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and rewriting, certificates that the gateway gets by itself, WebRTC packets and sessions |
+| Part | `http`, `client`, `upstream`, `rules`, `acme`, `authority`, `webrtc` | Protocols, the real address of a client, pools and health checks, matching and rewriting, certificates that the gateway gets by itself, a private authority for the command line, WebRTC packets and sessions |
 | Assembly | `proxy`, `admin` | The request path and the listeners, the config API |
 | Composition | `limentin` | The command line. Wiring only |
 

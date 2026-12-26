@@ -199,8 +199,28 @@ struct Door {
 
 /// What a connection takes up. WebSockets keep it after the HTTP part is over.
 pub struct Held {
-  pub stopping: watch::Receiver<bool>,
+  stopping: watch::Receiver<bool>,
   _place: Option<OwnedSemaphorePermit>,
+}
+
+impl Ends {
+  /// Waits until the connection has to end, because its address closes or lets in other clients.
+  pub fn have_to_leave(&self) -> impl Future<Output = ()> + Send + use<> {
+    let mut stopping = self.held.stopping.clone();
+    let mut outdated = self.outdated.clone();
+    async move {
+      let outdated = async {
+        match &mut outdated {
+          Some(outdated) => drop(outdated.wait_for(|outdated| *outdated).await),
+          None => std::future::pending().await,
+        }
+      };
+      tokio::select! {
+        _ = stopping.wait_for(|stop| *stop) => {}
+        () = outdated => {}
+      }
+    }
+  }
 }
 
 impl Door {
@@ -234,6 +254,7 @@ async fn serve(
     local: stream.local_addr().unwrap_or(address),
     client: peer,
     tls: None,
+    outdated: snapshot.outdated(address),
     held,
   };
   let options = snapshot
@@ -278,7 +299,7 @@ async fn serve(
   let http2 = connection.alpn_protocol() == Some(b"h2");
   let host = connection.server_name().map(str::to_ascii_lowercase);
   ends.tls = Some(TlsFacts {
-    certificate: tls.certificate(host.as_deref()).cloned(),
+    certificates: tls.certificates(host.as_deref()),
     client: connection
       .peer_certificates()
       .and_then(<[_]>::first)
@@ -349,7 +370,7 @@ async fn speak_http<S>(stream: S, http2: bool, limits: &Limits, gateway: Arc<Gat
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-  let mut stopping = ends.held.stopping.clone();
+  let mut have_to_leave = pin!(ends.have_to_leave());
   let (ends, work) = (Arc::new(ends), Arc::new(Work::default()));
   let service = {
     let work = Arc::clone(&work);
@@ -374,7 +395,7 @@ where
     tokio::select! {
       // Errors here are clients that leave or send nonsense, which isn't worth a line each.
       _ = connection.as_mut() => return,
-      _ = stopping.wait_for(|stop| *stop), if !leaving => leaving = true,
+      () = have_to_leave.as_mut(), if !leaving => leaving = true,
       // HTTP/1 has its own limit for the next request.
       () = sleep(limits.idle_timeout), if http2 && !leaving => leaving = work.is_idle(),
     }

@@ -9,7 +9,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, Signatur
 use crate::certificate::{read_chain, read_key};
 use crate::counts::Counts;
 use crate::listener::{Stamp, stamp};
-use crate::{provider, versions, wrong};
+use crate::{believing_only_post_quantum, provider, versions, wrong};
 
 /// TLS to the servers of a pool.
 pub struct BackendTls {
@@ -24,7 +24,10 @@ impl BackendTls {
   /// # Errors
   /// Says which file is wrong.
   pub fn load(tls: &PoolTls, before: Option<&Self>) -> Result<Self, String> {
-    let provider = provider(tls.post_quantum);
+    let mut provider = provider(tls.post_quantum);
+    if tls.post_quantum_certificates {
+      provider = Arc::new(believing_only_post_quantum(&provider));
+    }
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
       .with_protocol_versions(versions(tls.min_version))
       .map_err(|error| error.to_string())?;
@@ -165,6 +168,7 @@ mod tests {
       client: None,
       min_version: TlsVersion::V1_2,
       post_quantum,
+      post_quantum_certificates: false,
     }
   }
 
