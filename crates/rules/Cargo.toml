@@ -1,0 +1,13 @@
+[package]
+name = "limentin-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http.workspace = true
+limentin-config.workspace = true
+
+[lints]
+workspace = true

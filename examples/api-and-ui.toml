@@ -1,0 +1,28 @@
+# One address: /api-svc goes to the API without that prefix, everything else goes to the UI.
+# This is all that the `proxy` project of April 2025 did.
+
+[[virtual_servers]]
+name = "web"
+listen = "127.0.0.1:8080"
+# Without `hosts`, it answers for every host. Or: hosts = ["example.com", "*.example.com"]
+routes = [
+  { path = "/api-svc", pool = "api", strip_prefix = true },
+  { path = "/", pool = "ui" },
+]
+
+[[pools]]
+name = "api"
+servers = ["127.0.0.1:9001"]
+
+# With several servers, they take turns.
+[[pools]]
+name = "ui"
+servers = ["127.0.0.1:9002"]
+
+# All of these are optional, and these are the values without them.
+[limits]
+connections = 10000
+header_timeout_seconds = 30
+connect_timeout_seconds = 5
+idle_timeout_seconds = 60
+shutdown_timeout_seconds = 30

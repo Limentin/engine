@@ -1,0 +1,59 @@
+# Engine: Claude instructions
+
+Limentin, the gateway: one Rust workspace, one program.
+
+## Commands
+
+```bash
+cargo test -p limentin-base name          # while you work: the narrowest test
+python3 scripts/check_crates.py          # after a change to a Cargo.toml or the manifest
+./check.sh                               # once, before you push: CI runs the same
+```
+
+## Crates
+
+`ci/crate-architecture.toml` says which crates exist, their layer and what each may use. `scripts/check_crates.py` enforces it. The strategy is MarketBeast's.
+
+| Layer | Crates, once their code exists | Holds |
+|---|---|---|
+| Foundation | `base`, `request`, `config`, `tls` | Names and errors, the request model, the config model, certificates |
+| Part | `http`, `upstream`, `rules`, `webrtc` | Protocols, pools and health checks, matching and rewriting, WebRTC packets and sessions |
+| Assembly | `proxy`, `admin` | The request path and the listeners, the config API |
+| Composition | `limentin` | The command line. Wiring only |
+
+`tls`, `webrtc` and `admin` don't exist yet. **Create a crate when its first code lands, not before, and change the manifest in the same change.** Packages are named `limentin-<crate>`.
+
+Before adding code, pick its owner:
+
+1. One part owns the behaviour: that part.
+2. Several parts need the same type: a foundation crate.
+3. Something has to call several parts: `proxy` or `admin`.
+4. Nothing fits: change the design and the manifest first.
+
+A part never uses another part. An outside library is listed in the manifest for each crate that uses it.
+
+## How a request goes through
+
+`proxy::listen` accepts, `request::read` refuses what can be read in two ways, `rules` picks the virtual server and the route and rewrites the path, `http` cleans the headers, `upstream` picks a server and sends. One `Snapshot` holds a checked config and all that is made from it: a request keeps the one it started with. A `Config` that exists is valid: put checks in `config::check`, not in the code that uses it.
+
+## Code rules
+
+- **No `unwrap`, `expect`, `panic!`, `todo!` or `unreachable!`**, and no direct indexing such as `bytes[4]`. A gateway reads bytes sent by strangers. Return an error, or use `.get()`. The lints in `Cargo.toml` refuse the rest.
+- **The only exception** is a line that provably can't fail, marked on the spot with `#[expect(clippy::expect_used, reason = "why it can't fail")]`. `#[allow]` is refused.
+- **In tests**, `expect("why")` is fine and `unwrap()` still isn't.
+- **No `unsafe`.** An exception is a decision for the workspace's `docs/decision-log.md`.
+- **Printing:** `writeln!` on a handle and look at the result. `println!` panics when nobody reads it.
+- **Format:** `cargo fmt`, 100 columns, 2 spaces.
+- **Never block the runtime**, and never hold a lock across an `.await`.
+- **Every queue, buffer, table and timeout has a limit.** Anyone can open connections.
+- **Decisions apart from I/O:** when a function mixes a decision and network access, move the decision into a pure function and test that.
+
+## Tests
+
+- Unit tests are in one `mod tests` at the end of each source file. Each test checks one rule and its name says which.
+- Everything that reads bytes from the network also gets tests with cut, oversized and malformed input.
+- A test of something that must be refused also shows that the same input gets through without the check.
+
+## Commits
+
+Conventional commits. Commit and push here first, then the workspace bumps its submodule.

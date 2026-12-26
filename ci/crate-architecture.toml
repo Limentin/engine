@@ -1,0 +1,112 @@
+# The crates, their layers, and what each may use. Checked by scripts/check_crates.py.
+# A crate is added here in the same change that creates it, not before.
+schema_version = 1
+composition_package = "limentin"
+composition_sources = ["src/main.rs"]
+warning_percent = 75
+
+# A crate uses only layers below its own. Two crates of the layer `part` never use each other:
+# what both need moves down to `foundation`, or `assembly` joins them.
+[layers]
+foundation = 0
+part = 1
+assembly = 2
+composition = 3
+
+# The most lines of Rust per crate.
+[source_ceilings]
+foundation = 10000
+part = 20000
+assembly = 10000
+composition = 2000
+
+[[packages]]
+name = "limentin-base"
+path = "crates/base"
+layer = "foundation"
+allowed_internal_dependencies = []
+allowed_external_dependencies = []
+
+[[packages]]
+name = "limentin-config"
+path = "crates/config"
+layer = "foundation"
+allowed_internal_dependencies = ["limentin-base"]
+allowed_external_dependencies = [
+  "http",
+  "serde",
+  "toml",
+]
+
+[[packages]]
+name = "limentin-request"
+path = "crates/request"
+layer = "foundation"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["http"]
+
+[[packages]]
+name = "limentin-rules"
+path = "crates/rules"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config"]
+allowed_external_dependencies = ["http"]
+
+[[packages]]
+name = "limentin-http"
+path = "crates/http"
+layer = "part"
+allowed_internal_dependencies = []
+allowed_external_dependencies = [
+  "bytes",
+  "http",
+  "http-body",
+  "http-body-util",
+  "tokio",
+]
+
+[[packages]]
+name = "limentin-upstream"
+path = "crates/upstream"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = [
+  "bytes",
+  "http",
+  "http-body",
+  "hyper",
+  "hyper-util",
+]
+
+[[packages]]
+name = "limentin-proxy"
+path = "crates/proxy"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-base",
+  "limentin-config",
+  "limentin-http",
+  "limentin-request",
+  "limentin-rules",
+  "limentin-upstream",
+]
+allowed_external_dependencies = [
+  "bytes",
+  "http",
+  "http-body-util",
+  "hyper",
+  "hyper-util",
+  "tokio",
+  "tokio-io-timeout",
+]
+
+[[packages]]
+name = "limentin"
+path = "limentin"
+layer = "composition"
+allowed_internal_dependencies = [
+  "limentin-base",
+  "limentin-config",
+  "limentin-proxy",
+]
+allowed_external_dependencies = ["tokio"]
