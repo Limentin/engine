@@ -73,6 +73,10 @@ mod tests {
 
   async fn start(plugin: &str, rules: &str, more: &str) -> (Arc<Gateway>, SocketAddr) {
     let (echo, raw) = (echo(false).await, echo(true).await);
+    // Both listen on the same IP, because macOS has no other one by default.
+    let free = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let stream = free.local_addr().expect("an address");
+    drop(free);
     let text = format!(
       r#"
       {more}
@@ -86,7 +90,7 @@ mod tests {
       routes = [{{ path = "/", pool = "echo" }}]
       [[streams]]
       name = "raw"
-      listen = "127.0.0.2:0"
+      listen = "{stream}"
       pool = "raw"
       rules = [{{ plugin = "test" }}]
       [[pools]]
@@ -101,7 +105,7 @@ mod tests {
     let gateway = gateway.expect("a gateway");
     let addresses = gateway.addresses().await;
     let mut addresses = addresses.into_iter();
-    let web = addresses.find(|one| one.ip().to_string() == "127.0.0.1");
+    let web = addresses.find(|one| *one != stream);
     (gateway, web.expect("an address"))
   }
 
@@ -218,10 +222,10 @@ mod tests {
   #[tokio::test]
   async fn plugins_change_bytes_of_a_connection() {
     for (settings, wanted) in [("bytes", "HELLO"), ("", "hello")] {
-      let (gateway, _) = start_file(settings, "", "").await;
+      let (gateway, web) = start_file(settings, "", "").await;
       let addresses = gateway.addresses().await;
       let mut addresses = addresses.into_iter();
-      let raw = addresses.find(|one| one.ip().to_string() == "127.0.0.2");
+      let raw = addresses.find(|one| *one != web);
       let mut stream = TcpStream::connect(raw.expect("an address"))
         .await
         .expect("a connection");
