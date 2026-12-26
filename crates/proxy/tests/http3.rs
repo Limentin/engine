@@ -591,12 +591,11 @@ mod tests {
       let mut client = None;
       let mut first = Vec::new();
       let mut bytes = vec![0; 65_536];
-      let mut answers = 0;
-      while answers < 10 {
-        let next = timeout(Duration::from_secs(2), socket.recv_from(&mut bytes)).await;
+      loop {
+        let next = timeout(Duration::from_secs(1), socket.recv_from(&mut bytes)).await;
+        // Once it is silent, the test is over.
         let Ok(Ok((length, from))) = next else { break };
         if from == gateway {
-          answers += 1;
           if first.is_empty() {
             first = bytes[..length].to_vec();
           }
