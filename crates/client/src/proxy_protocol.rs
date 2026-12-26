@@ -6,7 +6,7 @@ use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use limentin_config::ProxyProtocol;
+use limentin_config::{Protocol, ProxyProtocol};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const SIGNATURE: &[u8; 12] = b"\r\n\r\n\0\r\nQUIT\n";
@@ -204,6 +204,25 @@ fn port_after<const ADDRESS: usize>(rest: &[u8]) -> Result<(u16, &[u8]), HeaderE
 /// The header to send to a backend.
 #[must_use]
 pub fn write_header(version: ProxyProtocol, client: SocketAddr, server: SocketAddr) -> Vec<u8> {
+  write(version, Protocol::Tcp, client, server)
+}
+
+/// The same for UDP, where it stands in front of the first datagram. Only version 2 has it.
+#[must_use]
+pub fn write_udp_header(client: SocketAddr, server: SocketAddr) -> Vec<u8> {
+  write(ProxyProtocol::V2, Protocol::Udp, client, server)
+}
+
+fn write(
+  version: ProxyProtocol,
+  protocol: Protocol,
+  client: SocketAddr,
+  server: SocketAddr,
+) -> Vec<u8> {
+  let kind = match protocol {
+    Protocol::Tcp => 1,
+    Protocol::Udp => 2,
+  };
   // Both ends in the same family: IPv4 becomes IPv6 if the other one is.
   let client = SocketAddr::new(client.ip().to_canonical(), client.port());
   let server = SocketAddr::new(server.ip().to_canonical(), server.port());
@@ -218,7 +237,7 @@ pub fn write_header(version: ProxyProtocol, client: SocketAddr, server: SocketAd
       )
       .into_bytes(),
       ProxyProtocol::V2 => v2(
-        0x11,
+        0x10 | kind,
         &client.ip().octets(),
         &server.ip().octets(),
         client.port(),
@@ -239,7 +258,7 @@ pub fn write_header(version: ProxyProtocol, client: SocketAddr, server: SocketAd
         )
         .into_bytes(),
         ProxyProtocol::V2 => v2(
-          0x21,
+          0x20 | kind,
           &from.octets(),
           &to.octets(),
           client.port(),
@@ -397,6 +416,17 @@ mod tests {
           assert_eq!(read(&again).await.expect("a header").0, Some(client));
         }
       }
+    }
+  }
+
+  #[test]
+  fn udp_only_has_another_kind() {
+    for address in ["1.2.3.4:5", "[2001:db8::1]:5"] {
+      let address: SocketAddr = address.parse().expect("an address");
+      let tcp = write_header(ProxyProtocol::V2, address, address);
+      let udp = write_udp_header(address, address);
+      assert_eq!(udp[13], tcp[13] + 1);
+      assert!(udp[..13] == tcp[..13] && udp[14..] == tcp[14..]);
     }
   }
 }

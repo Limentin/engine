@@ -9,6 +9,6 @@ mod writer;
 
 pub use log::Logs;
 pub use mask::{Mask, mask_header, mask_query};
-pub use metrics::{Page, Requests};
+pub use metrics::{Connections, Page, Requests};
 pub use trace::{Fact, Kind, Span, TraceContext, export};
 pub use writer::Writer;

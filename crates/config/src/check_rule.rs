@@ -35,6 +35,9 @@ pub struct Names {
   pub counters: HashSet<Name>,
   pub limiters: HashSet<Name>,
   pub policies: Vec<(Name, Vec<Rule>)>,
+  /// The tables, splits, counters and limiters whose key only a request has. For a connection it
+  /// would be empty, and an empty key is one without a limit.
+  pub only_http: HashSet<(&'static str, Name)>,
 }
 
 impl Names {
@@ -52,6 +55,26 @@ impl Names {
       rules.push(self.rule(format!("{place}: rule {}", number + 1), rule)?);
     }
     Ok(rules)
+  }
+
+  /// The same for a virtual server or a route, which answers in other words than a stream.
+  pub fn http_rules(
+    &self,
+    place: &str,
+    policies: &[String],
+    own: Vec<file::Rule>,
+  ) -> Result<Vec<Rule>> {
+    let rules = self.rules(place, policies, own)?;
+    match rules
+      .iter()
+      .find(|rule| rule.actions.contains(&Action::Refuse))
+    {
+      Some(rule) => wrong(format!(
+        "{}: refuse is for streams, a request gets an answer such as {{ status = 403 }}",
+        rule.place
+      )),
+      None => Ok(rules),
+    }
   }
 
   fn rule(&self, place: String, rule: file::Rule) -> Result<Rule> {
@@ -223,9 +246,13 @@ impl Names {
       }));
       endings += 1;
     }
+    if rule.refuse {
+      actions.push(Action::Refuse);
+      endings += 1;
+    }
     if endings > 1 {
       return wrong(format!(
-        "{place}: write only one of redirect, answer and fetch"
+        "{place}: write only one of redirect, answer, fetch and refuse"
       ));
     }
     Ok(actions)
@@ -354,6 +381,7 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     | Action::Password(_)
     | Action::Pool(_)
     | Action::CopyTo(_)
+    | Action::Refuse
     | Action::Fault(_) => (Moment::Request, None),
     Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
     Action::Rewrite(to) => (Moment::Request, Some(to)),

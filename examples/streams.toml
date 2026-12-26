@@ -1,0 +1,105 @@
+# TCP and UDP that isn't HTTP: databases, DNS, and TLS that the gateway doesn't open.
+
+[[certificates]]
+name = "db"
+certificate = "/etc/limentin/db.pem"
+key = "/etc/limentin/db.key"
+
+[[listeners]]
+address = "0.0.0.0:5432"
+tls = { certificates = ["db"] }
+
+# PostgreSQL asks for TLS in its own way before it starts. The gateway ends TLS, and also starts it
+# again towards the servers, because the pool has [pools.tls].
+[[streams]]
+name = "database"
+listen = "0.0.0.0:5432"
+start_tls = "postgres"
+pool = "database"
+connections = 500
+idle_seconds = 3600
+rules = [
+  { when = "client not in ['10.0.0.0/8']", refuse = true },
+  { limit = "logins" },
+]
+
+[[limiters]]
+name = "logins"
+by = "${client}"
+requests = 20
+seconds = 60
+burst = 20
+
+[[pools]]
+name = "database"
+servers = ["10.0.1.1:5432", "10.0.1.2:5432"]
+balance = "least-connections"
+# The question that a client asks before TLS. S means yes.
+health = { send = "hex:0000000804d2162f", expect = "S", interval_seconds = 2 }
+
+[pools.tls]
+name = "db.internal"
+authorities = "/etc/limentin/internal.pem"
+start_tls = "postgres"
+
+# The host in the TLS handshake decides, and nobody opens the TLS on the way.
+[[streams]]
+name = "mail"
+listen = "0.0.0.0:8443"
+hosts = ["mail.example.com"]
+pass_tls = true
+pool = "mail"
+
+[[streams]]
+name = "everybody-else"
+listen = "0.0.0.0:8443"
+pass_tls = true
+pool = "other"
+
+[[pools]]
+name = "mail"
+servers = ["10.0.2.1:443"]
+send_proxy_protocol = "v2"      # tells the server who the client is
+
+[[pools]]
+name = "other"
+servers = ["10.0.3.1:443"]
+
+# One answer for each question. Without one in time, the next server gets the question.
+[[streams]]
+name = "dns"
+protocol = "udp"
+listen = "0.0.0.0:53"
+answers = 1
+answer_timeout_ms = 500
+pool = "dns"
+
+[[pools]]
+name = "dns"
+servers = ["10.0.4.1:53", "10.0.4.2:53"]
+health = { dns = "example.com" }
+
+# A game or a phone system often needs many ports. keep_port sends each to the same port.
+[[streams]]
+name = "voice"
+protocol = "udp"
+listen = "0.0.0.0:16000-16099"
+keep_port = true
+pool = "voice"
+
+[[pools]]
+name = "voice"
+servers = ["10.0.5.1:16000", "10.0.5.2:16000"]
+balance = "hash"
+hash = "client"             # the same server for both ports of a call
+health = { command = "/usr/local/bin/check-voice", interval_seconds = 10 }
+# The server says itself how much it can take: "50%", "drain" or "down".
+agent = { port = 9000 }
+
+[[access_logs]]
+file = "/var/log/limentin/streams.log"
+virtual_servers = ["database", "dns"]
+fields = { time = "${time.stamp}", who = "${client}", to = "${server}", status = "${status}", in = "${bytes_received}", out = "${bytes_sent}", ms = "${duration_ms}" }
+
+[limits]
+udp_sessions = 20000

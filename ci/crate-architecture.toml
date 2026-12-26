@@ -98,11 +98,20 @@ allowed_external_dependencies = [
   "http-body-util",
   "hyper",
   "hyper-util",
+  "nix",
   "serde",
   "sha2",
+  "socket2",
   "tokio",
   "tokio-rustls",
 ]
+
+[[packages]]
+name = "limentin-stream"
+path = "crates/stream"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config"]
+allowed_external_dependencies = ["bytes", "nix", "quinn-udp", "rustix", "socket2", "tokio"]
 
 [[packages]]
 name = "limentin-expression"
@@ -163,6 +172,7 @@ allowed_internal_dependencies = [
   "limentin-observe",
   "limentin-request",
   "limentin-rules",
+  "limentin-stream",
   "limentin-tls",
   "limentin-upstream",
 ]
@@ -180,6 +190,7 @@ allowed_external_dependencies = [
   "rustls",
   "serde",
   "serde_json",
+  "socket2",
   "tokio",
   "tokio-io-timeout",
   "tokio-rustls",

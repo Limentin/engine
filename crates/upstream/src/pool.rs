@@ -183,10 +183,9 @@ impl Pool {
       .config
       .adaptive
       .map(|bounds| lock(&member.state.limit).now(bounds));
-    match (member.server.connections, found) {
-      (Some(fixed), Some(found)) => Some(fixed.min(found)),
-      (fixed, found) => fixed.or(found),
-    }
+    let said = member.state.report().connections;
+    let limits = [member.server.connections, found, said];
+    limits.into_iter().flatten().min()
   }
 
   /// A place on the right server. When all are busy, waits for one as long as the config allows.
@@ -318,6 +317,7 @@ impl Pool {
     let able: Vec<_> = members
       .iter()
       .filter(|member| member.server.state == ServerState::Enabled)
+      .filter(|member| !member.state.report().is_leaving())
       .filter(|member| !tried.contains(&member.address))
       .map(|member| (self.readiness(member, now), member))
       .filter(|(readiness, _)| *readiness < Readiness::Down)
@@ -351,7 +351,9 @@ impl Pool {
       .iter()
       .map(|member| Candidate {
         weight: u64::from(member.server.weight)
-          * member.state.vitals().share(self.config.slow_start, now),
+          * member.state.vitals().share(self.config.slow_start, now)
+          * u64::from(member.state.report().percent)
+          / 100,
         active: member.state.active.load(Ordering::Acquire),
         latency: member.state.latency.load(Ordering::Relaxed),
         seed: member.seed,
@@ -379,6 +381,9 @@ impl Pool {
   }
 
   fn readiness(&self, member: &Member, now: Instant) -> Readiness {
+    if member.state.report().is_down() {
+      return Readiness::Down;
+    }
     let has_checks = self.config.health.is_some();
     member.state.vitals().readiness(has_checks, now)
   }
@@ -420,13 +425,16 @@ impl Pool {
       .iter()
       .map(|member| {
         let state = &member.state;
-        let reason = state.vitals().why_down().map(str::to_owned);
+        let reason = state.report().why_down();
+        let reason = reason.or_else(|| state.vitals().why_down().map(str::to_owned));
+        let is_leaving = state.report().is_leaving();
         ServerStatus {
           address: member.label.clone(),
           state: match (member.server.state, self.readiness(member, now)) {
             (ServerState::Offline, _) => "offline",
             (_, Readiness::Down) => "down",
             (ServerState::Drain, _) => "drain",
+            _ if is_leaving => "drain",
             (_, Readiness::Ready) => "up",
             (_, Readiness::Unproven) => "unproven",
             (_, Readiness::Paused) => "paused",
@@ -485,6 +493,12 @@ impl Taken {
       address: self.member.address,
       host: self.member.server.address.host(),
     }
+  }
+
+  /// Whether a check or the server itself found out in the meantime that it is down.
+  #[must_use]
+  pub fn is_down(&self) -> bool {
+    self.member.state.report().is_down() || self.member.state.vitals().why_down().is_some()
   }
 
   /// The server, for the log.

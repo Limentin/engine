@@ -9,6 +9,7 @@ pub fn text(status: &Status, version: u64) -> String {
   let mut rows = vec![
     [
       "VIRTUAL SERVER",
+      "PROTOCOL",
       "STATE",
       "ACTIVE",
       "REQUESTS",
@@ -22,6 +23,7 @@ pub fn text(status: &Status, version: u64) -> String {
     let listen: Vec<String> = server.listen.iter().map(ToString::to_string).collect();
     rows.push(vec![
       server.name.clone(),
+      server.protocol.to_owned(),
       server.state.to_owned(),
       server.active.to_string(),
       server.requests.to_string(),

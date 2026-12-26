@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use bytes::Bytes;
 use limentin_access::Passwords;
 use limentin_base::Name;
-use limentin_config::{Action, AnswerBody, Config, Rule};
+use limentin_config::{Action, AnswerBody, Config, Protocol, Rule, Stream};
 use limentin_http::Body;
 use limentin_limits::Limiters;
 use limentin_rules::Tables;
@@ -63,6 +63,7 @@ impl Files {
       let routes = server.routes.iter().map(|route| &route.rules);
       routes.chain([&server.rules])
     });
+    let lists = lists.chain(config.streams.iter().map(|stream| &stream.rules));
     for action in lists.flatten().flat_map(|rule: &Rule| &rule.actions) {
       match action {
         Action::Password(password) => {
@@ -130,14 +131,15 @@ impl Snapshot {
       let backend = known.map_or_else(|| Backends::new(dial.clone()), Clone::clone);
       backends.insert(pool.name.clone(), backend);
     }
-    let counters = config
-      .virtual_servers
-      .iter()
-      .map(|server| {
+    let servers = config.virtual_servers.iter().map(|server| &server.name);
+    let streams = config.streams.iter().map(|stream| &stream.name);
+    let counters = servers
+      .chain(streams)
+      .map(|name| {
         let counters = before
-          .and_then(|before| before.counters.get(&server.name))
+          .and_then(|before| before.counters.get(name))
           .map_or_else(|| Arc::new(Counters::new()), Arc::clone);
-        (server.name.clone(), counters)
+        (name.clone(), counters)
       })
       .collect();
     let mut outdated = HashMap::new();
@@ -170,6 +172,30 @@ impl Snapshot {
       counters,
       outdated,
     })
+  }
+
+  /// The streams on an address.
+  pub fn streams(&self, protocol: Protocol, address: SocketAddr) -> impl Iterator<Item = &Stream> {
+    let streams = self.config.streams.iter();
+    streams.filter(move |stream| {
+      stream.enabled && stream.protocol == protocol && stream.listen.contains(&address)
+    })
+  }
+
+  /// Which address of the config a client means. All addresses of a port share one socket if
+  /// `0.0.0.0` is one of them, and then `local`, what the client sent to, tells them apart.
+  pub fn nearest(&self, protocol: Protocol, open: SocketAddr, local: SocketAddr) -> SocketAddr {
+    if !open.ip().is_unspecified() {
+      return open;
+    }
+    let is_there = match protocol {
+      Protocol::Tcp => self.config.listeners.iter().any(|one| one.address == local),
+      Protocol::Udp => {
+        let mut listeners = self.config.udp_listeners.iter();
+        listeners.any(|one| one.address == local)
+      }
+    };
+    if is_there { local } else { open }
   }
 
   /// Turns true when a connection that starts now has to end.
@@ -213,6 +239,7 @@ impl Snapshot {
     self.backends.get(pool)
   }
 
+  /// Of a virtual server or a stream.
   pub fn counters(&self, server: &Name) -> Option<&Arc<Counters>> {
     self.counters.get(server)
   }

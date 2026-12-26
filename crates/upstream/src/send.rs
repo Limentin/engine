@@ -17,7 +17,7 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::time::sleep;
 
-use crate::dial::{Dial, Purpose, Wire};
+use crate::dial::{Dial, Purpose, To, Wire};
 use crate::member::lock;
 
 /// How long an unused connection to a backend stays open, and how many of them per server.
@@ -172,7 +172,13 @@ where
   ) -> Result<Response<Answer<B>>, SendError> {
     let wire = self
       .dial
-      .connect(server.address, server.host, first, purpose)
+      .connect(To {
+        address: server.address,
+        host: server.host,
+        first,
+        purpose,
+        client: None,
+      })
       .await
       .map_err(SendError::Connect)?;
     let answer = if wire.http2 {
@@ -220,7 +226,13 @@ where
   async fn connect(&self, server: Server<'_>) -> Result<Connection<B>, SendError> {
     let wire = self
       .dial
-      .connect(server.address, server.host, &[], Purpose::Requests)
+      .connect(To {
+        address: server.address,
+        host: server.host,
+        first: &[],
+        purpose: Purpose::Requests,
+        client: None,
+      })
       .await
       .map_err(SendError::Connect)?;
     if !wire.http2 {

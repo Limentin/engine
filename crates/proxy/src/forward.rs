@@ -65,6 +65,8 @@ pub struct TlsFacts {
   pub certificates: Vec<Arc<Certificate>>,
   /// `1.2` or `1.3`.
   pub version: &'static str,
+  /// What both sides agreed to speak.
+  pub alpn: Option<String>,
   /// Whether a quantum computer can't find its keys.
   pub post_quantum: bool,
   /// Its own certificate, ready for a header.
@@ -79,6 +81,7 @@ impl TlsFacts {
       host: Some(host.to_ascii_lowercase()),
       certificates: Vec::new(),
       version: "1.3",
+      alpn: None,
       post_quantum: true,
       client: None,
       identity: None,
@@ -286,7 +289,11 @@ impl<'a> Trip<'a> {
     let inside = snapshot
       .counters(&self.server.name)
       .ok_or_else(nothing)?
-      .enter(self.server, Instant::now())
+      .enter(
+        self.server.concurrent_requests,
+        self.server.requests_per_second,
+        Instant::now(),
+      )
       .map_err(|full| match full {
         caps::Full::TooMany => Failure::new(
           StatusCode::SERVICE_UNAVAILABLE,

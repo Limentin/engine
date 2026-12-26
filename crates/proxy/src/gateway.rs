@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_config::{Condition, Config};
+use limentin_config::{Condition, Config, Listener, UdpListener, is_behind};
 use limentin_upstream::PoolStatus;
 use serde::Serialize;
 use tokio::sync::Mutex;
@@ -14,9 +14,11 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
 use crate::explain::{Question, explain};
-use crate::listen::{Places, Running, open};
+use crate::listen::{Places, Running};
+use crate::open::{open_tcp, open_udp};
 use crate::snapshot::Snapshot;
 use crate::tell::{Metrics, send_spans, tell_again_and_again};
+use crate::udp;
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
 const FIRST_WAIT: Duration = Duration::from_secs(60);
@@ -29,12 +31,16 @@ pub struct Gateway {
   /// Held while a config is applied, so that two never mix.
   addresses: Mutex<Addresses>,
   pub(crate) places: Places,
+  /// For UDP sessions. Anyone can invent the address of a sender, so they must not take the places
+  /// of connections.
+  pub(crate) udp_places: Places,
   pub(crate) challenges: Challenges,
 }
 
 #[derive(Default)]
 struct Addresses {
   open: HashMap<SocketAddr, Running>,
+  open_udp: HashMap<SocketAddr, udp::Running>,
   /// Addresses that a config gave up, with requests that still finish.
   closing: Vec<JoinHandle<()>>,
   metrics: Option<Metrics>,
@@ -72,6 +78,8 @@ pub struct TlsStatus {
 #[derive(Debug, Serialize)]
 pub struct VirtualServerStatus {
   pub name: String,
+  /// `http`, or `tcp` and `udp` for streams.
+  pub protocol: &'static str,
   pub listen: Vec<SocketAddr>,
   /// `up`, `off`, or `down` when a pool it needs has no server.
   pub state: &'static str,
@@ -87,11 +95,13 @@ impl Gateway {
   /// Says which address can't be opened, or what else is missing.
   pub async fn start(config: Config) -> Result<Arc<Self>, String> {
     let places = Places::new(config.limits.connections);
+    let udp_places = Places::new(config.limits.udp_sessions);
     let snapshot = Snapshot::new(config.clone(), None).await?;
     let gateway = Arc::new(Self {
       snapshot: RwLock::new(Arc::new(snapshot)),
       addresses: Mutex::new(Addresses::default()),
       places,
+      udp_places,
       challenges: Challenges::default(),
     });
     gateway.apply(config).await?;
@@ -141,28 +151,45 @@ impl Gateway {
       notes.push("the socket of the config API moves with the next start".to_owned());
     }
     let limits = config.limits.clone();
-    let listeners = config.listeners.clone();
+    let listeners = to_open(&config);
+    let udp_listeners = udp_to_open(&config);
     let new = Snapshot::new(config, Some(&old)).await?;
 
     // Everything that can fail comes before the first change.
     let mut opened = Vec::new();
-    for options in listeners {
-      match addresses.open.get_mut(&options.address) {
+    for options in &listeners {
+      match addresses.open.get(&options.address) {
         None => {
-          let listener = open(&options).map_err(|error| error.to_string())?;
-          opened.push((options, listener));
+          let listener = open_tcp(options).map_err(|error| error.to_string())?;
+          opened.push((options.clone(), listener));
         }
         Some(running) => {
-          let fixed = |o: &limentin_config::Listener| {
-            (o.backlog, o.keepalive, o.receive_buffer, o.send_buffer)
+          let fixed = |o: &Listener| {
+            let buffers = (o.receive_buffer, o.send_buffer);
+            (o.backlog, o.keepalive, buffers, o.interface.clone())
           };
-          if fixed(&running.options) != fixed(&options) {
+          if fixed(&running.options) != fixed(options) {
             notes.push(format!(
               "{}: its new socket options start with the next start of the gateway",
               options.address
             ));
           }
         }
+      }
+    }
+
+    let mut opened_udp = Vec::new();
+    for options in &udp_listeners {
+      match addresses.open_udp.get(&options.address) {
+        None => {
+          let socket = open_udp(options).map_err(|error| error.to_string())?;
+          opened_udp.push((options.clone(), socket));
+        }
+        Some(running) if running.options != *options => notes.push(format!(
+          "{} (UDP): its new socket options start with the next start of the gateway",
+          options.address
+        )),
+        Some(_) => {}
       }
     }
 
@@ -189,6 +216,7 @@ impl Gateway {
       addresses.metrics = metrics;
     }
     self.places.resize(limits.connections);
+    self.udp_places.resize(limits.udp_sessions);
     for (options, listener) in opened {
       let address = options.address;
       match Running::start(options, listener, Arc::clone(self)) {
@@ -199,16 +227,33 @@ impl Gateway {
         Err(error) => notes.push(format!("{address}: {error}")),
       }
     }
-    let gone: Vec<SocketAddr> = addresses
-      .open
-      .keys()
-      .filter(|address| !is_used(&new, **address))
-      .copied()
-      .collect();
+    for (options, socket) in opened_udp {
+      let address = options.address;
+      match udp::Running::start(options, socket, Arc::clone(self)) {
+        Ok(running) => {
+          log(&format!("listening on {} (UDP)", running.local));
+          addresses.open_udp.insert(address, running);
+        }
+        Err(error) => notes.push(format!("{address} (UDP): {error}")),
+      }
+    }
+    let is_gone = |address: &&SocketAddr| listeners.iter().all(|one| one.address != **address);
+    let gone: Vec<SocketAddr> = addresses.open.keys().filter(is_gone).copied().collect();
     addresses.closing.retain(|task| !task.is_finished());
     for address in gone {
       if let Some(running) = addresses.open.remove(&address) {
         log(&format!("no longer listening on {}", running.local));
+        addresses.closing.push(running.stop());
+      }
+    }
+    let is_gone = |address: &&SocketAddr| {
+      let mut listeners = udp_listeners.iter();
+      listeners.all(|one| one.address != **address)
+    };
+    let gone = addresses.open_udp.keys().filter(is_gone).copied();
+    for address in gone.collect::<Vec<_>>() {
+      if let Some(running) = addresses.open_udp.remove(&address) {
+        log(&format!("no longer listening on {} (UDP)", running.local));
         addresses.closing.push(running.stop());
       }
     }
@@ -224,6 +269,15 @@ impl Gateway {
   pub async fn addresses(&self) -> Vec<SocketAddr> {
     let addresses = self.addresses.lock().await;
     let mut all: Vec<_> = addresses.open.values().map(|open| open.local).collect();
+    all.sort_unstable();
+    all
+  }
+
+  /// The same for UDP.
+  pub async fn udp_addresses(&self) -> Vec<SocketAddr> {
+    let addresses = self.addresses.lock().await;
+    let open = addresses.open_udp.values();
+    let mut all: Vec<_> = open.map(|open| open.local).collect();
     all.sort_unstable();
     all
   }
@@ -283,6 +337,12 @@ impl Gateway {
     let mut addresses = self.addresses.lock().await;
     let mut tasks = std::mem::take(&mut addresses.closing);
     tasks.extend(addresses.open.drain().map(|(_, running)| running.stop()));
+    tasks.extend(
+      addresses
+        .open_udp
+        .drain()
+        .map(|(_, running)| running.stop()),
+    );
     drop(addresses);
     let all = async {
       for task in tasks {
@@ -331,17 +391,38 @@ impl Gateway {
             .any(|server| !matches!(server.state, "down" | "offline"))
       })
     };
+    let numbers = |name: &Name| {
+      let counters = snapshot.counters(name);
+      counters
+        .map(|counters| counters.numbers())
+        .unwrap_or_default()
+    };
+    let streams = snapshot.config.streams.iter().map(|stream| {
+      let (active, requests, refused) = numbers(&stream.name);
+      let pool = stream.pool.as_ref();
+      VirtualServerStatus {
+        name: stream.name.to_string(),
+        protocol: stream.protocol.name(),
+        listen: stream.listen.clone(),
+        state: match (stream.enabled, pool.map(|pool| has_server(pool.as_str()))) {
+          (false, _) => "off",
+          (true, Some(false)) => "down",
+          _ => "up",
+        },
+        active,
+        requests,
+        refused,
+      }
+    });
     let virtual_servers = snapshot
       .config
       .virtual_servers
       .iter()
       .map(|server| {
-        let (active, requests, refused) = snapshot
-          .counters(&server.name)
-          .map(|counters| counters.numbers())
-          .unwrap_or_default();
+        let (active, requests, refused) = numbers(&server.name);
         VirtualServerStatus {
           name: server.name.to_string(),
+          protocol: "http",
           listen: server.listen.clone(),
           state: if !server.enabled {
             "off"
@@ -360,6 +441,7 @@ impl Gateway {
           refused,
         }
       })
+      .chain(streams)
       .collect();
     Status {
       certificates: certificates.collect(),
@@ -449,10 +531,18 @@ async fn renew_certificates(gateway: Weak<Gateway>) {
   }
 }
 
-fn is_used(snapshot: &Snapshot, address: SocketAddr) -> bool {
-  snapshot
-    .config
-    .listeners
-    .iter()
-    .any(|listener| listener.address == address)
+/// The addresses that need a socket. `0.0.0.0:80` also gets what is for `10.0.0.1:80`, and the
+/// system refuses a socket for both.
+fn to_open(config: &Config) -> Vec<Listener> {
+  let all = &config.listeners;
+  let addresses = || all.iter().map(|one| one.address);
+  let needs_one = |one: &&Listener| !is_behind(one.address, addresses());
+  all.iter().filter(needs_one).cloned().collect()
+}
+
+fn udp_to_open(config: &Config) -> Vec<UdpListener> {
+  let all = &config.udp_listeners;
+  let addresses = || all.iter().map(|one| one.address);
+  let needs_one = |one: &&UdpListener| !is_behind(one.address, addresses());
+  all.iter().filter(needs_one).cloned().collect()
 }

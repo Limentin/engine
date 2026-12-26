@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use http::uri::Authority;
 use limentin_base::{Name, log};
-use limentin_config::{Health, Passive, Server};
+use limentin_config::{Agent, Health, Passive, Server};
 use tokio::task::AbortHandle;
 
+use crate::agent::{self, Report};
 use crate::balance::fingerprint;
 use crate::check;
 use crate::dial::Dial;
@@ -38,6 +39,9 @@ pub struct State {
   pub limit: Mutex<Limit>,
   vitals: Mutex<Vitals>,
   checks: Mutex<Option<(Health, Dial, Task)>>,
+  /// What the server says about itself.
+  report: Mutex<Report>,
+  agent: Mutex<Option<(Agent, Task)>>,
 }
 
 /// Ends its task when dropped.
@@ -65,7 +69,13 @@ impl State {
       limit: Mutex::new(Limit::new()),
       vitals: Mutex::new(Vitals::new(Instant::now())),
       checks: Mutex::new(None),
+      report: Mutex::default(),
+      agent: Mutex::new(None),
     }
+  }
+
+  pub fn report(&self) -> MutexGuard<'_, Report> {
+    lock(&self.report)
   }
 
   pub fn vitals(&self) -> MutexGuard<'_, Vitals> {
@@ -143,6 +153,22 @@ impl Member {
         line,
       ));
       (health.clone(), dial.clone(), Task(task.abort_handle()))
+    });
+  }
+
+  /// The same for the program that says how the server is doing.
+  pub(crate) fn ask_agent(&self, pool: &Name, agent: Option<Agent>) {
+    let mut running = lock(&self.state.agent);
+    if running.as_ref().map(|(agent, _)| *agent) == agent {
+      return;
+    }
+    *self.state.report() = Report::default();
+    *running = agent.map(|agent| {
+      let state = Arc::downgrade(&self.state);
+      let line = format!("pool {pool}: {}", self.label);
+      let address = SocketAddr::new(self.address.ip(), agent.port);
+      let task = tokio::spawn(agent::ask_again_and_again(state, address, agent, line));
+      (agent, Task(task.abort_handle()))
     });
   }
 

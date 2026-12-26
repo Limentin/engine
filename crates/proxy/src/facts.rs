@@ -204,6 +204,9 @@ impl Facts for Known {
       Field::Finished => yes(self.end.as_ref().is_some_and(|end| end.finished)),
       Field::Query => Cow::Borrowed(self.query.as_deref()?),
       Field::Scheme => Cow::Borrowed(self.scheme),
+      Field::Protocol => Cow::Borrowed("http"),
+      // Nobody counts the body of a request.
+      Field::BytesReceived => return None,
       Field::Version => Cow::Borrowed(match self.version {
         Version::HTTP_2 => "2",
         Version::HTTP_10 => "1.0",
@@ -218,34 +221,12 @@ impl Facts for Known {
       Field::Cookie(name) => self.cookie(name)?,
       Field::TlsVersion => Cow::Borrowed(tls?.version),
       Field::TlsHost => Cow::Borrowed(tls?.host.as_deref()?),
+      Field::TlsAlpn => Cow::Borrowed(tls?.alpn.as_deref()?),
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
-      Field::Time(part) => {
-        let now = Utc::now();
-        match part {
-          TimePart::Hour => Cow::Owned(now.hour().to_string()),
-          TimePart::Minute => Cow::Owned(now.minute().to_string()),
-          TimePart::Weekday => Cow::Borrowed(now.weekday()),
-          TimePart::Date => Cow::Owned(now.date()),
-          TimePart::Stamp => Cow::Owned(now.stamp()),
-        }
-      }
-      Field::Table(name) => {
-        let tables = self.snapshot.tables();
-        Cow::Owned(tables.find(name, &self.key(tables.key(name)?))?)
-      }
-      Field::Split(name) => {
-        let mut splits = self.snapshot.config.splits.iter();
-        let split = splits.find(|split| split.name == *name)?;
-        Cow::Borrowed(choose_part(split, &self.key(&split.by))?)
-      }
-      Field::Counter(name) => {
-        let mut counters = self.snapshot.config.counters.iter();
-        let counter = counters.find(|counter| counter.name == *name)?;
-        let key = self.key(&counter.by);
-        let count = self.snapshot.counts.read(name, &key, Instant::now());
-        Cow::Owned(count.to_string())
+      Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
+        look_up(&self.snapshot, field, self)?
       }
       Field::Json(path) => inside(self.json.as_ref()?, path)?,
       Field::Token(path) => inside(self.token()?, path)?,
@@ -261,6 +242,45 @@ impl Facts for Known {
   }
 }
 
+/// What doesn't depend on whether it is about a request or a connection, except for the key.
+pub fn look_up<'a>(
+  snapshot: &'a Snapshot,
+  field: &Field,
+  facts: &impl Facts,
+) -> Option<Cow<'a, str>> {
+  let key = |by: &Template| by.fill(facts, &Found::default()).into_owned();
+  Some(match field {
+    Field::Time(part) => {
+      let now = Utc::now();
+      match part {
+        TimePart::Hour => Cow::Owned(now.hour().to_string()),
+        TimePart::Minute => Cow::Owned(now.minute().to_string()),
+        TimePart::Weekday => Cow::Borrowed(now.weekday()),
+        TimePart::Date => Cow::Owned(now.date()),
+        TimePart::Stamp => Cow::Owned(now.stamp()),
+      }
+    }
+    Field::Table(name) => {
+      let tables = snapshot.tables();
+      Cow::Owned(tables.find(name, &key(tables.key(name)?))?)
+    }
+    Field::Split(name) => {
+      let mut splits = snapshot.config.splits.iter();
+      let split = splits.find(|split| split.name == *name)?;
+      Cow::Borrowed(choose_part(split, &key(&split.by))?)
+    }
+    Field::Counter(name) => {
+      let mut counters = snapshot.config.counters.iter();
+      let counter = counters.find(|counter| counter.name == *name)?;
+      let count = snapshot
+        .counts
+        .read(name, &key(&counter.by), Instant::now());
+      Cow::Owned(count.to_string())
+    }
+    _ => return None,
+  })
+}
+
 /// What the client used, which a trusted proxy in front of us knows better.
 fn scheme(headers: &HeaderMap, client: &Client, tls: bool) -> &'static str {
   let named = headers.get("x-forwarded-proto").filter(|_| client.trusted);
@@ -272,7 +292,7 @@ fn scheme(headers: &HeaderMap, client: &Client, tls: bool) -> &'static str {
   }
 }
 
-fn milliseconds(time: Duration) -> String {
+pub fn milliseconds(time: Duration) -> String {
   format!("{:.3}", time.as_secs_f64() * 1000.0)
 }
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use limentin_config::PoolTls;
+use limentin_config::{PoolTls, StartTls};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -15,6 +15,7 @@ use crate::{believing_only_post_quantum, provider, versions, wrong};
 pub struct BackendTls {
   offers_http2: Arc<ClientConfig>,
   http1: Arc<ClientConfig>,
+  streams: Arc<ClientConfig>,
   name: Option<ServerName<'static>>,
   pub counts: Arc<Counts>,
   made_from: (PoolTls, Vec<Option<Stamp>>),
@@ -46,7 +47,10 @@ impl BackendTls {
     };
     let mut offers_http2 = http1.clone();
     offers_http2.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let mut streams = http1.clone();
+    streams.alpn_protocols = in_bytes(&tls.alpn);
     Ok(Self {
+      streams: Arc::new(streams),
       http1: Arc::new(http1),
       offers_http2: Arc::new(offers_http2),
       name: tls.name.as_deref().map(server_name).transpose()?,
@@ -66,6 +70,18 @@ impl BackendTls {
     }
   }
 
+  /// For connections that aren't about HTTP.
+  #[must_use]
+  pub fn for_streams(&self) -> &Arc<ClientConfig> {
+    &self.streams
+  }
+
+  /// What the servers want to hear before TLS starts.
+  #[must_use]
+  pub fn start(&self) -> Option<StartTls> {
+    self.made_from.0.start
+  }
+
   /// The name that the certificate of a server must have.
   ///
   /// # Errors
@@ -79,6 +95,10 @@ impl BackendTls {
   pub fn is_like(&self, other: &Self) -> bool {
     self.made_from == other.made_from
   }
+}
+
+pub fn in_bytes(names: &[String]) -> Vec<Vec<u8>> {
+  names.iter().map(|name| name.as_bytes().to_vec()).collect()
 }
 
 fn made_from(tls: &PoolTls) -> (PoolTls, Vec<Option<Stamp>>) {
@@ -169,6 +189,8 @@ mod tests {
       min_version: TlsVersion::V1_2,
       post_quantum,
       post_quantum_certificates: false,
+      alpn: Vec::new(),
+      start: None,
     }
   }
 

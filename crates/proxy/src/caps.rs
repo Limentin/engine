@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use limentin_config::VirtualServer;
-
-/// The counters of one virtual server. They stay when the config changes.
+/// The counters of one virtual server or stream. They stay when the config changes.
 pub struct Counters {
   active: AtomicUsize,
   requests: AtomicU64,
@@ -40,21 +38,24 @@ impl Counters {
     }
   }
 
-  pub fn enter(self: &Arc<Self>, server: &VirtualServer, now: Instant) -> Result<Inside, Full> {
+  /// Lets in at most `most` at the same time, and `rate` in each second.
+  pub fn enter(
+    self: &Arc<Self>,
+    most: Option<usize>,
+    rate: Option<u32>,
+    now: Instant,
+  ) -> Result<Inside, Full> {
     self.requests.fetch_add(1, Ordering::Relaxed);
     let entered = self
       .active
       .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
-        server
-          .concurrent_requests
-          .is_none_or(|most| active < most)
-          .then_some(active + 1)
+        most.is_none_or(|most| active < most).then_some(active + 1)
       });
     let result = if entered.is_err() {
       Err(Full::TooMany)
     } else {
       let inside = Inside(Arc::clone(self));
-      match server.requests_per_second {
+      match rate {
         Some(rate) if !self.is_in_time(rate, now) => Err(Full::TooFast),
         _ => Ok(inside),
       }
@@ -103,50 +104,32 @@ impl Drop for Inside {
 mod tests {
   use std::time::Duration;
 
-  use limentin_config::Config;
-
   use super::*;
-
-  fn server(cap: &str) -> VirtualServer {
-    let text = format!(
-      r#"
-      [[virtual_servers]]
-      name = "v"
-      listen = "127.0.0.1:80"
-      routes = [{{ path = "/", pool = "p" }}]
-      {cap}
-      [[pools]]
-      name = "p"
-      servers = ["127.0.0.1:1"]
-      "#
-    );
-    let mut config = Config::parse(&text).expect("a good config");
-    config.virtual_servers.remove(0)
-  }
 
   #[test]
   fn lets_in_as_many_as_allowed_at_the_same_time() {
-    let server = server("concurrent_requests = 2");
     let counters = Arc::new(Counters::new());
     let now = Instant::now();
-    let first = counters.enter(&server, now);
-    let second = counters.enter(&server, now);
+    let first = counters.enter(Some(2), None, now);
+    let second = counters.enter(Some(2), None, now);
     assert!(first.is_ok() && second.is_ok());
-    assert_eq!(counters.enter(&server, now).err(), Some(Full::TooMany));
+    assert_eq!(
+      counters.enter(Some(2), None, now).err(),
+      Some(Full::TooMany)
+    );
     drop(first);
-    assert!(counters.enter(&server, now).is_ok());
+    assert!(counters.enter(Some(2), None, now).is_ok());
     drop(second);
     assert_eq!(counters.numbers(), (0, 4, 1));
   }
 
   #[test]
   fn lets_in_as_many_per_second_as_allowed() {
-    let server = server("requests_per_second = 10");
     let counters = Arc::new(Counters::new());
     let start = Instant::now();
     let come = |count: u32, now: Instant| {
       (0..count)
-        .filter(|_| counters.enter(&server, now).is_ok())
+        .filter(|_| counters.enter(None, Some(10), now).is_ok())
         .count()
     };
     assert_eq!(come(50, start), 10);

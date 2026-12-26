@@ -101,9 +101,10 @@ fn page(gateway: &Gateway) -> String {
   let (snapshot, status) = (gateway.snapshot(), gateway.status());
   let mut page = Page::default();
   page.requests(&snapshot.observer.requests());
+  page.connections(&snapshot.observer.connections());
   for server in &status.virtual_servers {
     let labels = [("virtual_server", server.name.as_str())];
-    let help = "Requests that are open.";
+    let help = "Requests, connections or sessions that are open.";
     page.add(
       "active_requests",
       "gauge",
@@ -196,6 +197,13 @@ fn page(gateway: &Gateway) -> String {
       certificate.days_left as f64,
     );
   }
+  page.add(
+    "udp_sessions_refused_total",
+    "counter",
+    "Datagrams of new clients that were dropped because of limits.udp_sessions.",
+    &[],
+    gateway.udp_places.refused() as f64,
+  );
   let lost = snapshot.observer.logs.lost();
   page.add(
     "log_lines_lost_total",

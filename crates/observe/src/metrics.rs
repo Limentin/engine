@@ -43,6 +43,31 @@ impl Requests {
   }
 }
 
+/// The numbers of one stream since the start of the gateway.
+#[derive(Default)]
+pub struct Connections {
+  /// 1xx to 5xx, for those that are over.
+  statuses: [AtomicU64; 5],
+  microseconds: AtomicU64,
+  received: AtomicU64,
+  sent: AtomicU64,
+}
+
+impl Connections {
+  /// One that is over, with the bytes that its client sent and got.
+  pub fn add(&self, status: StatusCode, time: Duration, received: u64, sent: u64) {
+    let add = |number: &AtomicU64, more: u64| number.fetch_add(more, Ordering::Relaxed);
+    let class = usize::from(status.as_u16() / 100).saturating_sub(1);
+    if let Some(number) = self.statuses.get(class) {
+      add(number, 1);
+    }
+    let time = u64::try_from(time.as_micros()).unwrap_or(u64::MAX);
+    add(&self.microseconds, time);
+    add(&self.received, received);
+    add(&self.sent, sent);
+  }
+}
+
 /// A page in the text format of Prometheus.
 #[derive(Default)]
 pub struct Page {
@@ -143,6 +168,43 @@ impl Page {
     }
   }
 
+  /// The numbers of all streams.
+  #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+  pub fn connections(&mut self, streams: &[(&str, &Connections)]) {
+    let read = |number: &AtomicU64| number.load(Ordering::Relaxed) as f64;
+    let help = "Connections and UDP sessions that are over, by status.";
+    for (name, numbers) in streams {
+      for (class, number) in (1..).zip(&numbers.statuses) {
+        let labels = [("stream", *name), ("status", &format!("{class}xx"))];
+        self.add("stream_ends_total", "counter", help, &labels, read(number));
+      }
+    }
+    type Read = fn(&Connections) -> f64;
+    let all: [(&str, &str, Read); 3] = [
+      (
+        "stream_seconds_total",
+        "How long they were open, all together.",
+        |one| one.microseconds.load(Ordering::Relaxed) as f64 / 1_000_000.0,
+      ),
+      (
+        "stream_received_bytes_total",
+        "Bytes that clients sent.",
+        |one| one.received.load(Ordering::Relaxed) as f64,
+      ),
+      (
+        "stream_sent_bytes_total",
+        "Bytes that clients got.",
+        |one| one.sent.load(Ordering::Relaxed) as f64,
+      ),
+    ];
+    for (metric, help, value) in all {
+      for (name, numbers) in streams {
+        let labels = [("stream", *name)];
+        self.add(metric, "counter", help, &labels, value(numbers));
+      }
+    }
+  }
+
   #[must_use]
   pub fn into_text(self) -> String {
     self.text
@@ -152,6 +214,25 @@ impl Page {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn counts_streams_apart_from_requests() {
+    let numbers = Connections::default();
+    numbers.add(StatusCode::OK, Duration::from_millis(1500), 10, 2000);
+    numbers.add(StatusCode::BAD_GATEWAY, Duration::ZERO, 5, 0);
+    let mut page = Page::default();
+    page.connections(&[("db", &numbers)]);
+    let text = page.into_text();
+    for line in [
+      "limentin_stream_ends_total{stream=\"db\",status=\"2xx\"} 1\n",
+      "limentin_stream_ends_total{stream=\"db\",status=\"5xx\"} 1\n",
+      "limentin_stream_seconds_total{stream=\"db\"} 1.5\n",
+      "limentin_stream_received_bytes_total{stream=\"db\"} 15\n",
+      "limentin_stream_sent_bytes_total{stream=\"db\"} 2000\n",
+    ] {
+      assert!(text.contains(line), "{line}\n{text}");
+    }
+  }
 
   #[test]
   fn writes_what_prometheus_reads() {

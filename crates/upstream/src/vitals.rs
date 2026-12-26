@@ -160,14 +160,15 @@ impl Vitals {
 
 #[cfg(test)]
 mod tests {
+  use limentin_config::Check;
+
   use super::*;
 
   const SECOND: Duration = Duration::from_secs(1);
 
   fn health() -> Health {
     Health {
-      http: None,
-      grpc: None,
+      check: Check::Connect,
       interval: SECOND,
       timeout: SECOND,
       rise: 2,

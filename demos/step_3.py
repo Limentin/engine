@@ -173,6 +173,8 @@ class Demo:
     async def chat(self, number: int) -> None:
         import websockets
 
+        # The server behind it is Python, and macOS lets no more than 128 wait for it.
+        await asyncio.sleep(number // 25 * 0.1)
         address = f"wss://{HOST}:{WEB}/chat"
         async with websockets.connect(
             address, host="127.0.0.1", port=WEB, ssl=self.trust, proxy=None

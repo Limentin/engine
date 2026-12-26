@@ -5,23 +5,32 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use http::uri::Authority;
-use http::{HeaderName, HeaderValue, StatusCode};
+use http::{HeaderName, StatusCode};
 use limentin_base::Name;
+use limentin_expression::{Field, Template};
 
+use crate::check_health::{check_agent, check_health};
 use crate::check_observe::{check_access_log, check_traces};
 use crate::check_rule::{Names, check_counter, check_split, check_table};
+use crate::check_stream::{
+  check_interfaces, check_neighbours, check_pools, check_start, check_stream,
+};
 use crate::{
   Acme, Action, Adaptive, Balance, Buffering, Certificate, ClientCertificates, Coding, Compression,
-  Config, Counter, Failing, Health, HealthRequest, HostPattern, Key, Limiter, Limits, Listener,
-  Network, Passive, Pool, PoolTls, PostQuantum, ProxyProtocol, Queue, Retry, Route, Rule, Server,
-  ServerState, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Unavailable, VirtualServer, file,
-  file_rule,
+  Config, Counter, Failing, HostPattern, Key, Limiter, Limits, Listener, Network, Passive, Pool,
+  PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState,
+  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, UdpListener, Unavailable, VirtualServer,
+  file, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
 const MOST_SERVERS: usize = 1000;
 const MOST_ATTEMPTS: u32 = 10;
 const LARGEST_WEIGHT: u32 = 1000;
+/// Connections that wait for the gateway to take them.
+const BACKLOG: u32 = 1024;
+/// Each address needs a socket of its own.
+const MOST_PORTS: u16 = 1000;
 
 /// What is wrong with a config.
 #[derive(Debug, Eq, PartialEq)]
@@ -42,8 +51,8 @@ pub fn wrong<T>(message: String) -> Result<T> {
 }
 
 pub fn check(file: file::File) -> Result<Config> {
-  if file.virtual_servers.is_empty() {
-    return wrong("the config needs at least one virtual server".to_owned());
+  if file.virtual_servers.is_empty() && file.streams.is_empty() {
+    return wrong("the config needs at least one virtual server or stream".to_owned());
   }
 
   let mut pool_names = HashSet::new();
@@ -102,6 +111,35 @@ pub fn check(file: file::File) -> Result<Config> {
     }
     virtual_servers.push(server);
   }
+  let mut udp_used = HashSet::new();
+  let mut streams = Vec::new();
+  for stream in file.streams {
+    let stream = check_stream(stream, &known)?;
+    let what = format!("stream {}", stream.name);
+    if !names.insert(stream.name.clone()) {
+      return wrong(format!(
+        "{what}: another stream or a virtual server has this name"
+      ));
+    }
+    let mut hosts: Vec<Option<HostPattern>> = stream.hosts.iter().cloned().map(Some).collect();
+    if hosts.is_empty() {
+      hosts.push(None);
+    }
+    for listen in stream.listen.iter().filter(|_| stream.enabled) {
+      let is_free = match stream.protocol {
+        Protocol::Udp => udp_used.insert(*listen),
+        Protocol::Tcp => hosts
+          .iter()
+          .all(|host| taken.insert((*listen, host.clone()))),
+      };
+      if !is_free {
+        return wrong(format!(
+          "{what}: another one, or itself, already has {listen}, or one of its hosts there"
+        ));
+      }
+    }
+    streams.push(stream);
+  }
 
   let mut trusted_proxies = Vec::new();
   for text in &file.trusted_proxies {
@@ -114,10 +152,16 @@ pub fn check(file: file::File) -> Result<Config> {
   }
 
   let used: HashSet<SocketAddr> = taken.iter().map(|(listen, _)| *listen).collect();
+  let of_streams = |protocol: Protocol| {
+    let streams = streams.iter().filter(move |one| one.protocol == protocol);
+    streams.flat_map(|stream| stream.listen.iter().copied())
+  };
   let written = virtual_servers
     .iter()
     .flat_map(|server| server.listen.iter().copied())
+    .chain(of_streams(Protocol::Tcp))
     .collect();
+  let udp_written = of_streams(Protocol::Udp).collect();
   let acme = file.acme.map(check_acme).transpose()?;
   let mut certificates: Vec<Certificate> = Vec::new();
   for certificate in file.certificates {
@@ -127,13 +171,29 @@ pub fn check(file: file::File) -> Result<Config> {
     }
     certificates.push(check_certificate(name, certificate, acme.as_ref())?);
   }
+  let mut udp_options = Vec::new();
+  let mut tcp_options = Vec::new();
+  for listener in file.listeners {
+    match check_protocol("listener", &listener.protocol)? {
+      Protocol::Tcp => tcp_options.push(listener),
+      Protocol::Udp => udp_options.push(listener),
+    }
+  }
+  let udp_listeners = check_udp_listeners(udp_options, &udp_used, &udp_written)?;
   let listeners = check_listeners(
-    file.listeners,
+    tcp_options,
     &used,
     &written,
     &certificates,
     !trusted_proxies.is_empty(),
   )?;
+  check_neighbours(&streams, &virtual_servers, &listeners)?;
+  let tcp = listeners.iter();
+  let tcp = tcp.map(|one| (one.address, one.interface.as_ref()));
+  check_interfaces(&tcp.collect::<Vec<_>>())?;
+  let udp = udp_listeners.iter();
+  let udp = udp.map(|one| (one.address, one.interface.as_ref()));
+  check_interfaces(&udp.collect::<Vec<_>>())?;
   let in_use = |name: &Name| {
     let mut tls = listeners
       .iter()
@@ -141,15 +201,14 @@ pub fn check(file: file::File) -> Result<Config> {
     tls.any(|tls| tls.certificates.contains(name))
   };
   certificates.retain(|certificate| in_use(&certificate.name));
-  let server_names: Vec<Name> = virtual_servers
-    .iter()
-    .map(|server| server.name.clone())
-    .collect();
+  let server_names: Vec<Name> = names.into_iter().collect();
   let mut access_logs = Vec::new();
   for (number, log) in file.access_logs.into_iter().enumerate() {
     access_logs.push(check_access_log(number + 1, log, &known, &server_names)?);
   }
   let traces = file.traces.map(|traces| check_traces(traces, &known));
+  let traces = traces.transpose()?;
+  check_pools(&streams, &virtual_servers, traces.as_ref(), &pools)?;
   let metrics = file
     .metrics
     .map(|metrics| match metrics.listen.parse::<SocketAddr>() {
@@ -163,8 +222,10 @@ pub fn check(file: file::File) -> Result<Config> {
   Ok(Config {
     access_logs,
     metrics: metrics.transpose()?,
-    traces: traces.transpose()?,
+    traces,
     listeners,
+    udp_listeners,
+    streams,
     certificates,
     acme,
     virtual_servers,
@@ -208,6 +269,7 @@ fn check_names(
       wrong(format!("two {what} are named {name}"))
     }
   };
+  let mut only_http = HashSet::new();
   let tables: Vec<Table> = tables.into_iter().map(check_table).collect::<Result<_>>()?;
   for table in &tables {
     once(
@@ -247,6 +309,31 @@ fn check_names(
     let rules = names.rules(&format!("policy {name}"), &[], policy.rules)?;
     names.policies.push((name, rules));
   }
+  let mut note = |what: &'static str, name: &Name, by: &Template| {
+    let is_unknown = |field: &Field| match field {
+      Field::Table(name) => only_http.contains(&("table", name.clone())),
+      Field::Split(name) => only_http.contains(&("split", name.clone())),
+      Field::Counter(name) => only_http.contains(&("counter", name.clone())),
+      other => !other.is_for_streams(),
+    };
+    if by.fields().any(is_unknown) {
+      only_http.insert((what, name.clone()));
+    }
+  };
+  for table in &tables {
+    note("table", &table.name, &table.by);
+  }
+  for split in &splits {
+    note("split", &split.name, &split.by);
+  }
+  for counter in &counters {
+    note("counter", &counter.name, &counter.by);
+  }
+  // They come last, because their keys can use the others.
+  for limiter in &limiters {
+    note("limiter", &limiter.name, &limiter.by);
+  }
+  names.only_http = only_http;
   Ok(Named {
     names,
     tables,
@@ -286,16 +373,8 @@ fn check_listeners(
 ) -> Result<Vec<Listener>> {
   let mut checked: Vec<Listener> = Vec::new();
   for listener in listeners {
-    let what = format!("listener {:?}", listener.address);
-    let Ok(address) = listener.address.parse() else {
-      return wrong(format!("{what}: write an address, for example 0.0.0.0:80"));
-    };
-    if !written.contains(&address) {
-      return wrong(format!("{what}: no virtual server listens there"));
-    }
-    if checked.iter().any(|other| other.address == address) {
-      return wrong(format!("{what}: it is there twice"));
-    }
+    let there: Vec<SocketAddr> = checked.iter().map(|other| other.address).collect();
+    let (what, address) = check_listener_address(&listener.address, written, &there)?;
     if listener.proxy_protocol && !trusts_someone {
       return wrong(format!(
         "{what}: proxy_protocol needs trusted_proxies, or every client could choose its address"
@@ -310,8 +389,12 @@ fn check_listeners(
       tls,
       address,
       proxy_protocol: listener.proxy_protocol,
-      backlog: above_zero(&format!("{what}: backlog"), listener.backlog)?,
-      keepalive: listener.keepalive,
+      interface: listener.interface,
+      backlog: above_zero(
+        &format!("{what}: backlog"),
+        listener.backlog.unwrap_or(BACKLOG),
+      )?,
+      keepalive: listener.keepalive.unwrap_or(true),
       receive_buffer: listener.receive_buffer,
       send_buffer: listener.send_buffer,
     });
@@ -325,8 +408,9 @@ fn check_listeners(
   others.sort_unstable();
   checked.extend(others.into_iter().map(|address| Listener {
     address,
+    interface: None,
     proxy_protocol: false,
-    backlog: 1024,
+    backlog: BACKLOG,
     keepalive: true,
     receive_buffer: None,
     send_buffer: None,
@@ -334,6 +418,111 @@ fn check_listeners(
     tls: None,
   }));
   Ok(checked)
+}
+
+/// What it is called in messages, and where it is.
+fn check_listener_address(
+  text: &str,
+  written: &HashSet<SocketAddr>,
+  there: &[SocketAddr],
+) -> Result<(String, SocketAddr)> {
+  let what = format!("listener {text:?}");
+  let Ok(address) = text.parse() else {
+    return wrong(format!("{what}: write an address, for example 0.0.0.0:80"));
+  };
+  if !written.contains(&address) {
+    return wrong(format!(
+      "{what}: no virtual server and no stream listens there"
+    ));
+  }
+  if there.contains(&address) {
+    return wrong(format!("{what}: it is there twice"));
+  }
+  Ok((what, address))
+}
+
+fn check_udp_listeners(
+  listeners: Vec<file::Listener>,
+  used: &HashSet<SocketAddr>,
+  written: &HashSet<SocketAddr>,
+) -> Result<Vec<UdpListener>> {
+  let mut checked: Vec<UdpListener> = Vec::new();
+  for listener in listeners {
+    let there: Vec<SocketAddr> = checked.iter().map(|other| other.address).collect();
+    let (what, address) = check_listener_address(&listener.address, written, &there)?;
+    let only_tcp = listener.proxy_protocol
+      || listener.http2.is_some()
+      || listener.tls.is_some()
+      || listener.backlog.is_some()
+      || listener.keepalive.is_some();
+    if only_tcp {
+      return wrong(format!(
+        "{what}: with UDP it only has interface, receive_buffer and send_buffer"
+      ));
+    }
+    checked.push(UdpListener {
+      address,
+      interface: listener.interface,
+      receive_buffer: listener.receive_buffer,
+      send_buffer: listener.send_buffer,
+    });
+  }
+  checked.retain(|listener| used.contains(&listener.address));
+  let mut others: Vec<SocketAddr> = used
+    .iter()
+    .filter(|address| checked.iter().all(|other| other.address != **address))
+    .copied()
+    .collect();
+  others.sort_unstable();
+  checked.extend(others.into_iter().map(|address| UdpListener {
+    address,
+    interface: None,
+    receive_buffer: None,
+    send_buffer: None,
+  }));
+  Ok(checked)
+}
+
+pub fn check_protocol(what: &str, text: &str) -> Result<Protocol> {
+  match text {
+    "tcp" => Ok(Protocol::Tcp),
+    "udp" => Ok(Protocol::Udp),
+    other => wrong(format!("{what}: protocol is tcp or udp, not {other:?}")),
+  }
+}
+
+/// `0.0.0.0:80`, or `0.0.0.0:6000-6010` for eleven of them.
+pub fn check_listen(what: &str, texts: &[String]) -> Result<Vec<SocketAddr>> {
+  let mut listen = Vec::new();
+  for text in texts {
+    let found = match text.rsplit_once(':') {
+      Some((ip, ports)) if ports.contains('-') => check_range(ip, ports),
+      _ => text.parse().ok().map(|address| vec![address]),
+    };
+    let Some(found) = found else {
+      return wrong(format!(
+        "{what}: {text:?} is not an address to listen on, write for example 0.0.0.0:80, or \
+         0.0.0.0:6000-6010 for at most {MOST_PORTS} ports"
+      ));
+    };
+    listen.extend(found);
+  }
+  if listen.is_empty() {
+    return wrong(format!("{what}: it needs at least one address"));
+  }
+  Ok(listen)
+}
+
+fn check_range(ip: &str, ports: &str) -> Option<Vec<SocketAddr>> {
+  let (from, to) = ports.split_once('-')?;
+  let (from, to): (u16, u16) = (from.parse().ok()?, to.parse().ok()?);
+  let count = to.checked_sub(from)?;
+  if from == 0 || count >= MOST_PORTS {
+    return None;
+  }
+  let first: SocketAddr = format!("{ip}:{from}").parse().ok()?;
+  let all = (from..=to).map(|port| SocketAddr::new(first.ip(), port));
+  Some(all.collect())
 }
 
 fn check_acme(acme: file::Acme) -> Result<Acme> {
@@ -474,7 +663,35 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
     min_version: check_version(&what, &tls.min_version)?,
     post_quantum: check_post_quantum(&what, &tls.post_quantum, &tls.min_version)?,
     post_quantum_certificates: tls.post_quantum_certificates,
+    alpn: check_alpn(&what, tls.alpn)?,
+    start: check_start(&what, tls.start_tls.as_deref())?,
   })
+}
+
+/// The names of protocols inside TLS.
+pub fn check_alpn(what: &str, names: Vec<String>) -> Result<Vec<String>> {
+  let is_good = |name: &String| (1..=255).contains(&name.len());
+  if names.iter().all(is_good) {
+    Ok(names)
+  } else {
+    wrong(format!("{what}: a name in alpn has 1 to 255 bytes"))
+  }
+}
+
+fn check_source(what: &str, source: Option<file::OneOrMany>) -> Result<Source> {
+  let Some(file::OneOrMany(names)) = source else {
+    return Ok(Source::System);
+  };
+  if names == ["client"] {
+    return Ok(Source::Client);
+  }
+  let addresses = names.iter().map(|name| name.parse());
+  match addresses.collect::<std::result::Result<Vec<_>, _>>() {
+    Ok(addresses) if !addresses.is_empty() => Ok(Source::Own(addresses)),
+    _ => wrong(format!(
+      "{what}: source is an address of this computer such as 10.0.0.7, several, or client"
+    )),
+  }
 }
 
 fn check_pool(pool: file::Pool) -> Result<Pool> {
@@ -535,6 +752,11 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
     ));
   }
   Ok(Pool {
+    source: check_source(&what, pool.source)?,
+    agent: pool
+      .agent
+      .map(|agent| check_agent(&what, &agent))
+      .transpose()?,
     http2,
     tls,
     servers,
@@ -545,7 +767,7 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       .transpose()?,
     health: pool
       .health
-      .map(|health| check_health(&what, &health))
+      .map(|health| check_health(&what, health))
       .transpose()?,
     passive: Passive {
       failures: pool.passive.failures,
@@ -753,86 +975,11 @@ fn check_sticky(what: &str, sticky: file::Sticky) -> Result<Sticky> {
   })
 }
 
-fn check_health(what: &str, health: &file::Health) -> Result<Health> {
-  let what = format!("{what}: health");
-  let number = |text: &str| text.trim().parse::<u16>().ok();
-  let statuses = match health.statuses.split_once('-') {
-    Some((from, to)) => number(from).zip(number(to)),
-    None => number(&health.statuses).map(|status| (status, status)),
-  };
-  let Some((from, to)) = statuses.filter(|(from, to)| (100..=599).contains(from) && from <= to)
-  else {
-    return wrong(format!(
-      "{what}: statuses is 200 or 200-399, not {:?}",
-      health.statuses
-    ));
-  };
-  if health.grpc.is_some() && (health.path.is_some() || health.host.is_some()) {
-    return wrong(format!("{what}: write either path or grpc"));
-  }
-  if health.grpc.as_ref().is_some_and(|name| name.len() > 127) {
-    return wrong(format!("{what}: the name for grpc is too long"));
-  }
-  let http = match (&health.path, &health.host) {
-    (None, None) => None,
-    (None, Some(_)) => return wrong(format!("{what}: host needs a path")),
-    (Some(path), host) => {
-      let Some(path) = path.parse().ok().filter(|_| path.starts_with('/')) else {
-        return wrong(format!("{what}: {path:?} is not a path"));
-      };
-      Some(HealthRequest {
-        path,
-        host: match host {
-          Some(host) if check_host(host).is_none() => {
-            return wrong(format!("{what}: {host:?} is not a host"));
-          }
-          Some(host) => HeaderValue::from_str(host).ok(),
-          None => None,
-        },
-        statuses: (from, to),
-      })
-    }
-  };
-  Ok(Health {
-    http,
-    grpc: health.grpc.clone(),
-    interval: seconds(
-      &format!("{what}: interval_seconds"),
-      health.interval_seconds,
-    )?,
-    timeout: seconds(&format!("{what}: timeout_seconds"), health.timeout_seconds)?,
-    rise: above_zero(&format!("{what}: rise"), health.rise)?,
-    fall: above_zero(&format!("{what}: fall"), health.fall)?,
-  })
-}
-
 fn check_virtual_server(server: file::VirtualServer, known: &Names) -> Result<VirtualServer> {
   let name = check_name("virtual server", &server.name)?;
-  let mut listen = Vec::new();
-  for text in &server.listen.0 {
-    let Ok(address) = text.parse() else {
-      return wrong(format!(
-        "virtual server {name}: {text:?} is not an address to listen on, write for example \
-         0.0.0.0:80"
-      ));
-    };
-    listen.push(address);
-  }
-  if listen.is_empty() {
-    return wrong(format!(
-      "virtual server {name}: it needs at least one address"
-    ));
-  }
-  let mut hosts = Vec::new();
-  for host in &server.hosts {
-    let Some(pattern) = check_host(host) else {
-      return wrong(format!(
-        "virtual server {name}: {host:?} is not a host, write example.com or *.example.com, \
-         without a port"
-      ));
-    };
-    hosts.push(pattern);
-  }
+  let what = format!("virtual server {name}");
+  let listen = check_listen(&what, &server.listen.0)?;
+  let hosts = check_hosts(&what, &server.hosts)?;
   let Ok(status) = StatusCode::from_u16(server.unavailable.status) else {
     return wrong(format!(
       "virtual server {name}: {} is not a status",
@@ -844,7 +991,7 @@ fn check_virtual_server(server: file::VirtualServer, known: &Names) -> Result<Vi
   }
   Ok(VirtualServer {
     routes: check_routes(&name, server.routes, known)?,
-    rules: known.rules(
+    rules: known.http_rules(
       &format!("virtual server {name}"),
       &server.policies,
       server.rules,
@@ -905,7 +1052,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       ));
     }
     let place = format!("virtual server {server}: route {path}");
-    let rules = known.rules(&place, &route.policies, route.rules)?;
+    let rules = known.http_rules(&place, &route.policies, route.rules)?;
     let answers = |rule: &Rule| {
       let mut actions = rule.actions.iter();
       rule.when.is_none()
@@ -942,7 +1089,20 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
   Ok(routes)
 }
 
-fn check_host(text: &str) -> Option<HostPattern> {
+pub fn check_hosts(what: &str, texts: &[String]) -> Result<Vec<HostPattern>> {
+  let mut hosts = Vec::new();
+  for host in texts {
+    let Some(pattern) = check_host(host) else {
+      return wrong(format!(
+        "{what}: {host:?} is not a host, write example.com or *.example.com, without a port"
+      ));
+    };
+    hosts.push(pattern);
+  }
+  Ok(hosts)
+}
+
+pub fn check_host(text: &str) -> Option<HostPattern> {
   let text = text.to_ascii_lowercase();
   let (below, name) = match text.strip_prefix("*.") {
     Some(name) => (true, name),
@@ -990,6 +1150,7 @@ fn check_limits(limits: &file::Limits) -> Result<Limits> {
   let seconds = |name: &str, value: u32| seconds(&format!("limits: {name}"), value);
   Ok(Limits {
     connections: count("limits: connections", limits.connections)?,
+    udp_sessions: count("limits: udp_sessions", limits.udp_sessions)?,
     buffer_folder: limits.buffer_folder.clone().into(),
     inspect_bytes: count("limits: inspect_bytes", limits.inspect_bytes)?,
     header_timeout: seconds("header_timeout_seconds", limits.header_timeout_seconds)?,
@@ -1151,7 +1312,9 @@ mod tests {
     assert_eq!((second.weight, second.group), (3, 1));
     assert_eq!(second.state, ServerState::Drain);
     let health = pool.health.as_ref().expect("a check");
-    let request = health.http.as_ref().expect("a request");
+    let crate::Check::Http(request) = &health.check else {
+      panic!("no request: {health:?}");
+    };
     assert_eq!(request.statuses, (200, 200));
     // The first has its options, the second address the usual ones.
     assert_eq!(config.listeners.len(), 2);
@@ -1171,7 +1334,7 @@ mod tests {
       (
         "address = \"127.0.0.1:80\"",
         "address = \"127.0.0.1:81\"",
-        "no virtual server listens",
+        "no virtual server and no stream listens",
       ),
       ("header:X-User", "header:", "is not a key"),
       ("hash = \"header:X-User\"", "", "needs hash ="),
@@ -1192,7 +1355,7 @@ mod tests {
       ),
       ("[503]", "[200]", "retry only on"),
       ("attempts = 3", "attempts = 99", "at most 10 attempts"),
-      ("path = \"/up?x=1\", ", "", "host needs a path"),
+      ("path = \"/up?x=1\", ", "", "need a path"),
       ("\"v2\"", "\"v3\"", "v1 or v2"),
       ("status = 502", "status = 100", "is not an answer"),
       (

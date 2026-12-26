@@ -21,8 +21,12 @@ limentin-config.workspace = true
 limentin-tls.workspace = true
 serde.workspace = true
 sha2.workspace = true
-tokio.workspace = true
+socket2.workspace = true
+tokio = { workspace = true, features = ["process"] }
 tokio-rustls.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
 
 [lints]
 workspace = true

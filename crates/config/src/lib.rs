@@ -2,14 +2,17 @@
 //! A [`Config`] that exists is valid.
 
 mod check;
+mod check_health;
 mod check_observe;
 mod check_rule;
+mod check_stream;
 mod file;
 mod file_rule;
 mod observe;
 mod rule;
+mod stream;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -25,6 +28,7 @@ pub use rule::{
   Fault, Fetch, HeaderChange, Limiter, Password, Rate, Rule, Share, Split, Table, TableKind,
   read_range,
 };
+pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 
 /// Names of headers and values under which secrets usually travel.
 pub const SECRETS: [&str; 22] = [
@@ -56,9 +60,12 @@ pub const SECRETS: [&str; 22] = [
 #[derive(Clone, Debug)]
 pub struct Config {
   pub virtual_servers: Vec<VirtualServer>,
+  pub streams: Vec<Stream>,
   pub pools: Vec<Pool>,
-  /// One for every address that an enabled virtual server listens on.
+  /// One for every TCP address that an enabled virtual server or stream listens on.
   pub listeners: Vec<Listener>,
+  /// The same for UDP.
+  pub udp_listeners: Vec<UdpListener>,
   /// Those that a listener uses.
   pub certificates: Vec<Certificate>,
   pub acme: Option<Acme>,
@@ -111,6 +118,8 @@ pub struct Unavailable {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Listener {
   pub address: SocketAddr,
+  /// The only network interface whose connections it takes, such as `eth0`.
+  pub interface: Option<String>,
   /// Every connection must start with a PROXY protocol header from a trusted proxy.
   pub proxy_protocol: bool,
   pub backlog: u32,
@@ -120,6 +129,14 @@ pub struct Listener {
   /// With TLS the client chooses, without it the client has to know.
   pub http2: bool,
   pub tls: Option<Tls>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UdpListener {
+  pub address: SocketAddr,
+  pub interface: Option<String>,
+  pub receive_buffer: Option<u32>,
+  pub send_buffer: Option<u32>,
 }
 
 /// The files of a certificate with its key, in PEM.
@@ -240,6 +257,29 @@ pub struct Pool {
   pub tls: Option<PoolTls>,
   /// How often the names of servers are looked up again.
   pub resolve_every: Duration,
+  pub source: Source,
+  /// Asks a small program on each server how much it can take.
+  pub agent: Option<Agent>,
+}
+
+/// The address that the servers of a pool see.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum Source {
+  /// Whatever the system chooses.
+  #[default]
+  System,
+  /// One of these. A single address has some 28000 connections to one server at the same time.
+  Own(Vec<IpAddr>),
+  /// The one of the client. Answers have to find their way back through the gateway, and only
+  /// Linux can do it.
+  Client,
+}
+
+/// A program next to a server that says how it is doing, in the words of `HAProxy`'s agent check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Agent {
+  pub port: u16,
+  pub interval: Duration,
 }
 
 /// TLS between the gateway and the servers of a pool.
@@ -255,6 +295,10 @@ pub struct PoolTls {
   pub client: Option<(PathBuf, PathBuf)>,
   pub min_version: TlsVersion,
   pub post_quantum: PostQuantum,
+  /// What streams say they speak. Requests have their own words for it.
+  pub alpn: Vec<String>,
+  /// What a server wants to hear before TLS starts.
+  pub start: Option<StartTls>,
   /// Accepts a server only if every signature behind its certificate is post-quantum.
   pub post_quantum_certificates: bool,
 }
@@ -319,16 +363,36 @@ pub enum StickyBy {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Health {
-  /// Without it, a server that accepts a connection is healthy.
-  pub http: Option<HealthRequest>,
-  /// Asks the health service of gRPC about this service. Empty: about the server as a whole.
-  pub grpc: Option<String>,
+  pub check: Check,
   pub interval: Duration,
   pub timeout: Duration,
   /// Good checks in a row before a server that was down is used again.
   pub rise: u32,
   /// Bad checks in a row before a server is down.
   pub fall: u32,
+}
+
+/// What a healthy server does.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Check {
+  /// It accepts a connection.
+  Connect,
+  Http(HealthRequest),
+  /// The health service of gRPC is happy with this service. Empty: with the server as a whole.
+  Grpc(String),
+  /// It answers `send` with something that has `expect` in it.
+  Say {
+    protocol: Protocol,
+    send: Vec<u8>,
+    expect: Vec<u8>,
+  },
+  /// It is a DNS server that knows this name.
+  Dns {
+    protocol: Protocol,
+    name: String,
+  },
+  /// A program on this computer says so. It runs as `command <address> <port>`.
+  Command(PathBuf),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -392,6 +456,8 @@ pub enum ProxyProtocol {
 pub struct Limits {
   /// Client connections open at the same time. More of them wait.
   pub connections: usize,
+  /// UDP sessions at the same time. Datagrams of more clients are dropped.
+  pub udp_sessions: usize,
   /// For a client to send the head of a request.
   pub header_timeout: Duration,
   /// To connect to a backend.

@@ -1,7 +1,9 @@
 //! One health check: a connection, and a request if the config describes one.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::pin;
+use std::process::Stdio;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::uri::Authority;
@@ -10,13 +12,19 @@ use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use limentin_config::{Health, HealthRequest};
+use limentin_config::{Check, Health, HealthRequest, Protocol};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
 use tokio::time::timeout;
 
-use crate::dial::{Dial, Purpose, Wire};
+use crate::dial::{Dial, Purpose, To, Wire};
+use crate::dns;
 
 /// Far more than an answer about health needs.
 const LARGEST_ANSWER: usize = 4096;
+
+/// Whether an answer has everything.
+type IsEnough<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 
 pub async fn check(
   dial: &Dial,
@@ -25,19 +33,112 @@ pub async fn check(
   health: &Health,
 ) -> Result<(), String> {
   let check = async {
-    let wire = dial
-      .connect(address, host.host(), &[], Purpose::Requests)
-      .await
-      .map_err(|error| format!("can't connect: {error}"))?;
-    match (&health.http, &health.grpc) {
-      (Some(request), _) => ask(dial, wire, host, request).await,
-      (None, Some(service)) => ask_grpc(dial, wire, host, service).await,
-      (None, None) => Ok(()),
+    let connect = async |purpose| {
+      let to = To {
+        address,
+        host: host.host(),
+        first: &[],
+        purpose,
+        client: None,
+      };
+      let wire = dial.connect(to).await;
+      wire.map_err(|error| format!("can't connect: {error}"))
+    };
+    let talk = async |protocol, question: &[u8], is_enough: IsEnough| match protocol {
+      Protocol::Tcp => talk_tcp(connect(Purpose::Stream(None)).await?, question, is_enough).await,
+      Protocol::Udp => talk_udp(dial, address, question, is_enough).await,
+    };
+    match &health.check {
+      Check::Connect => connect(Purpose::Stream(None)).await.map(drop),
+      Check::Http(request) => ask(dial, connect(Purpose::Requests).await?, host, request).await,
+      Check::Grpc(service) => {
+        ask_grpc(dial, connect(Purpose::Requests).await?, host, service).await
+      }
+      Check::Say {
+        protocol,
+        send,
+        expect,
+      } => {
+        let is_enough = |answer: &[u8]| {
+          !answer.is_empty()
+            && (expect.is_empty() || answer.windows(expect.len()).any(|part| part == expect))
+        };
+        talk(*protocol, send, &is_enough).await.map(drop)
+      }
+      Check::Dns { protocol, name } => {
+        let id = fastrand::u16(..);
+        let question = dns::question(id, name, *protocol);
+        let is_enough = |answer: &[u8]| dns::status(id, answer, *protocol).is_some();
+        let answer = talk(*protocol, &question, &is_enough).await?;
+        match dns::status(id, &answer, *protocol) {
+          Some(0) => Ok(()),
+          status => Err(format!("DNS status {}", status.unwrap_or_default())),
+        }
+      }
+      Check::Command(command) => run(command, address).await,
     }
   };
   timeout(health.timeout, check)
     .await
     .unwrap_or_else(|_| Err(format!("no answer in {} s", health.timeout.as_secs())))
+}
+
+/// Reads until the answer has everything.
+async fn talk_tcp(
+  mut wire: Wire,
+  question: &[u8],
+  is_enough: IsEnough<'_>,
+) -> Result<Vec<u8>, String> {
+  wire.stream.write_all(question).await.map_err(broken)?;
+  let mut answer = Vec::new();
+  while answer.len() < LARGEST_ANSWER {
+    let mut more = [0; 1024];
+    let count = wire.stream.read(&mut more).await.map_err(broken)?;
+    answer.extend(more.get(..count).unwrap_or_default());
+    if is_enough(&answer) {
+      return Ok(answer);
+    }
+    if count == 0 {
+      break;
+    }
+  }
+  Err("it answered something else".to_owned())
+}
+
+async fn talk_udp(
+  dial: &Dial,
+  address: SocketAddr,
+  question: &[u8],
+  is_enough: IsEnough<'_>,
+) -> Result<Vec<u8>, String> {
+  let socket = dial.open_udp(address, None).map_err(broken)?;
+  socket.send(question).await.map_err(broken)?;
+  let mut answer = vec![0; LARGEST_ANSWER];
+  let count = socket.recv(&mut answer).await.map_err(broken)?;
+  answer.truncate(count);
+  if is_enough(&answer) {
+    Ok(answer)
+  } else {
+    Err("it answered something else".to_owned())
+  }
+}
+
+/// It is killed when it takes too long.
+async fn run(command: &Path, address: SocketAddr) -> Result<(), String> {
+  let ended = Command::new(command)
+    .args([address.ip().to_string(), address.port().to_string()])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .status()
+    .await
+    .map_err(|error| format!("{}: {error}", command.display()))?;
+  if ended.success() {
+    Ok(())
+  } else {
+    Err(format!("{}: {ended}", command.display()))
+  }
 }
 
 fn broken(error: impl std::fmt::Display) -> String {
@@ -168,8 +269,10 @@ fn is_serving(framed: &[u8]) -> bool {
 mod tests {
   use std::time::Duration;
 
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
+
+  use limentin_config::Source;
+  use tokio::net::UdpSocket;
 
   use super::*;
 
@@ -187,13 +290,21 @@ mod tests {
   }
 
   async fn result(address: SocketAddr, http: bool) -> Result<(), String> {
-    let health = Health {
-      http: http.then(|| HealthRequest {
+    let kind = if http {
+      Check::Http(HealthRequest {
         path: "/up".parse().expect("a path"),
         host: None,
         statuses: (200, 299),
-      }),
-      grpc: None,
+      })
+    } else {
+      Check::Connect
+    };
+    result_of(address, kind).await
+  }
+
+  async fn result_of(address: SocketAddr, kind: Check) -> Result<(), String> {
+    let health = Health {
+      check: kind,
       interval: Duration::from_secs(1),
       timeout: Duration::from_millis(500),
       rise: 1,
@@ -203,6 +314,7 @@ mod tests {
       tls: None,
       http2: false,
       timeout: Duration::from_secs(1),
+      source: Source::System,
     };
     check(&dial, address, &"app:80".parse().expect("a host"), &health).await
   }
@@ -230,6 +342,49 @@ mod tests {
     };
     let error = result(closed, false).await.expect_err("nobody is there");
     assert!(error.starts_with("can't connect"), "{error}");
+  }
+
+  fn say(protocol: Protocol, expect: &str) -> Check {
+    Check::Say {
+      protocol,
+      send: b"PING".to_vec(),
+      expect: expect.as_bytes().to_vec(),
+    }
+  }
+
+  #[tokio::test]
+  async fn asks_in_any_words_over_tcp_and_udp() {
+    let tcp = server("+PONG").await;
+    assert_eq!(result_of(tcp, say(Protocol::Tcp, "PONG")).await, Ok(()));
+    assert_eq!(result_of(tcp, say(Protocol::Tcp, "")).await, Ok(()));
+    let error = result_of(tcp, say(Protocol::Tcp, "OK")).await;
+    assert_eq!(error, Err("it answered something else".to_owned()));
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("a port");
+    let udp = socket.local_addr().expect("an address");
+    let echo = tokio::spawn(async move {
+      let mut buffer = [0; 64];
+      while let Ok((count, from)) = socket.recv_from(&mut buffer).await {
+        let _ = socket.send_to(&buffer[..count], from).await;
+      }
+    });
+    assert_eq!(result_of(udp, say(Protocol::Udp, "PING")).await, Ok(()));
+    assert!(result_of(udp, say(Protocol::Udp, "PONG")).await.is_err());
+    echo.abort();
+    let _ = echo.await;
+    // Nobody is there any more, and the system says so.
+    assert!(result_of(udp, say(Protocol::Udp, "PING")).await.is_err());
+  }
+
+  #[tokio::test]
+  async fn a_command_decides_by_how_it_ends() {
+    let address: SocketAddr = "127.0.0.1:7".parse().expect("an address");
+    let command = |path: &str| Check::Command(path.into());
+    let good = result_of(address, command("/usr/bin/true")).await;
+    assert_eq!(good, Ok(()));
+    assert!(result_of(address, command("/usr/bin/false")).await.is_err());
+    let missing = result_of(address, command("/no/such/program")).await;
+    assert!(missing.is_err_and(|error| error.starts_with("/no/such/program")));
   }
 
   #[test]

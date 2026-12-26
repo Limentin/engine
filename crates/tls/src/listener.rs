@@ -14,7 +14,7 @@ use rustls::server::{ClientHello, ProducesTickets, ResolvesServerCert, WebPkiCli
 use rustls::sign::CertifiedKey;
 use rustls::{RootCertStore, ServerConfig, SignatureScheme};
 
-use crate::backend::BackendTls;
+use crate::backend::{BackendTls, in_bytes};
 use crate::certificate::{Certificate, CertificateStatus, read_chain};
 use crate::counts::Counts;
 use crate::{believing_only_post_quantum, provider, read, versions, wrong};
@@ -22,6 +22,8 @@ use crate::{believing_only_post_quantum, provider, read, versions, wrong};
 /// Everything that a config says about TLS, with its files read.
 pub struct Tls {
   all: HashMap<SocketAddr, Arc<Listener>>,
+  /// The same as for the address, but with what the stream speaks.
+  streams: HashMap<(Name, SocketAddr), Arc<ServerConfig>>,
   backends: HashMap<Name, Arc<BackendTls>>,
   certificates: Vec<Arc<Certificate>>,
   /// Every file that was read, with its state at that time.
@@ -59,13 +61,24 @@ impl Tls {
       let loaded = Arc::new(Certificate::load(certificate)?);
       certificates.insert(certificate.name.clone(), loaded);
     }
-    let mut all = HashMap::new();
+    let mut all: HashMap<SocketAddr, Arc<Listener>> = HashMap::new();
     for listener in &config.listeners {
       let Some(tls) = &listener.tls else { continue };
       let before = before.and_then(|before| before.all.get(&listener.address));
       let loaded = Listener::load(listener.http2, tls, &certificates, before)
         .map_err(|error| format!("{}: {error}", listener.address))?;
       all.insert(listener.address, Arc::new(loaded));
+    }
+    let mut streams = HashMap::new();
+    for stream in config.streams.iter().filter(|stream| !stream.pass_tls) {
+      for address in &stream.listen {
+        let Some(listener) = all.get(address) else {
+          continue;
+        };
+        let mut config = ServerConfig::clone(&listener.config);
+        config.alpn_protocols = in_bytes(&stream.alpn);
+        streams.insert((stream.name.clone(), *address), Arc::new(config));
+      }
     }
     let mut backends = HashMap::new();
     for pool in &config.pools {
@@ -82,6 +95,7 @@ impl Tls {
       .collect();
     Ok(Self {
       all,
+      streams,
       backends,
       certificates,
       files: files
@@ -94,6 +108,12 @@ impl Tls {
   #[must_use]
   pub fn get(&self, address: SocketAddr) -> Option<&Arc<Listener>> {
     self.all.get(&address)
+  }
+
+  /// How a stream ends TLS on one of its addresses.
+  #[must_use]
+  pub fn for_stream(&self, stream: &Name, address: SocketAddr) -> Option<&Arc<ServerConfig>> {
+    self.streams.get(&(stream.clone(), address))
   }
 
   #[must_use]

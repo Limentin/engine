@@ -31,11 +31,15 @@ instant-acme = { version = "0.8", default-features = false, features = ["aws-lc-
 hmac = "0.13"
 rustls-native-certs = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
+nix = { version = "0.32", features = ["net", "socket"] }
+quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
+rustix = { version = "1", features = ["net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha-crypt = "0.6"
 sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-io-timeout = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
@@ -57,6 +61,8 @@ limentin-observe = { path = "crates/observe" }
 limentin-proxy = { path = "crates/proxy" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
+
+limentin-stream = { path = "crates/stream" }
 limentin-tls = { path = "crates/tls" }
 limentin-upstream = { path = "crates/upstream" }
 

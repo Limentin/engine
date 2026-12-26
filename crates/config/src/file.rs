@@ -14,7 +14,11 @@ use crate::file_rule::{Counter, Limiter, Policy, Rule, Split, Table};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct File {
+  #[serde(default)]
   pub virtual_servers: Vec<VirtualServer>,
+  #[serde(default)]
+  pub streams: Vec<Stream>,
+  #[serde(default)]
   pub pools: Vec<Pool>,
   #[serde(default)]
   pub listeners: Vec<Listener>,
@@ -117,6 +121,36 @@ pub struct VirtualServer {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stream {
+  pub name: String,
+  pub listen: OneOrMany,
+  #[serde(default = "tcp")]
+  pub protocol: String,
+  #[serde(default = "yes")]
+  pub enabled: bool,
+  #[serde(default)]
+  pub hosts: Vec<String>,
+  #[serde(default)]
+  pub pass_tls: bool,
+  pub start_tls: Option<String>,
+  #[serde(default)]
+  pub alpn: Vec<String>,
+  pub pool: Option<String>,
+  #[serde(default)]
+  pub policies: Vec<String>,
+  #[serde(default)]
+  pub rules: Vec<Rule>,
+  #[serde(default)]
+  pub keep_port: bool,
+  pub idle_seconds: Option<u32>,
+  pub connections: Option<u32>,
+  pub connections_per_second: Option<u32>,
+  pub answers: Option<u32>,
+  pub answer_timeout_ms: Option<u32>,
+}
+
+#[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Unavailable {
   pub status: u16,
@@ -136,12 +170,13 @@ impl Default for Unavailable {
 #[serde(deny_unknown_fields)]
 pub struct Listener {
   pub address: String,
+  #[serde(default = "tcp")]
+  pub protocol: String,
+  pub interface: Option<String>,
   #[serde(default)]
   pub proxy_protocol: bool,
-  #[serde(default = "backlog")]
-  pub backlog: u32,
-  #[serde(default = "yes")]
-  pub keepalive: bool,
+  pub backlog: Option<u32>,
+  pub keepalive: Option<bool>,
   pub receive_buffer: Option<u32>,
   pub send_buffer: Option<u32>,
   pub http2: Option<bool>,
@@ -283,6 +318,16 @@ pub struct Pool {
   pub tls: Option<PoolTls>,
   #[serde(default = "ten")]
   pub resolve_seconds: u32,
+  pub source: Option<OneOrMany>,
+  pub agent: Option<Agent>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+  pub port: u16,
+  #[serde(default = "five")]
+  pub interval_seconds: u32,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +358,9 @@ pub struct PoolTls {
   pub post_quantum: String,
   #[serde(default)]
   pub post_quantum_certificates: bool,
+  #[serde(default)]
+  pub alpn: Vec<String>,
+  pub start_tls: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -333,8 +381,12 @@ pub struct Health {
   pub path: Option<String>,
   pub grpc: Option<String>,
   pub host: Option<String>,
-  #[serde(default = "good_statuses")]
-  pub statuses: String,
+  pub statuses: Option<String>,
+  pub protocol: Option<String>,
+  pub send: Option<String>,
+  pub expect: Option<String>,
+  pub dns: Option<String>,
+  pub command: Option<String>,
   #[serde(default = "five")]
   pub interval_seconds: u32,
   #[serde(default = "two")]
@@ -411,6 +463,7 @@ pub struct Queue {
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
   pub connections: u32,
+  pub udp_sessions: u32,
   pub header_timeout_seconds: u32,
   pub connect_timeout_seconds: u32,
   pub idle_timeout_seconds: u32,
@@ -424,6 +477,7 @@ impl Default for Limits {
   fn default() -> Self {
     Self {
       connections: 10_000,
+      udp_sessions: 10_000,
       header_timeout_seconds: 30,
       connect_timeout_seconds: 5,
       idle_timeout_seconds: 60,
@@ -474,9 +528,6 @@ fn own_name() -> String {
 fn secrets() -> Vec<String> {
   SECRETS.map(str::to_owned).into()
 }
-fn backlog() -> u32 {
-  1024
-}
 fn thirty() -> u32 {
   30
 }
@@ -498,8 +549,8 @@ fn round_robin() -> String {
 fn enabled() -> String {
   "enabled".to_owned()
 }
-fn good_statuses() -> String {
-  "200-399".to_owned()
+fn tcp() -> String {
+  "tcp".to_owned()
 }
 
 /// `"a"` or `["a", "b"]`.

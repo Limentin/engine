@@ -46,6 +46,8 @@ pub enum Action {
   Answer(Answer),
   /// The answer comes from this path of a pool, whatever the backend said.
   Fetch(Fetch),
+  /// Closes a stream without a word.
+  Refuse,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

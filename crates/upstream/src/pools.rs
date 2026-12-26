@@ -43,6 +43,7 @@ impl Pools {
       let dial = Dial {
         tls: tls.backend(&pool.name).cloned(),
         http2: pool.http2,
+        source: pool.source.clone(),
         timeout: config.limits.connect_timeout,
       };
       let config = pool;
@@ -94,6 +95,7 @@ impl Pools {
 fn start_checks(pool: &Pool) {
   for member in pool.members().iter() {
     member.check_with(&pool.config.name, pool.config.health.as_ref(), &pool.dial);
+    member.ask_agent(&pool.config.name, pool.config.agent);
   }
 }
 

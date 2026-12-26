@@ -4,4 +4,4 @@ mod forwarded;
 mod proxy_protocol;
 
 pub use forwarded::{Client, is_trusted, resolve};
-pub use proxy_protocol::{HeaderError, Named, read_header, write_header};
+pub use proxy_protocol::{HeaderError, Named, read_header, write_header, write_udp_header};

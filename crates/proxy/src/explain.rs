@@ -8,12 +8,13 @@ use http::uri::Uri;
 use http::{HeaderMap, Method, Request, header};
 use limentin_client::resolve;
 use limentin_config::{
-  Action, AnswerBody, Condition, Field, HeaderChange, HostPattern, Moment, Rule, Template,
-  VirtualServer,
+  Action, AnswerBody, Condition, Field, HeaderChange, HostPattern, Moment, Protocol, Rule,
+  Template, VirtualServer,
 };
 use limentin_expression::{Facts, Found};
 use limentin_request::{clean_path, merge_slashes};
 
+use crate::explain_stream::explain_stream;
 use crate::facts::Known;
 use crate::forward::{Ends, TlsFacts};
 use crate::listen::Held;
@@ -34,7 +35,12 @@ pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<Strin
   let is_tls = match question.url.scheme_str() {
     Some("https") => true,
     Some("http") => false,
-    _ => return Err("write the whole address, such as https://example.com/path".to_owned()),
+    Some("tcp") => return explain_stream(snapshot, &question, Protocol::Tcp),
+    Some("udp") => return explain_stream(snapshot, &question, Protocol::Udp),
+    _ => {
+      let text = "write the whole address, such as https://example.com/path or tcp://db.test:5432";
+      return Err(text.to_owned());
+    }
   };
   let host = question.url.authority().ok_or("the address has no host")?;
   let port = host.port_u16().unwrap_or(if is_tls { 443 } else { 80 });
@@ -372,6 +378,7 @@ impl Story {
           ask.path.text()
         )
       }
+      Action::Refuse => "close it without a word".to_owned(),
       Action::Count(name) => format!("count it in counter {name}"),
       Action::Header(one) => change(one, "request"),
       Action::AnswerHeader(one) => change(one, "answer"),

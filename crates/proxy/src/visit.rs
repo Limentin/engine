@@ -193,6 +193,8 @@ impl<'a> Visit<'a> {
       Action::Password(password) => Box::pin(self.ask_password(password)).await?,
       Action::Ask(ask) => return Box::pin(self.ask_service(ask, found)).await,
       Action::Count(name) => self.count(name),
+      // The config allows it only for streams.
+      Action::Refuse => return Err(Failure::new(StatusCode::FORBIDDEN, "refused")),
       Action::Header(change) => {
         let value = change.value().map(|value| value.fill(&self.known, found));
         if !change_header(&mut self.parts.headers, change, value.as_deref()) {

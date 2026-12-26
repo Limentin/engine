@@ -2,7 +2,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -11,21 +11,23 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto::Builder;
 use limentin_base::{QuietLog, log};
 use limentin_client::{is_trusted, read_header};
-use limentin_config::{Limits, Listener};
+use limentin_config::{Limits, Listener, Protocol};
 use limentin_http::hold;
 use limentin_tls::{Identity, is_post_quantum};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_io_timeout::TimeoutStream;
 use tokio_rustls::TlsAcceptor;
-use tokio_rustls::rustls::ProtocolVersion;
+use tokio_rustls::rustls::{ProtocolVersion, ServerConfig};
+use tokio_rustls::server::TlsStream;
 
 use crate::forward::{Ends, TlsFacts, answer, certificate_header};
 use crate::gateway::Gateway;
 use crate::reply::plain_answer;
+use crate::tcp;
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -51,6 +53,7 @@ const LAST_LOOK: Duration = Duration::from_millis(10);
 pub struct Places {
   semaphore: Arc<Semaphore>,
   size: Mutex<usize>,
+  refused: AtomicU64,
 }
 
 impl Places {
@@ -59,7 +62,17 @@ impl Places {
     Self {
       semaphore: Arc::new(Semaphore::new(size)),
       size: Mutex::new(size),
+      refused: AtomicU64::new(0),
     }
+  }
+
+  /// Counts somebody who found no place.
+  pub fn refuse(&self) {
+    self.refused.fetch_add(1, Ordering::Relaxed);
+  }
+
+  pub fn refused(&self) -> u64 {
+    self.refused.load(Ordering::Relaxed)
   }
 
   /// Fewer places only count once enough connections have ended. None is cut.
@@ -84,33 +97,9 @@ impl Places {
     Arc::clone(&self.semaphore).acquire_owned().await.ok()
   }
 
-  fn try_take(&self) -> Option<OwnedSemaphorePermit> {
+  pub fn try_take(&self) -> Option<OwnedSemaphorePermit> {
     Arc::clone(&self.semaphore).try_acquire_owned().ok()
   }
-}
-
-/// Opens one address with its options.
-pub fn open(options: &Listener) -> io::Result<TcpListener> {
-  let address = options.address;
-  let open = || {
-    let socket = if address.is_ipv4() {
-      TcpSocket::new_v4()?
-    } else {
-      TcpSocket::new_v6()?
-    };
-    // Or a restart would have to wait for the last connections to be forgotten.
-    socket.set_reuseaddr(true)?;
-    if let Some(size) = options.receive_buffer {
-      socket.set_recv_buffer_size(size)?;
-    }
-    if let Some(size) = options.send_buffer {
-      socket.set_send_buffer_size(size)?;
-    }
-    socket.set_keepalive(options.keepalive)?;
-    socket.bind(address)?;
-    socket.listen(options.backlog)
-  };
-  open().map_err(|error: io::Error| io::Error::new(error.kind(), format!("{address}: {error}")))
 }
 
 /// An open address with the task that accepts its connections.
@@ -221,17 +210,22 @@ impl Ends {
   /// Waits until the connection has to end, because its address closes or lets in other clients.
   pub fn have_to_leave(&self) -> impl Future<Output = ()> + Send + use<> {
     let mut stopping = self.held.stopping.clone();
-    let mut outdated = self.outdated.clone();
+    let outdated = self.is_outdated();
     async move {
-      let outdated = async {
-        match &mut outdated {
-          Some(outdated) => drop(outdated.wait_for(|outdated| *outdated).await),
-          None => std::future::pending().await,
-        }
-      };
       tokio::select! {
         _ = stopping.wait_for(|stop| *stop) => {}
         () = outdated => {}
+      }
+    }
+  }
+
+  /// Waits until the address lets in other clients than before.
+  pub fn is_outdated(&self) -> impl Future<Output = ()> + Send + use<> {
+    let mut outdated = self.outdated.clone();
+    async move {
+      match &mut outdated {
+        Some(outdated) => drop(outdated.wait_for(|outdated| *outdated).await),
+        None => std::future::pending().await,
       }
     }
   }
@@ -263,9 +257,11 @@ async fn serve(
   let _ = stream.set_nodelay(true);
   let snapshot = gateway.snapshot();
   let limits = snapshot.config.limits.clone();
+  let local = stream.local_addr().unwrap_or(address);
+  let address = snapshot.nearest(Protocol::Tcp, address, local);
   let mut ends = Ends {
     listen: address,
-    local: stream.local_addr().unwrap_or(address),
+    local,
     client: peer,
     private_link: None,
     tls: None,
@@ -293,6 +289,16 @@ async fn serve(
     }
   }
   let tls = snapshot.tls.get(address).cloned();
+  if snapshot.streams(Protocol::Tcp, address).next().is_some() {
+    let let_in = tcp::let_in(stream, &mut ends, snapshot, &gateway);
+    let door = Box::pin(let_in).await?;
+    return match (door, tls) {
+      (tcp::Door::Http(stream), Some(tls)) => {
+        speak_https(stream, &tls, &limits, gateway, ends).await
+      }
+      _ => Ok(()),
+    };
+  }
   // The connection may live long. It must not keep an old config alive.
   drop(snapshot);
 
@@ -306,22 +312,54 @@ async fn serve(
     speak_http(stream, http2, &limits, gateway, ends).await;
     return Ok(());
   };
-  let acceptor = TlsAcceptor::from(Arc::clone(&tls.config));
+  speak_https(stream, &tls, &limits, gateway, ends).await
+}
+
+async fn speak_https<S>(
+  stream: S,
+  tls: &limentin_tls::Listener,
+  limits: &Limits,
+  gateway: Arc<Gateway>,
+  mut ends: Ends,
+) -> Result<(), String>
+where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
   let stream = with_write_limit(stream, limits.idle_timeout);
-  let stream = timeout(limits.header_timeout, acceptor.accept(stream))
+  let (stream, facts) = end_tls(stream, Arc::clone(&tls.config), tls, limits).await?;
+  let http2 = facts.alpn.as_deref() == Some("h2");
+  ends.tls = Some(facts);
+  speak_http(stream, http2, limits, gateway, ends).await;
+  Ok(())
+}
+
+/// The handshake with a client, and what it says about it.
+pub async fn end_tls<S>(
+  stream: S,
+  config: Arc<ServerConfig>,
+  tls: &limentin_tls::Listener,
+  limits: &Limits,
+) -> Result<(TlsStream<S>, TlsFacts), String>
+where
+  S: AsyncRead + AsyncWrite + Unpin,
+{
+  let accept = TlsAcceptor::from(config).accept(stream);
+  let stream = timeout(limits.header_timeout, accept)
     .await
     .map_err(|_| "no TLS handshake in time".to_owned())?
     .map_err(|error| format!("TLS: {error}"))?;
   let (_, connection) = stream.get_ref();
   tls.counts.add(connection);
-  let http2 = connection.alpn_protocol() == Some(b"h2");
   let host = connection.server_name().map(str::to_ascii_lowercase);
   let certificate = connection.peer_certificates().and_then(<[_]>::first);
-  ends.tls = Some(TlsFacts {
+  let facts = TlsFacts {
     version: match connection.protocol_version() {
       Some(ProtocolVersion::TLSv1_3) => "1.3",
       _ => "1.2",
     },
+    alpn: connection
+      .alpn_protocol()
+      .map(|name| String::from_utf8_lossy(name).into_owned()),
     post_quantum: connection
       .negotiated_key_exchange_group()
       .is_some_and(|group| is_post_quantum(group.name())),
@@ -329,13 +367,15 @@ async fn serve(
     client: certificate.and_then(|certificate| certificate_header(certificate)),
     identity: certificate.and_then(|certificate| Identity::of(certificate)),
     host,
-  });
-  speak_http(stream, http2, &limits, gateway, ends).await;
-  Ok(())
+  };
+  Ok((stream, facts))
 }
 
 /// Cuts a client that stops reading its answer.
-fn with_write_limit(stream: TcpStream, limit: Duration) -> Pin<Box<TimeoutStream<TcpStream>>> {
+fn with_write_limit<S>(stream: S, limit: Duration) -> Pin<Box<TimeoutStream<S>>>
+where
+  S: AsyncRead + AsyncWrite,
+{
   let mut stream = TimeoutStream::new(stream);
   stream.set_write_timeout(Some(limit));
   Box::pin(stream)

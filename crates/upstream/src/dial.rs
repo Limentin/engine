@@ -7,12 +7,16 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use limentin_config::{Source, StartTls};
 use limentin_tls::BackendTls;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
+use socket2::SockRef;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
+
+use crate::socket;
 
 /// How to connect to the servers of one pool.
 #[derive(Clone)]
@@ -20,6 +24,20 @@ pub struct Dial {
   pub tls: Option<Arc<BackendTls>>,
   pub http2: bool,
   pub timeout: Duration,
+  pub source: Source,
+}
+
+/// Where a connection goes.
+#[derive(Clone, Copy)]
+pub struct To<'a> {
+  pub address: SocketAddr,
+  /// The name of the server.
+  pub host: &'a str,
+  /// What it gets before anything else, even before TLS.
+  pub first: &'a [u8],
+  pub purpose: Purpose,
+  /// Whom it is for, if it is only for one.
+  pub client: Option<SocketAddr>,
 }
 
 /// What a connection has to be good for.
@@ -28,6 +46,9 @@ pub enum Purpose {
   Requests,
   /// Leaves HTTP after the first request, which only works with HTTP/1.
   Upgrade,
+  /// Bytes that we don't look at. If the client itself starts TLS with the server, this is what the
+  /// server wants to hear before.
+  Stream(Option<StartTls>),
 }
 
 pub struct Wire {
@@ -41,27 +62,40 @@ pub enum Stream {
 }
 
 impl Dial {
-  /// Connects, writes `first`, and only then starts TLS. `host` is the name of the server.
-  pub async fn connect(
-    &self,
-    address: SocketAddr,
-    host: &str,
-    first: &[u8],
-    purpose: Purpose,
-  ) -> io::Result<Wire> {
+  /// # Errors
+  /// When there is no connection in time.
+  pub async fn connect(&self, to: To<'_>) -> io::Result<Wire> {
+    let To {
+      address,
+      host,
+      first,
+      purpose,
+      client,
+    } = to;
     let http2 = self.http2 && purpose == Purpose::Requests;
     let connect = async {
-      let mut stream = TcpStream::connect(address).await?;
+      let mut stream = socket::connect(&self.source, address, client).await?;
       stream.set_nodelay(true)?;
       if !first.is_empty() {
         stream.write_all(first).await?;
+      }
+      if let Purpose::Stream(start) = purpose {
+        // A silent connection may be needed again much later, or its server gone for ever.
+        SockRef::from(&stream).set_keepalive(true)?;
+        let start = start.or(self.tls.as_ref().and_then(|tls| tls.start()));
+        if let Some(start) = start {
+          ask_for_tls(&mut stream, start).await?;
+        }
       }
       let Some(tls) = &self.tls else {
         let stream = Stream::Plain(stream);
         return Ok(Wire { stream, http2 });
       };
       let name = tls.name(host).map_err(io::Error::other)?;
-      let connector = TlsConnector::from(Arc::clone(tls.config(http2)));
+      let connector = TlsConnector::from(Arc::clone(match purpose {
+        Purpose::Stream(_) => tls.for_streams(),
+        _ => tls.config(http2),
+      }));
       let stream = connector.connect(name, stream).await?;
       let (_, connection) = stream.get_ref();
       tls.counts.add(connection);
@@ -77,6 +111,14 @@ impl Dial {
     })
   }
 
+  /// A socket for the datagrams of one client.
+  ///
+  /// # Errors
+  /// When the system has none left, or the config wants an address that isn't there.
+  pub fn open_udp(&self, address: SocketAddr, client: Option<SocketAddr>) -> io::Result<UdpSocket> {
+    socket::open_udp(&self.source, address, client)
+  }
+
   /// Whether connections made by one are as good as those made by the other.
   pub fn is_like(&self, other: &Self) -> bool {
     let same_tls = match (&self.tls, &other.tls) {
@@ -84,7 +126,18 @@ impl Dial {
       (Some(one), Some(other)) => one.is_like(other),
       _ => false,
     };
-    same_tls && self.http2 == other.http2 && self.timeout == other.timeout
+    same_tls
+      && self.http2 == other.http2
+      && self.timeout == other.timeout
+      && self.source == other.source
+  }
+}
+
+async fn ask_for_tls(stream: &mut TcpStream, start: StartTls) -> io::Result<()> {
+  stream.write_all(&start.question()).await?;
+  match stream.read_u8().await? {
+    b'S' => Ok(()),
+    _ => Err(io::Error::other("the server doesn't speak TLS")),
   }
 }
 

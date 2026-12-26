@@ -20,6 +20,8 @@ pub enum Field {
   Scheme,
   /// `1.1` or `2`.
   Version,
+  /// `http`, `tcp` or `udp`.
+  Protocol,
   /// The address of the client, behind trusted proxies the one that they name.
   Client,
   /// Of the address that the client connected to.
@@ -41,6 +43,9 @@ pub enum Field {
   TlsVersion,
   /// The host that the client asked for in the handshake.
   TlsHost,
+  /// What both sides want to speak inside TLS, such as `h2`. When a stream passes TLS through,
+  /// everything that the client offers.
+  TlsAlpn,
   /// `yes` when the keys are safe from a quantum computer.
   TlsPostQuantum,
   /// Of the certificate of the client.
@@ -70,6 +75,8 @@ pub enum Field {
   Duration,
   /// Of the body that the client got.
   BytesSent,
+  /// What the client sent, for streams only.
+  BytesReceived,
   /// `yes`, or `no` if the answer broke off.
   Finished,
 }
@@ -101,7 +108,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 32] = [
+const PLAIN: [(&str, Field); 35] = [
   ("method", Field::Method),
   ("host", Field::Host),
   ("path", Field::Path),
@@ -114,10 +121,12 @@ const PLAIN: [(&str, Field); 32] = [
   ("server_ms", Field::ServerTime),
   ("duration_ms", Field::Duration),
   ("bytes_sent", Field::BytesSent),
+  ("bytes_received", Field::BytesReceived),
   ("finished", Field::Finished),
   ("query", Field::Query),
   ("scheme", Field::Scheme),
   ("version", Field::Version),
+  ("protocol", Field::Protocol),
   ("client", Field::Client),
   ("port", Field::Port),
   ("request_id", Field::RequestId),
@@ -126,6 +135,7 @@ const PLAIN: [(&str, Field); 32] = [
   ("server", Field::Server),
   ("tls.version", Field::TlsVersion),
   ("tls.host", Field::TlsHost),
+  ("tls.alpn", Field::TlsAlpn),
   ("tls.post_quantum", Field::TlsPostQuantum),
   ("tls.client_subject", Field::TlsClientSubject),
   ("tls.client_serial", Field::TlsClientSerial),
@@ -136,9 +146,9 @@ const PLAIN: [(&str, Field); 32] = [
   ("time.date", Field::Time(TimePart::Date)),
 ];
 
-const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, client, port, request_id, trace_id, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, finished, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
-tls.version, tls.host, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
+const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
+tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
 impl Field {
@@ -196,7 +206,40 @@ impl Field {
         | Self::ServerTime
         | Self::Duration
         | Self::BytesSent
+        | Self::BytesReceived
         | Self::Counter(_)
+    )
+  }
+
+  /// Whether a TCP connection or a UDP session can have it too, and not only a request. Tables,
+  /// splits and counters depend on their keys, which the config checks.
+  #[must_use]
+  pub fn is_for_streams(&self) -> bool {
+    matches!(
+      self,
+      Self::VirtualServer
+        | Self::Protocol
+        | Self::Client
+        | Self::Port
+        | Self::RequestId
+        | Self::PrivateLink
+        | Self::TlsVersion
+        | Self::TlsHost
+        | Self::TlsAlpn
+        | Self::TlsPostQuantum
+        | Self::TlsClientSubject
+        | Self::TlsClientSerial
+        | Self::Time(_)
+        | Self::Table(_)
+        | Self::Split(_)
+        | Self::Counter(_)
+        | Self::Status
+        | Self::Server
+        | Self::ServerTime
+        | Self::Duration
+        | Self::BytesSent
+        | Self::BytesReceived
+        | Self::Finished
     )
   }
 
@@ -206,7 +249,7 @@ impl Field {
   pub fn moment(&self) -> Moment {
     match self {
       Self::Status | Self::AnswerHeader(_) | Self::Server | Self::ServerTime => Moment::Answer,
-      Self::Duration | Self::BytesSent | Self::Finished => Moment::End,
+      Self::Duration | Self::BytesSent | Self::BytesReceived | Self::Finished => Moment::End,
       Self::Json(_) => Moment::Body,
       _ => Moment::Request,
     }

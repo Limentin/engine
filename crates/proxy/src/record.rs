@@ -13,13 +13,15 @@ use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
 use limentin_base::Name;
 use limentin_config::{Condition, Config, SECRETS};
-use limentin_expression::Found;
+use limentin_expression::{Facts, Found};
 use limentin_http::Body;
-use limentin_observe::{Fact, Kind, Logs, Requests, Span, mask_header, mask_query};
+use limentin_observe::{Connections, Fact, Kind, Logs, Requests, Span, mask_header, mask_query};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::facts::{End, Known};
+use crate::snapshot::Snapshot;
+use crate::talk::{Seen, Talk};
 
 /// Spans that may wait for the next message to the collector.
 const WAITING_SPANS: usize = 10_000;
@@ -37,6 +39,7 @@ pub struct Observer {
   requests: HashMap<Name, Arc<Requests>>,
   /// For requests that no virtual server took.
   others: Arc<Requests>,
+  connections: HashMap<Name, Arc<Connections>>,
 }
 
 impl Observer {
@@ -47,8 +50,14 @@ impl Observer {
       let known = before.and_then(|before| before.requests.get(name));
       (name.clone(), known.cloned().unwrap_or_default())
     };
+    let of_stream = |name: &Name| {
+      let known = before.and_then(|before| before.connections.get(name));
+      (name.clone(), known.cloned().unwrap_or_default())
+    };
     let servers = config.virtual_servers.iter();
+    let streams = config.streams.iter();
     Ok(Self {
+      connections: streams.map(|stream| of_stream(&stream.name)).collect(),
       logs: Logs::new(&config.access_logs, before.map(|before| &before.logs))?,
       spans: before
         .map(|before| Arc::clone(&before.spans))
@@ -69,6 +78,14 @@ impl Observer {
     let mut all: Vec<_> = servers.map(|(name, one)| (name.as_str(), &**one)).collect();
     all.sort_unstable_by_key(|(name, _)| *name);
     all.push(("", &self.others));
+    all
+  }
+
+  /// The numbers of each stream.
+  pub fn connections(&self) -> Vec<(&str, &Connections)> {
+    let streams = self.connections.iter();
+    let mut all: Vec<_> = streams.map(|(name, one)| (name.as_str(), &**one)).collect();
+    all.sort_unstable_by_key(|(name, _)| *name);
     all
   }
 }
@@ -144,15 +161,13 @@ impl Captures {
     self.count.load(Ordering::Relaxed) == 0
   }
 
-  fn show(&self, known: &Known) {
+  fn show(&self, facts: &impl Facts, picture: impl Fn(bool) -> Value) {
     let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
     for capture in &mut *all {
       let when = capture.when.as_ref();
-      if capture.left > 0 && when.is_none_or(|when| when.holds(known, &mut Found::default())) {
+      if capture.left > 0 && when.is_none_or(|when| when.holds(facts, &mut Found::default())) {
         capture.left -= 1;
-        let _ = capture
-          .sender
-          .send(picture(known, capture.bodies).to_string());
+        let _ = capture.sender.send(picture(capture.bodies).to_string());
       }
     }
     all.retain(|capture| capture.left > 0 && !capture.sender.is_closed());
@@ -213,6 +228,41 @@ fn picture(known: &Known, bodies: bool) -> Value {
   })
 }
 
+fn picture_of_talk(talk: &Talk) -> Value {
+  let host = talk.tls.as_ref().and_then(|tls| tls.host.as_deref());
+  let hello = talk.hello.as_ref();
+  json!({
+    "id": talk.id(),
+    "client": talk.between.client.to_string(),
+    "stream": talk.stream.as_str(),
+    "protocol": talk.protocol.name(),
+    "address": talk.between.local.to_string(),
+    "tls_host": host.or_else(|| hello?.host.as_deref()),
+    "status": talk.status.as_u16(),
+    "server": talk.server,
+    "bytes_received": talk.received,
+    "bytes_sent": talk.sent,
+    "finished": talk.finished,
+    "milliseconds": talk.started.elapsed().as_millis(),
+  })
+}
+
+/// The same for a connection or a session of a stream.
+pub fn talk_is_over(snapshot: &Snapshot, talk: &Talk) {
+  let observer = &snapshot.observer;
+  if let Some(numbers) = observer.connections.get(&talk.stream) {
+    let time = talk.started.elapsed();
+    numbers.add(talk.status, time, talk.received, talk.sent);
+  }
+  let seen = Seen { talk, snapshot };
+  if !observer.logs.is_empty() {
+    observer.logs.write(&seen, Some(&talk.stream));
+  }
+  if !observer.captures.is_empty() {
+    observer.captures.show(&seen, |_| picture_of_talk(talk));
+  }
+}
+
 /// Called once for each request, whatever became of it.
 pub fn request_is_over(known: &Known) {
   let observer = &known.snapshot.observer;
@@ -232,7 +282,8 @@ pub fn request_is_over(known: &Known) {
     observer.logs.write(known, name);
   }
   if !observer.captures.is_empty() {
-    observer.captures.show(known);
+    let picture = |bodies| picture(known, bodies);
+    observer.captures.show(known, picture);
   }
   if known.snapshot.config.traces.is_some() {
     let (context, parent) = known.trace();

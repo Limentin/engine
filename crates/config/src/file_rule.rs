@@ -25,6 +25,7 @@ pub struct Rule {
   pub redirect: Option<TextOr<Redirect>>,
   pub answer: Option<Answer>,
   pub fetch: Option<Fetch>,
+  pub refuse: bool,
   pub last: bool,
 }
 
