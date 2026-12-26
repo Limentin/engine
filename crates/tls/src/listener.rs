@@ -6,16 +6,19 @@ use std::time::SystemTime;
 
 use limentin_base::Name;
 use limentin_config::{self as config, ClientCertificates, Config, Http3, TlsVersion};
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::crypto::aws_lc_rs::{Ticketer, default_provider};
-use rustls::pki_types::CertificateRevocationListDer;
 use rustls::pki_types::pem::PemObject;
-use rustls::server::danger::ClientCertVerifier;
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{
   ClientHello, ProducesTickets, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
   WebPkiClientVerifier,
 };
 use rustls::sign::CertifiedKey;
-use rustls::{RootCertStore, ServerConfig, SignatureScheme};
+use rustls::{
+  DigitallySignedStruct, DistinguishedName, Error, RootCertStore, ServerConfig, SignatureScheme,
+};
 
 use crate::backend::{BackendTls, in_bytes};
 use crate::certificate::{Certificate, CertificateStatus, read_chain};
@@ -291,7 +294,59 @@ fn verifier(clients: &ClientCertificates) -> Result<Arc<dyn ClientCertVerifier>,
   if !clients.required {
     builder = builder.allow_unauthenticated();
   }
-  builder.build().map_err(|error| error.to_string())
+  let checks = builder.build().map_err(|error| error.to_string())?;
+  if clients.verify {
+    Ok(checks)
+  } else {
+    Ok(Arc::new(AnyClient(checks)))
+  }
+}
+
+/// For `verify = false`: whoever gets the request has to look at the certificate. That its client
+/// has the key for it is still certain.
+#[derive(Debug)]
+struct AnyClient(Arc<dyn ClientCertVerifier>);
+
+impl ClientCertVerifier for AnyClient {
+  fn client_auth_mandatory(&self) -> bool {
+    self.0.client_auth_mandatory()
+  }
+
+  /// None: a client that has another certificate shows it too.
+  fn root_hint_subjects(&self) -> &[DistinguishedName] {
+    &[]
+  }
+
+  fn verify_client_cert(
+    &self,
+    _: &CertificateDer<'_>,
+    _: &[CertificateDer<'_>],
+    _: UnixTime,
+  ) -> Result<ClientCertVerified, Error> {
+    Ok(ClientCertVerified::assertion())
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    certificate: &CertificateDer<'_>,
+    signed: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    self.0.verify_tls12_signature(message, certificate, signed)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    certificate: &CertificateDer<'_>,
+    signed: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    self.0.verify_tls13_signature(message, certificate, signed)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.0.supported_verify_schemes()
+  }
 }
 
 /// Chooses by the host that the client asks for, and by what the client can check.
@@ -299,14 +354,16 @@ fn verifier(clients: &ClientCertificates) -> Result<Arc<dyn ClientCertVerifier>,
 struct Chooser(Vec<Arc<Certificate>>);
 
 impl Chooser {
-  /// Those for this host, or else those for the host of the first one.
+  /// Those that fit this host best, or else those for the host of the first one.
   fn candidates(&self, host: Option<&str>) -> impl Iterator<Item = &Arc<Certificate>> {
     let host = host.map(str::to_ascii_lowercase);
-    let known = |host: &String| self.0.iter().any(|one| one.covers(host));
-    let host = host.filter(known);
+    let best = host.and_then(|host| {
+      let best = self.0.iter().filter_map(|one| one.fits(&host)).max()?;
+      Some((host, best))
+    });
     let first = self.0.first();
-    self.0.iter().filter(move |one| match &host {
-      Some(host) => one.covers(host),
+    self.0.iter().filter(move |one| match &best {
+      Some((host, best)) => one.fits(host) == Some(*best),
       None => first.is_some_and(|first| one.has_hosts_of(first)),
     })
   }
@@ -374,6 +431,7 @@ pub mod testing {
         key: file("key", key.serialize_pem()),
         ocsp: None,
         automatic: Vec::new(),
+        serve: Vec::new(),
       }
     }
   }
@@ -419,6 +477,8 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
+  use limentin_config::HostPattern;
+
   use super::testing::{Files, config, only};
   use super::*;
 
@@ -439,6 +499,31 @@ mod tests {
         .collect();
       assert_eq!(names, [name], "{host:?}");
     }
+  }
+
+  #[test]
+  fn the_config_can_say_who_gets_a_certificate() {
+    let files = Files::pair("serve");
+    let choose = |host: Option<&str>, serve: [&str; 2]| {
+      let mut config = config(&files, "");
+      for (certificate, serve) in config.certificates.iter_mut().zip(serve) {
+        certificate.serve = match serve {
+          "*" => vec![None],
+          below if below.starts_with('.') => vec![Some(HostPattern::Below(below.to_owned()))],
+          exact => vec![Some(HostPattern::Exact(exact.to_owned()))],
+        };
+      }
+      let all = Tls::load(&config, None).expect("listeners");
+      let chosen = only(&all).certificates(host);
+      let names = chosen.iter().map(|one| one.status(SystemTime::now()).name);
+      names.collect::<Vec<_>>()
+    };
+    assert_eq!(choose(Some("x.y.test"), ["*", ".test"]), ["b"]);
+    assert_eq!(choose(Some("x.y.test"), [".y.test", ".test"]), ["a"]);
+    assert_eq!(choose(Some("x.y.test"), [".y.test", "x.y.test"]), ["b"]);
+    // What it says itself doesn't count any more.
+    assert_eq!(choose(Some("a.com"), ["x.test", "*"]), ["b"]);
+    assert_eq!(choose(None, ["x.test", "*"]), ["a"]);
   }
 
   #[test]

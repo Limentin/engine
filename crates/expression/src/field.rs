@@ -57,6 +57,8 @@ pub enum Field {
   Table(Name),
   /// Which part of a split this request belongs to.
   Split(Name),
+  /// A number that stays the same for one request, from 0 to 4294967295.
+  Random,
   /// How often something happened, counted by the config's `[[counters]]`.
   Counter(Name),
   /// A value of the body, for requests with JSON.
@@ -125,7 +127,8 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 47] = [
+const PLAIN: [(&str, Field); 48] = [
+  ("random", Field::Random),
   ("method", Field::Method),
   ("host", Field::Host),
   ("path", Field::Path),
@@ -175,7 +178,7 @@ const PLAIN: [(&str, Field); 47] = [
   ("time.date", Field::Time(TimePart::Date)),
 ];
 
-const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, \
+const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
 visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
@@ -246,6 +249,7 @@ impl Field {
         | Self::CallClientTime
         | Self::CallServerTime
         | Self::Counter(_)
+        | Self::Random
     )
   }
 
@@ -260,6 +264,7 @@ impl Field {
         | Self::Client
         | Self::Port
         | Self::RequestId
+        | Self::Random
         | Self::PrivateLink
         | Self::TlsVersion
         | Self::TlsHost

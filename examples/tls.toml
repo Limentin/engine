@@ -6,6 +6,7 @@ name = "shop"
 certificate = "/etc/limentin/shop.pem"
 key = "/etc/limentin/shop.key"
 # ocsp = "/etc/limentin/shop.ocsp"
+# serve = ["shop.example.com"]     # who gets it, whatever hosts it names. "*" is everybody
 
 # A certificate that the gateway gets and renews by itself. Until the first one is there, clients
 # see one that nobody trusts.
@@ -59,6 +60,7 @@ health = { grpc = "shop.Orders" }  # asks grpc.health.v1.Health
 
 [pools.tls]
 name = "orders.internal"           # what the certificate of the servers has to say
+# names = ["orders.internal", "spiffe://example.com/orders"]   # or one of these
 authorities = "/etc/limentin/internal.pem"
 # certificate = "/etc/limentin/gateway.pem"   # shown to the servers
 # key = "/etc/limentin/gateway.key"

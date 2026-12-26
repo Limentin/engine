@@ -26,6 +26,12 @@ name = "design"
 by = "${visitor}"
 parts = [{ value = "new", percent = 10 }, { value = "old", percent = 90 }]
 
+# Shares by weight instead, here anew for each request.
+[[splits]]
+name = "release"
+by = "${random}"
+parts = [{ value = "next", weight = 1 }, { value = "now", weight = 30 }]
+
 [[counters]]
 name = "wrong-passwords"
 by = "${client}"
@@ -73,6 +79,11 @@ rules = [
 routes = [
   { path = "/", pool = "shop", rules = [
     { when = "split.design == 'new'", headers = { set = { X-Design = "new" } } },
+  ] },
+  # Only this path, and nothing below it.
+  { path = "/status", exact = true, pool = "shop", rules = [
+    # A server has 200 ms to begin its answer. With all other tries it takes at most one second.
+    { timeouts = { try_ms = 200, answer_ms = 1000 } },
   ] },
   # One percent of the orders also goes to the new version. Nobody waits for its answer.
   { path = "/orders", pool = "shop", rules = [

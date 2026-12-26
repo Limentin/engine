@@ -58,14 +58,21 @@ fn closeness(hosts: &[HostPattern], host: &str) -> Option<usize> {
   hosts.iter().filter_map(of_pattern).max()
 }
 
-/// The route with the longest path. `/api` covers `/api` and `/api/x`, not `/apix`.
+/// The route for exactly this path, or else the one with the longest path. `/api` covers `/api` and
+/// `/api/x`, not `/apix`.
 #[must_use]
 pub fn select_route<'a>(server: &'a VirtualServer, path: &str) -> Option<&'a Route> {
   server
     .routes
     .iter()
-    .filter(|route| below(&route.path, path).is_some())
-    .max_by_key(|route| route.path.len())
+    .filter(|route| {
+      if route.exact {
+        route.path == path
+      } else {
+        below(&route.path, path).is_some()
+      }
+    })
+    .max_by_key(|route| (route.exact, route.path.len()))
 }
 
 /// What is left of `path` below `prefix`: empty, or something that starts with a slash.
@@ -162,6 +169,32 @@ mod tests {
     assert_eq!(path("/api/v2/x"), Some("/api/v2"));
     assert_eq!(path("/apix"), None);
     assert_eq!(path("/"), None);
+  }
+
+  #[test]
+  fn an_exact_path_wins_and_covers_nothing_else() {
+    let text = r#"
+      [[virtual_servers]]
+      name = "v"
+      listen = "127.0.0.1:80"
+      routes = [
+        { path = "/a", pool = "p" },
+        { path = "/a", pool = "p", exact = true },
+        { path = "/a/", pool = "p", exact = true },
+        { path = "/b", pool = "p", exact = true },
+      ]
+      [[pools]]
+      name = "p"
+      servers = ["127.0.0.1:1"]
+    "#;
+    let config = Config::parse(text).expect("a config");
+    let server = &config.virtual_servers[0];
+    let select = |path| select_route(server, path).map(|route| (route.path.as_str(), route.exact));
+    assert_eq!(select("/a"), Some(("/a", true)));
+    assert_eq!(select("/a/"), Some(("/a/", true)));
+    assert_eq!(select("/a/x"), Some(("/a", false)));
+    assert_eq!(select("/b"), Some(("/b", true)));
+    assert_eq!(select("/b/x"), None);
   }
 
   #[test]

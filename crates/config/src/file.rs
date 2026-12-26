@@ -222,6 +222,9 @@ pub struct Certificate {
   pub ocsp: Option<String>,
   #[serde(default)]
   pub hosts: Vec<String>,
+  /// Who gets it, whatever it says itself.
+  #[serde(default)]
+  pub serve: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +260,8 @@ pub struct ClientCertificates {
   pub authorities: String,
   #[serde(default = "yes")]
   pub required: bool,
+  #[serde(default = "yes")]
+  pub verify: bool,
   pub revoked: Option<String>,
   #[serde(default)]
   pub post_quantum_certificates: bool,
@@ -266,6 +271,8 @@ pub struct ClientCertificates {
 #[serde(deny_unknown_fields)]
 pub struct Route {
   pub path: String,
+  #[serde(default)]
+  pub exact: bool,
   pub pool: Option<String>,
   #[serde(default)]
   pub policies: Vec<String>,
@@ -479,6 +486,8 @@ pub struct Server {
 #[serde(deny_unknown_fields)]
 pub struct PoolTls {
   pub name: Option<String>,
+  #[serde(default)]
+  pub names: Vec<String>,
   pub authorities: Option<String>,
   #[serde(default = "yes")]
   pub verify: bool,
@@ -552,6 +561,8 @@ pub struct Retry {
   pub within_seconds: u32,
   pub percent: u32,
   pub statuses: Vec<u16>,
+  pub again: bool,
+  pub pause_ms: u32,
 }
 
 impl Default for Retry {
@@ -561,6 +572,8 @@ impl Default for Retry {
       within_seconds: 5,
       percent: 20,
       statuses: Vec::new(),
+      again: false,
+      pause_ms: 0,
     }
   }
 }

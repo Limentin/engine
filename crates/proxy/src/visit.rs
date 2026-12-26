@@ -49,6 +49,8 @@ pub struct Visit<'a> {
   /// Instead of the pool of the route.
   pub pool: Option<&'a Name>,
   pub is_rewritten: bool,
+  /// Until when an answer has to begin.
+  pub answer_until: Option<tokio::time::Instant>,
   copies: Vec<&'a Name>,
   /// What to do with the answer, and what the condition had found.
   for_answer: Vec<(&'a Action, Found)>,
@@ -87,6 +89,7 @@ impl<'a> Visit<'a> {
       way,
       pool: None,
       is_rewritten: false,
+      answer_until: None,
       copies: Vec::new(),
       for_answer: Vec::new(),
       guards: Vec::new(),
@@ -211,6 +214,11 @@ impl<'a> Visit<'a> {
         self.is_rewritten = true;
       }
       Action::Pool(pool) => self.pool = Some(pool),
+      Action::Timeouts(timeouts) => {
+        let until = |time| tokio::time::Instant::from_std(self.known.started).checked_add(time);
+        self.answer_until = timeouts.answer.and_then(until);
+        self.way.one_try = timeouts.one_try;
+      }
       Action::CopyTo(copy) => {
         if happens(copy.share) {
           self.copies.push(&copy.pool);
@@ -377,6 +385,7 @@ impl<'a> Visit<'a> {
     parts.headers.extend(headers);
     let way = Way {
       only: None,
+      one_try: None,
       websocket: false,
       ..self.way
     };

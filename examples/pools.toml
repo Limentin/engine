@@ -46,7 +46,9 @@ pause_seconds = 10
 [pools.retry]
 attempts = 3
 within_seconds = 5
-statuses = [503]
+statuses = [503]                     # with 504, also a server that stays silent for too long
+# again = true                       # asks the same server again when there is no other one
+# pause_ms = 100                     # before each other try
 
 # Keeps a client on its server.
 [pools.sticky]

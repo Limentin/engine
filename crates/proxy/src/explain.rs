@@ -385,6 +385,15 @@ impl Story {
       Action::AnswerHeader(one) => change(one, "answer"),
       Action::Rewrite(to) => format!("rewrite the path to {}", to.text()),
       Action::Pool(pool) => format!("choose pool {pool}"),
+      Action::Timeouts(timeouts) => {
+        let limit = |what: &str, time: Option<std::time::Duration>| {
+          time.map(|time| format!("{} ms {what}", time.as_millis()))
+        };
+        let answer = limit("for the answer", timeouts.answer);
+        let one_try = limit("for each server", timeouts.one_try);
+        let all: Vec<String> = answer.into_iter().chain(one_try).collect();
+        format!("wait at most {}", all.join(" and "))
+      }
       Action::CopyTo(copy) => {
         let percent = f64::from(copy.share.0) / 100.0;
         format!("send a copy to pool {} ({percent} %)", copy.pool)

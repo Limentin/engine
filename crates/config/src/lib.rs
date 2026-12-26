@@ -29,7 +29,7 @@ pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
 pub use rule::{
   Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
   Fault, Fetch, HeaderChange, Limiter, Password, Rate, Rule, Share, Split, Table, TableKind,
-  read_range,
+  Timeouts, read_range,
 };
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 pub use webrtc::{Relay, WebRtc};
@@ -196,6 +196,9 @@ pub struct Certificate {
   /// Hosts for which the gateway gets the certificate by itself. Empty: somebody else writes the
   /// files.
   pub automatic: Vec<String>,
+  /// Clients that ask for one of these hosts get it, whatever hosts it names itself. `None` in the
+  /// list is everybody whom no other certificate serves.
+  pub serve: Vec<Option<HostPattern>>,
 }
 
 /// An authority that gives out certificates automatically (RFC 8555), such as Let's Encrypt.
@@ -247,6 +250,8 @@ pub struct ClientCertificates {
   pub authorities: PathBuf,
   /// Without it, a client may also have none.
   pub required: bool,
+  /// Without it, any certificate will do, and whoever gets the request has to check it.
+  pub verify: bool,
   /// Lists of certificates that no longer count, in PEM.
   pub revoked: Option<PathBuf>,
   pub post_quantum_certificates: bool,
@@ -265,6 +270,8 @@ pub enum HostPattern {
 pub struct Route {
   /// Starts with a slash and doesn't end with one, except `/` itself.
   pub path: String,
+  /// Only this path, and nothing below it. Such a path may end with a slash.
+  pub exact: bool,
   /// Without it, its rules always give the answer.
   pub pool: Option<Name>,
   pub rules: Vec<Rule>,
@@ -363,6 +370,9 @@ pub struct PoolTls {
   pub name: Option<String>,
   /// Who signs them, in PEM. Without it, those that the system trusts.
   pub authorities: Option<PathBuf>,
+  /// Other names that are just as good, instead of `name`. With `spiffe://…` and the like, they are
+  /// addresses in the certificate.
+  pub names: Vec<String>,
   /// Without it, anybody between the gateway and the server can pretend to be the server.
   pub verify: bool,
   /// Our own certificate and its key, for servers that ask who we are.
@@ -490,9 +500,14 @@ pub struct Retry {
   pub attempts: u32,
   /// No new try after this time.
   pub within: Duration,
+  /// When every server had its try, the first ones get another one.
+  pub again: bool,
+  /// Before the second try. Each time after that it is twice as long, up to ten seconds.
+  pub pause: Duration,
   /// Second tries for each 100 requests. 100 of them are always saved up at first.
   pub percent: u32,
-  /// Answers that count as a failure of the server, for requests that may be repeated.
+  /// Answers that count as a failure of the server, for requests that may be repeated. With 504, a
+  /// server that stays silent for too long is one too.
   pub statuses: Vec<StatusCode>,
 }
 

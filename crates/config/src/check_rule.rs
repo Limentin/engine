@@ -10,7 +10,7 @@ use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::file::TextOr;
 use crate::{
   Action, Answer, AnswerBody, Ask, CookieChange, Copy, Counter, Fault, Fetch, HeaderChange,
-  Limiter, Password, Rate, Rule, Share, Split, Table, TableKind, file_rule as file,
+  Limiter, Password, Rate, Rule, Share, Split, Table, TableKind, Timeouts, file_rule as file,
 };
 
 /// These belong to one connection or to the length of a body, and a rule would only break them.
@@ -192,6 +192,16 @@ impl Names {
     }
     if let Some(pool) = &rule.pool {
       actions.push(Action::Pool(known(place, "pool", pool, &self.pools)?));
+    }
+    if let Some(timeouts) = rule.timeouts {
+      let time = |time: Option<u32>| time.map(|time| Duration::from_millis(u64::from(time)));
+      let (answer, one_try) = (time(timeouts.answer_ms), time(timeouts.try_ms));
+      if answer.or(one_try).is_none() || answer.min(one_try) == Some(Duration::ZERO) {
+        return wrong(format!(
+          "{place}: timeouts need answer_ms or try_ms, above 0"
+        ));
+      }
+      actions.push(Action::Timeouts(Timeouts { answer, one_try }));
     }
     if let Some(copy) = rule.copy_to {
       let (pool, percent) = match copy {
@@ -380,6 +390,7 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     Action::Limit(_)
     | Action::Password(_)
     | Action::Pool(_)
+    | Action::Timeouts(_)
     | Action::CopyTo(_)
     | Action::Refuse
     | Action::Fault(_) => (Moment::Request, None),
@@ -528,10 +539,24 @@ pub fn check_split(split: file::Split) -> Result<Split> {
   let name = check_name("split", &split.name)?;
   let what = format!("split {name}");
   let mut parts = Vec::new();
+  let by_weight = split.parts.iter().any(|part| part.weight.is_some());
   for part in split.parts {
-    parts.push((part.value, share(&what, part.percent)?));
+    let size = match (part.percent, part.weight) {
+      (Some(percent), None) if !by_weight => share(&what, percent)?.0,
+      (None, Some(weight)) => weight,
+      _ => {
+        return wrong(format!(
+          "{what}: every part has a percent, or every part has a weight"
+        ));
+      }
+    };
+    parts.push((part.value, size));
   }
-  if parts.iter().map(|(_, share)| share.0).sum::<u32>() != Share::ALL.0 {
+  let sum: u64 = parts.iter().map(|(_, size)| u64::from(*size)).sum();
+  if by_weight && sum == 0 {
+    return wrong(format!("{what}: one part needs a weight above 0"));
+  }
+  if !by_weight && sum != u64::from(Share::ALL.0) {
     return wrong(format!("{what}: the parts must be 100 percent together"));
   }
   Ok(Split {

@@ -99,6 +99,77 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn a_lonely_server_is_asked_again_when_the_config_says_so() {
+    let (bad, mut got) = backend("503 Busy", "busy", Duration::ZERO).await;
+    for (again, count) in [("false", 1), ("true", 4)] {
+      let pool = format!(
+        "servers = [\"{bad}\"]\n\
+         retry = {{ attempts = 4, statuses = [503], again = {again}, pause_ms = 20 }}"
+      );
+      let (_gateway, address) = gateway("", &pool, "").await;
+      let start = std::time::Instant::now();
+      assert_eq!(status(&talk(address, GET).await), "503");
+      let asked = std::iter::from_fn(|| got.try_recv().ok()).count();
+      assert_eq!(asked, count);
+      // 20, 40 and 80 ms, or at least three quarters of it.
+      let pauses = start.elapsed() >= Duration::from_millis(105);
+      assert_eq!(pauses, count > 1, "{:?}", start.elapsed());
+    }
+  }
+
+  #[tokio::test]
+  async fn answers_have_to_begin_in_time() {
+    let (slow, mut got) = backend("200 OK", "ok", Duration::from_millis(300)).await;
+    let ask = async |timeouts: &str, retry: &str| {
+      let pool = format!("servers = [\"{slow}\"]\nretry = {{ again = true {retry} }}");
+      let server = format!("rules = [{{ timeouts = {{ {timeouts} }} }}]");
+      let (_gateway, address) = gateway(&server, &pool, "").await;
+      status(&talk(address, GET).await).to_owned()
+    };
+    assert_eq!(ask("answer_ms = 3000, try_ms = 2000", "").await, "200");
+    assert_eq!(ask("answer_ms = 100", "").await, "504");
+    while got.try_recv().is_ok() {}
+    assert_eq!(ask("try_ms = 100", "").await, "504");
+    sleep(Duration::from_millis(300)).await;
+    let asked = std::iter::from_fn(|| got.try_recv().ok()).count();
+    assert_eq!(asked, 1, "silence isn't among the reasons to try again");
+    let retry = ", attempts = 3, statuses = [504]";
+    assert_eq!(ask("try_ms = 100", retry).await, "504");
+    let asked = std::iter::from_fn(|| got.try_recv().ok()).count();
+    assert_eq!(asked, 3);
+    // Altogether it may not take longer than this.
+    let start = std::time::Instant::now();
+    assert_eq!(ask("try_ms = 100, answer_ms = 150", retry).await, "504");
+    assert!(start.elapsed() < Duration::from_millis(280));
+  }
+
+  #[tokio::test]
+  async fn a_random_split_follows_its_weights_and_stays_the_same_for_one_request() {
+    let (one, mut one_got) = backend("200 OK", "one", Duration::ZERO).await;
+    let (two, mut two_got) = backend("200 OK", "two", Duration::ZERO).await;
+    let rest = format!(
+      "[[splits]]\nname = \"s\"\nby = \"${{random}}\"\n\
+       parts = [{{ value = \"1\", weight = 3 }}, {{ value = \"2\", weight = 1 }}, \
+       {{ value = \"3\", weight = 0 }}]\n\
+       [[pools]]\nname = \"two\"\nservers = [\"{two}\"]"
+    );
+    let server = "rules = [
+      { when = \"split.s == '1'\", pool = 'p' },
+      { when = \"split.s == '2'\", pool = 'two' },
+      { when = \"split.s not in ['1', '2']\", answer = { status = 500 } },
+    ]";
+    let (_gateway, address) = gateway(server, &format!("servers = [\"{one}\"]"), &rest).await;
+    for _ in 0..400 {
+      assert_eq!(status(&talk(address, GET).await), "200");
+    }
+    let count =
+      |got: &mut UnboundedReceiver<String>| std::iter::from_fn(|| got.try_recv().ok()).count();
+    let (one, two) = (count(&mut one_got), count(&mut two_got));
+    assert_eq!(one + two, 400);
+    assert!((60..140).contains(&two), "{two}");
+  }
+
+  #[tokio::test]
   async fn only_what_may_be_repeated_is_sent_again() {
     let (bad, mut bad_got) = backend("503 Busy", "busy", Duration::ZERO).await;
     let (good, mut good_got) = backend("200 OK", "ok", Duration::ZERO).await;

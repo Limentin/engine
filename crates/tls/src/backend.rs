@@ -2,11 +2,15 @@ use std::sync::Arc;
 
 use limentin_config::{PoolTls, StartTls};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::verify_server_cert_signed_by_trust_anchor;
 use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
+use rustls::server::ParsedCertificate;
+use rustls::{
+  CertificateError, ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
+};
 
-use crate::certificate::{read_chain, read_key};
+use crate::certificate::{has_one_of, read_chain, read_key};
 use crate::counts::Counts;
 use crate::listener::{Stamp, stamp};
 use crate::{believing_only_post_quantum, provider, versions, wrong};
@@ -33,7 +37,16 @@ impl BackendTls {
     let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
       .with_protocol_versions(versions(tls.min_version))
       .map_err(|error| error.to_string())?;
-    let builder = if tls.verify {
+    let builder = if !tls.names.is_empty() {
+      let one_of = OneOfNames {
+        authorities: authorities(tls)?,
+        names: tls.names.clone(),
+        checks: AnyCertificate(provider),
+      };
+      builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(one_of))
+    } else if tls.verify {
       builder.with_root_certificates(authorities(tls)?)
     } else {
       builder
@@ -140,6 +153,58 @@ fn authorities(tls: &PoolTls) -> Result<RootCertStore, String> {
   Ok(store)
 }
 
+/// For `names`: a trusted authority signed the certificate, and one of these names is in it.
+#[derive(Debug)]
+struct OneOfNames {
+  authorities: RootCertStore,
+  names: Vec<String>,
+  checks: AnyCertificate,
+}
+
+impl ServerCertVerifier for OneOfNames {
+  fn verify_server_cert(
+    &self,
+    certificate: &CertificateDer<'_>,
+    others: &[CertificateDer<'_>],
+    _: &ServerName<'_>,
+    _: &[u8],
+    now: UnixTime,
+  ) -> Result<ServerCertVerified, Error> {
+    let parsed = ParsedCertificate::try_from(certificate)?;
+    let algorithms = self.checks.0.signature_verification_algorithms.all;
+    verify_server_cert_signed_by_trust_anchor(&parsed, &self.authorities, others, now, algorithms)?;
+    if has_one_of(certificate, &self.names) {
+      Ok(ServerCertVerified::assertion())
+    } else {
+      Err(CertificateError::NotValidForName.into())
+    }
+  }
+
+  fn verify_tls12_signature(
+    &self,
+    message: &[u8],
+    certificate: &CertificateDer<'_>,
+    signed: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    let checks = &self.checks;
+    checks.verify_tls12_signature(message, certificate, signed)
+  }
+
+  fn verify_tls13_signature(
+    &self,
+    message: &[u8],
+    certificate: &CertificateDer<'_>,
+    signed: &DigitallySignedStruct,
+  ) -> Result<HandshakeSignatureValid, Error> {
+    let checks = &self.checks;
+    checks.verify_tls13_signature(message, certificate, signed)
+  }
+
+  fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+    self.checks.supported_verify_schemes()
+  }
+}
+
 /// For `verify = false`: the traffic is encrypted, but nobody knows for whom.
 #[derive(Debug)]
 struct AnyCertificate(Arc<CryptoProvider>);
@@ -193,6 +258,7 @@ mod tests {
   fn tls(files: &Files, post_quantum: PostQuantum) -> PoolTls {
     PoolTls {
       name: Some("a.com".to_owned()),
+      names: Vec::new(),
       authorities: Some(files.0.join("a.pem")),
       verify: true,
       client: None,
@@ -273,5 +339,47 @@ mod tests {
       ..name
     };
     assert!(shake_hands("", &anybody, &files).is_ok());
+  }
+
+  #[test]
+  fn other_names_are_as_good_but_not_other_authorities() {
+    let files = Files::pair("names");
+    let believes = |names: &[&str], authority: &str| {
+      let tls = PoolTls {
+        name: Some("sent.com".to_owned()),
+        names: names.iter().map(|&name| name.to_owned()).collect(),
+        authorities: Some(files.0.join(authority)),
+        ..tls(&files, PostQuantum::Preferred)
+      };
+      shake_hands("", &tls, &files).is_ok()
+    };
+    assert!(believes(&["other.com", "a.com"], "a.pem"));
+    assert!(!believes(&["other.com", "sent.com"], "a.pem"));
+    assert!(!believes(&["a.com"], "b.pem"));
+    files.certificate("a", &["a.com", "spiffe://cluster/shop"]);
+    // `rcgen` writes every name as a host, unless it is told otherwise.
+    assert!(believes(&["*.com"], "a.pem"));
+    assert!(!believes(&["spiffe://cluster/other"], "a.pem"));
+  }
+
+  #[test]
+  fn clients_have_to_show_the_right_certificate_unless_somebody_else_checks_it() {
+    let files = Files::pair("clients");
+    let shake = |with: Option<&str>, more: &str| {
+      let file = |name: &str, end: &str| files.0.join(format!("{name}.{end}"));
+      let tls = PoolTls {
+        client: with.map(|name| (file(name, "pem"), file(name, "key"))),
+        ..tls(&files, PostQuantum::Preferred)
+      };
+      let folder = files.0.display();
+      let clients = format!(
+        ", client_certificates = {{ authorities = \"{folder}/a.pem\", required = false {more} }}"
+      );
+      shake_hands(&clients, &tls, &files).is_ok()
+    };
+    assert!(shake(Some("a"), ""));
+    assert!(shake(None, ""));
+    assert!(!shake(Some("b"), ""));
+    assert!(shake(Some("b"), ", verify = false"));
   }
 }

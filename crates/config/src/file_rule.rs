@@ -26,6 +26,7 @@ pub struct Rule {
   pub answer: Option<Answer>,
   pub fetch: Option<Fetch>,
   pub refuse: bool,
+  pub timeouts: Option<Timeouts>,
   pub last: bool,
 }
 
@@ -35,6 +36,13 @@ pub struct Headers {
   pub remove: Vec<String>,
   pub set: BTreeMap<String, String>,
   pub add: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+  pub answer_ms: Option<u32>,
+  pub try_ms: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -144,7 +152,9 @@ pub struct Split {
 #[serde(deny_unknown_fields)]
 pub struct Part {
   pub value: String,
-  pub percent: f64,
+  pub percent: Option<f64>,
+  /// Instead of percent: how much compared with the others.
+  pub weight: Option<u32>,
 }
 
 #[derive(Deserialize)]

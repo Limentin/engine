@@ -268,6 +268,7 @@ impl<'a> Trip<'a> {
       local: known.ends.local,
       idle: snapshot.config.limits.idle_timeout,
       only: None,
+      one_try: None,
       websocket: self.websocket.is_some() || self.session.is_some(),
       trace: traces.map(|_| known.trace().0),
     };
@@ -410,10 +411,11 @@ impl<'a> Trip<'a> {
     let exchange = exchange.ok_or_else(nothing)?;
     let unavailable = &self.server.unavailable;
     let run = exchange.run(Failure::new(unavailable.status, unavailable.text.clone()));
-    let (response, taken) = match self.deadline {
+    let end = self.deadline.into_iter().chain(visit.answer_until).min();
+    let (response, taken) = match end {
       None => run.await?,
       Some(end) => timeout_at(end, run).await.map_err(|_| {
-        let text = "the call took longer than the client wants to wait";
+        let text = "the answer took longer than it may";
         Failure::new(StatusCode::GATEWAY_TIMEOUT, text)
       })??,
     };

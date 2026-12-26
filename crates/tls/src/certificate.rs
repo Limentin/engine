@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use limentin_config as config;
+use limentin_config::{self as config, HostPattern};
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -26,6 +26,8 @@ pub struct Certificate {
   name: String,
   /// Lowercase. `*.example.com` is kept as `.example.com`.
   hosts: Vec<String>,
+  /// Instead of `hosts`, if the config says so.
+  serve: Vec<Option<HostPattern>>,
   issuer: String,
   kind: KeyKind,
   post_quantum: bool,
@@ -72,7 +74,8 @@ impl Identity {
 
 impl Certificate {
   /// # Errors
-  /// When a file is missing, the key belongs to another certificate, or it names no host.
+  /// When a file is missing, the key belongs to another certificate, or it names no host and the
+  /// config doesn't say for whom it is.
   pub fn load(config: &config::Certificate) -> Result<Self, String> {
     let chain = read_chain(&config.chain)?;
     let key = read_key(&config.key)?;
@@ -95,8 +98,9 @@ impl Certificate {
     let kind = KeyKind::of(&parsed.tbs_certificate.subject_pki.algorithm);
     let signed = KeyKind::of(&parsed.signature_algorithm);
     let hosts = hosts(&parsed);
-    if hosts.is_empty() {
-      return Err(wrong(&config.chain, &"the certificate names no host"));
+    if hosts.is_empty() && config.serve.is_empty() {
+      let text = "the certificate names no host, and serve doesn't say who gets it";
+      return Err(wrong(&config.chain, &text));
     }
     let time = |seconds: i64| {
       SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
@@ -108,6 +112,7 @@ impl Certificate {
     );
     Ok(Self {
       name: config.name.to_string(),
+      serve: config.serve.clone(),
       hosts,
       issuer: if parsed.issuer() == parsed.subject() {
         ITSELF.to_owned()
@@ -125,6 +130,23 @@ impl Certificate {
   /// Whether a client that asks for `host` (lowercase) accepts it.
   #[must_use]
   pub fn covers(&self, host: &str) -> bool {
+    self.fits(host).is_some()
+  }
+
+  /// How closely it fits `host`: the higher the better.
+  pub(crate) fn fits(&self, host: &str) -> Option<usize> {
+    if self.serve.is_empty() {
+      return self.names(host).then_some(usize::MAX);
+    }
+    let fits = |pattern: &Option<HostPattern>| match pattern {
+      None => Some(0),
+      Some(HostPattern::Exact(name)) => (name == host).then_some(usize::MAX),
+      Some(HostPattern::Below(end)) => host.ends_with(end).then_some(end.len()),
+    };
+    self.serve.iter().filter_map(fits).max()
+  }
+
+  fn names(&self, host: &str) -> bool {
     // An address in a certificate is written without the brackets of a URL.
     let host = host.trim_start_matches('[').trim_end_matches(']');
     // A `*` stands for one label.
@@ -142,7 +164,10 @@ impl Certificate {
 
   /// Whether the two are for the same hosts, or for some of them.
   pub(crate) fn has_hosts_of(&self, other: &Self) -> bool {
-    self.hosts.iter().any(|host| other.hosts.contains(host))
+    if self.serve.is_empty() && other.serve.is_empty() {
+      return self.hosts.iter().any(|host| other.hosts.contains(host));
+    }
+    self.serve == other.serve
   }
 
   /// Whether nobody needs to ask for a new one: it is real, names exactly these hosts and has more
@@ -249,6 +274,32 @@ pub fn read_chain(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
 
 pub fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
   PrivateKeyDer::from_pem_slice(&read(path)?).map_err(|error| wrong(path, &error))
+}
+
+/// Whether one of the names is in a certificate in DER. A name with a star is the same name in the
+/// certificate, or one that it stands for.
+pub fn has_one_of(certificate: &[u8], names: &[String]) -> bool {
+  let Ok((_, parsed)) = X509Certificate::from_der(certificate) else {
+    return false;
+  };
+  let Ok(Some(inside)) = parsed.subject_alternative_name() else {
+    return false;
+  };
+  let is_one = |host: &str, wanted: &str| {
+    let (host, wanted) = (host.to_ascii_lowercase(), wanted.to_ascii_lowercase());
+    let covers = |pattern: &str, name: &str| {
+      let rest = name.split_once('.').map(|(_, rest)| rest);
+      pattern
+        .strip_prefix("*.")
+        .is_some_and(|below| rest == Some(below))
+    };
+    host == wanted || covers(&host, &wanted) || covers(&wanted, &host)
+  };
+  inside.value.general_names.iter().any(|name| match name {
+    GeneralName::DNSName(host) => names.iter().any(|wanted| is_one(host, wanted)),
+    GeneralName::URI(address) => names.iter().any(|wanted| wanted == address),
+    _ => false,
+  })
 }
 
 fn hosts(certificate: &X509Certificate) -> Vec<String> {

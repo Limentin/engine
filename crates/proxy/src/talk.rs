@@ -56,6 +56,7 @@ pub struct Talk {
   pub sent: u64,
   pub finished: bool,
   request_id: OnceLock<String>,
+  random: OnceLock<u32>,
 }
 
 impl Drop for Talk {
@@ -99,6 +100,7 @@ impl Facts for Seen<'_> {
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
+      Field::Random => Cow::Owned(talk.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
         look_up(self.snapshot, field, self)?
       }
@@ -162,6 +164,7 @@ impl Talk {
       sent: 0,
       finished: false,
       request_id: OnceLock::new(),
+      random: OnceLock::new(),
     }
   }
 

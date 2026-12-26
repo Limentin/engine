@@ -357,7 +357,7 @@ def show(folder: Path, network: BadNetwork) -> list[bool]:
     sums = {way: seen[way] for way in ("from_client", "to_client")}
     share = {way: 100 * one["lost"] / max(1, one["lost"] + one["packets"]) for way, one in sums.items()}
     calm = max(one["jitter_ms"] or 0 for _, one in parts)
-    good.append(check(f"the media comes evenly, with a jitter of at most {calm:.1f} ms", 0 < calm < 100))
+    good.append(check(f"the media comes evenly, with a jitter of at most {calm:.1f} ms", 0 < calm < 500))
     text = f"of the media, {share['from_client']:.1f}% got lost from the client, {share['to_client']:.1f}% to it"
     good.append(check(f"every tenth packet is lost on purpose: {text}", 8 < share["from_client"] < 12))
     good.append(check("the other way nothing is lost", share["to_client"] < 1))

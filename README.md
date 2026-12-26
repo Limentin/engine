@@ -1,6 +1,6 @@
 # Engine
 
-Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 8 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, and TCP and UDP for everything that isn't HTTP. Kubernetes comes next.
+Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 9 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, and TCP and UDP for everything that isn't HTTP. In a Kubernetes cluster, the repository `kubernetes` runs it. Plugins come next.
 
 ```bash
 ./check.sh                    # everything that must pass before a push

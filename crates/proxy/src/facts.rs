@@ -58,6 +58,7 @@ pub struct Known {
   /// Nobody sent it, somebody only asks what would happen.
   pub is_question: bool,
   request_id: OnceLock<String>,
+  random: OnceLock<u32>,
   token: OnceLock<Option<Value>>,
   trace: OnceLock<(TraceContext, u64)>,
 }
@@ -117,6 +118,7 @@ impl Known {
       to_backend: None,
       is_question: false,
       request_id: OnceLock::new(),
+      random: OnceLock::new(),
       token: OnceLock::new(),
       trace: OnceLock::new(),
       snapshot,
@@ -245,6 +247,7 @@ impl Facts for Known {
       Field::TlsPostQuantum => yes(tls?.post_quantum),
       Field::TlsClientSubject => Cow::Borrowed(identity?.subject.as_str()),
       Field::TlsClientSerial => Cow::Borrowed(identity?.serial.as_str()),
+      Field::Random => Cow::Owned(self.random.get_or_init(|| fastrand::u32(..)).to_string()),
       Field::Time(_) | Field::Table(_) | Field::Split(_) | Field::Counter(_) => {
         look_up(&self.snapshot, field, self)?
       }

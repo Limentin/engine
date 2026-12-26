@@ -11,7 +11,7 @@ use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
 use limentin_quic::CallError;
 use limentin_upstream::{Ask, Pool, Purpose, Server, Taken, shape_http2};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::backend::{Backend, NoReply, Quic};
 use crate::record::{Spans, before_now};
@@ -20,6 +20,19 @@ use crate::snapshot::Snapshot;
 
 /// HTTP/3 connections to try for one request.
 const MOST_CONNECTIONS: usize = 3;
+
+/// The longest pause between two tries.
+const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+
+/// Before the next try, after `tries` of them. A part of it is random, so that many requests that
+/// failed together don't come back together.
+fn pause(first: Duration, tries: u32) -> Duration {
+  let doubled = 1_u32
+    .checked_shl(tries.saturating_sub(1))
+    .unwrap_or(u32::MAX);
+  let longest = first.saturating_mul(doubled).min(LONGEST_PAUSE);
+  longest.mul_f64(0.75 + fastrand::f64() / 4.0)
+}
 
 /// One request on its way to the servers of a pool, until one of them answers.
 pub struct Exchange<'a> {
@@ -42,6 +55,8 @@ pub struct Way {
   pub local: SocketAddr,
   /// How long a server may stay silent.
   pub idle: Duration,
+  /// How long each server has until its answer begins.
+  pub one_try: Option<Duration>,
   /// The only server that can answer, because it has the call that the request is about.
   pub only: Option<SocketAddr>,
   /// Whether the request opens a WebSocket or a `WebTransport` session.
@@ -89,23 +104,28 @@ impl<'a> Exchange<'a> {
     let retry = self.pool.retry();
     let start = Instant::now();
     let mut tried: Vec<SocketAddr> = Vec::new();
+    let mut tries = 0;
     // What the client gets if no other server can do better.
     let mut last: Result<Answer, Failure> = Err(nobody);
     loop {
-      let ask = Ask {
-        client: self.way.client.ip(),
-        path: self.path.path(),
-        headers: &self.parts.headers,
-        tried: &tried,
-        only: self.way.only,
-      };
-      let Ok(taken) = self.pool.take(&ask).await else {
+      let mut taken = self.take(&tried).await;
+      if taken.is_none() && retry.again && !tried.is_empty() {
+        tried.clear();
+        taken = self.take(&tried).await;
+      }
+      let Some(taken) = taken else {
         return last;
       };
       tried.push(taken.server().address);
-      let more = u32::try_from(tried.len()).is_ok_and(|count| count < retry.attempts)
-        && start.elapsed() < retry.within;
-      let result = self.try_once(&taken).await;
+      tries += 1;
+      let more = tries < retry.attempts && start.elapsed() < retry.within;
+      let result = match self.way.one_try {
+        None => self.try_once(&taken).await,
+        Some(limit) => match timeout(limit, self.try_once(&taken)).await {
+          Ok(result) => result,
+          Err(_) => Err(Trouble::Silent),
+        },
+      };
       let untouched = self.body.is_untouched();
       // A request that may have had an effect is never sent twice.
       let repeatable = untouched && self.parts.method.is_idempotent();
@@ -132,7 +152,21 @@ impl<'a> Exchange<'a> {
           last = Err(failure);
         }
       }
+      if !retry.pause.is_zero() {
+        Box::pin(sleep(pause(retry.pause, tries))).await;
+      }
     }
+  }
+
+  async fn take(&self, tried: &[SocketAddr]) -> Option<Taken> {
+    let ask = Ask {
+      client: self.way.client.ip(),
+      path: self.path.path(),
+      headers: &self.parts.headers,
+      tried,
+      only: self.way.only,
+    };
+    self.pool.take(&ask).await.ok()
   }
 
   fn explain(
@@ -157,7 +191,12 @@ impl<'a> Exchange<'a> {
       Trouble::Silent => (
         "no answer in time".to_owned(),
         Failure::new(StatusCode::GATEWAY_TIMEOUT, "the backend did not answer"),
-        false,
+        repeatable
+          && self
+            .pool
+            .retry()
+            .statuses
+            .contains(&StatusCode::GATEWAY_TIMEOUT),
       ),
     };
     log(&format!("{}: {what}", taken.label()));
@@ -308,6 +347,23 @@ impl<'a> Exchange<'a> {
         Err(_) if self.progress.since_last_look() => {}
         Err(_) => return Err(Trouble::Silent),
       }
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn pauses_get_longer_up_to_a_limit() {
+    let first = Duration::from_millis(100);
+    for (tries, longest) in [(1, 100), (2, 200), (4, 800), (20, 10_000), (99, 10_000)] {
+      let pause = pause(first, tries).as_millis();
+      assert!(
+        (longest * 3 / 4..=longest).contains(&pause),
+        "{tries}: {pause}"
+      );
     }
   }
 }

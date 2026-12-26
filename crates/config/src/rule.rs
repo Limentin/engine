@@ -34,6 +34,7 @@ pub enum Action {
   /// The path and maybe the query.
   Rewrite(Template),
   Pool(Name),
+  Timeouts(Timeouts),
   CopyTo(Copy),
   Fault(Fault),
   /// The headers that the client gets.
@@ -55,6 +56,15 @@ pub enum HeaderChange {
   Set(HeaderName, Template),
   Add(HeaderName, Template),
   Remove(HeaderName),
+}
+
+/// How long a client waits at most until an answer begins. What takes longer gets status 504.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Timeouts {
+  /// From the arrival of the request on, with all tries.
+  pub answer: Option<Duration>,
+  /// For each server that is asked.
+  pub one_try: Option<Duration>,
 }
 
 /// Asks the client for a name and a password.
@@ -213,8 +223,8 @@ pub enum TableKind {
 pub struct Split {
   pub name: Name,
   pub by: Template,
-  /// Together 100 percent.
-  pub parts: Vec<(String, Share)>,
+  /// Each with its size compared with the others. Together at least 1.
+  pub parts: Vec<(String, u32)>,
 }
 
 /// Counts something for each key: `counter.name`.

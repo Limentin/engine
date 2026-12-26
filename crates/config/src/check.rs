@@ -29,7 +29,7 @@ use crate::{
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
 const MOST_SERVERS: usize = 1000;
-const MOST_ATTEMPTS: u32 = 10;
+const MOST_ATTEMPTS: u32 = 100;
 const LARGEST_WEIGHT: u32 = 1000;
 /// Connections that wait for the gateway to take them.
 const BACKLOG: u32 = 1024;
@@ -595,7 +595,15 @@ fn check_certificate(
       ));
     }
   };
+  let serve = certificate.serve.iter().map(|host| match host.as_str() {
+    "*" => Ok(None),
+    host => check_host(host).map(Some).map_or_else(
+      || wrong(format!("{what}: serve: {host:?} is not a host")),
+      Ok,
+    ),
+  });
   Ok(Certificate {
+    serve: serve.collect::<Result<_>>()?,
     name,
     chain,
     key,
@@ -627,6 +635,7 @@ fn check_tls(what: &str, tls: file::Tls, known: &[Certificate]) -> Result<Tls> {
     client_certificates: tls.client_certificates.map(|clients| ClientCertificates {
       authorities: clients.authorities.into(),
       required: clients.required,
+      verify: clients.verify,
       revoked: clients.revoked.map(PathBuf::from),
       post_quantum_certificates: clients.post_quantum_certificates,
     }),
@@ -665,7 +674,10 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
       _ => return wrong(format!("{what}: {name:?} is not the name of a server")),
     },
   };
-  let checks = tls.authorities.is_some() || name.is_some() || tls.post_quantum_certificates;
+  let checks = tls.authorities.is_some()
+    || !tls.names.is_empty()
+    || name.is_some()
+    || tls.post_quantum_certificates;
   if !tls.verify && checks {
     return wrong(format!(
       "{what}: with verify = false, name, authorities and post_quantum_certificates would do nothing"
@@ -673,6 +685,7 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
   }
   Ok(PoolTls {
     name,
+    names: check_names_in_certificate(&what, tls.names)?,
     authorities: tls.authorities.map(PathBuf::from),
     verify: tls.verify,
     client: match (tls.certificate, tls.key) {
@@ -686,6 +699,22 @@ fn check_pool_tls(what: &str, tls: file::PoolTls) -> Result<PoolTls> {
     alpn: check_alpn(&what, tls.alpn)?,
     start: check_start(&what, tls.start_tls.as_deref())?,
   })
+}
+
+/// Hosts, also with a star, or addresses such as `spiffe://cluster.local/ns/shop`.
+fn check_names_in_certificate(what: &str, names: Vec<String>) -> Result<Vec<String>> {
+  let is_good = |name: &String| {
+    name
+      .parse::<http::Uri>()
+      .is_ok_and(|uri| uri.scheme().is_some())
+  };
+  match names
+    .iter()
+    .find(|name| check_host(name).is_none() && !is_good(name))
+  {
+    None => Ok(names),
+    Some(name) => wrong(format!("{what}: {name:?} is not a name in a certificate")),
+  }
 }
 
 /// The names of protocols inside TLS.
@@ -742,17 +771,18 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       percent @ 0..=100 => percent,
       _ => return wrong(format!("{what}: retry percent is at most 100")),
     },
+    again: pool.retry.again,
+    pause: match pool.retry.pause_ms {
+      pause @ 0..=10_000 => Duration::from_millis(u64::from(pause)),
+      _ => return wrong(format!("{what}: pause_ms is at most 10000")),
+    },
     statuses: pool
       .retry
       .statuses
       .iter()
       .map(|status| match StatusCode::from_u16(*status) {
-        Ok(status) if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
-          Ok(status)
-        }
-        _ => wrong(format!(
-          "{what}: retry only on 429 or 500 to 599, not {status}"
-        )),
+        Ok(status) if status.is_server_error() || status.is_client_error() => Ok(status),
+        _ => wrong(format!("{what}: retry only on 400 to 599, not {status}")),
       })
       .collect::<Result<_>>()?,
   };
@@ -1080,8 +1110,16 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
         "virtual server {server}: there is no pool named {pool}"
       ));
     }
-    let path = check_path(server, &route.path)?;
-    if !paths.insert(path.clone()) {
+    let mut path = check_path(server, &route.path)?;
+    if route.exact {
+      if route.strip_prefix {
+        return wrong(format!(
+          "virtual server {server}: route {path}: strip_prefix makes no sense for an exact path"
+        ));
+      }
+      path.clone_from(&route.path);
+    }
+    if !paths.insert((route.exact, path.clone())) {
       return wrong(format!(
         "virtual server {server}: two routes have the path {path}"
       ));
@@ -1106,6 +1144,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     routes.push(Route {
       rules,
       path,
+      exact: route.exact,
       pool,
       strip_prefix: route.strip_prefix,
       idle: route
@@ -1174,9 +1213,22 @@ fn check_path(server: &Name, text: &str) -> Result<String> {
   let segments_fine = !text
     .split('/')
     .any(|segment| segment == "." || segment == "..");
-  if !text.starts_with('/') || text.contains("//") || !text.bytes().all(plain) || !segments_fine {
+  // Requests are compared after they were cleaned up, so only that way of writing ever fits.
+  let mut pieces = text.split('%');
+  let plain_start = pieces.next().is_some_and(|piece| piece.bytes().all(plain));
+  let encoded = pieces.all(|piece| {
+    let code = piece
+      .get(..2)
+      .filter(|code| code.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')));
+    let byte = code.and_then(|code| u8::from_str_radix(code, 16).ok());
+    let needs_it = |b: u8| b != 0 && !b.is_ascii_alphanumeric() && !b"-._~".contains(&b);
+    byte.is_some_and(needs_it) && piece.bytes().skip(2).all(plain)
+  });
+  let is_fine = plain_start && encoded && segments_fine;
+  if !text.starts_with('/') || text.contains("//") || !is_fine {
     return wrong(format!(
-      "virtual server {server}: {text:?} is not a path, write for example /api, without %, ? or .."
+      "virtual server {server}: {text:?} is not a path, write for example /api or /a%20b, without \
+       ? or .."
     ));
   }
   if text == "/" {
@@ -1394,7 +1446,7 @@ mod tests {
         "statuses is",
       ),
       ("[503]", "[200]", "retry only on"),
-      ("attempts = 3", "attempts = 99", "at most 10 attempts"),
+      ("attempts = 3", "attempts = 999", "at most 100 attempts"),
       ("path = \"/up?x=1\", ", "", "need a path"),
       ("\"v2\"", "\"v3\"", "v1 or v2"),
       ("status = 502", "status = 100", "is not an answer"),
@@ -1554,6 +1606,43 @@ mod tests {
     use Moment::{Answer, Body, Request};
     assert_eq!(moments, [Request, Body, Answer, Request, Request, Answer]);
     assert!(server.routes.iter().any(|route| route.pool.is_none()));
+  }
+
+  #[test]
+  fn refuses_splits_and_paths_that_can_not_work() {
+    let parse = |parts: &str, route: &str| {
+      let text = format!(
+        "[[virtual_servers]]\nname = \"v\"\nlisten = \"127.0.0.1:80\"\n\
+         routes = [{{ path = \"/a\", pool = \"p\" }}, {{ pool = \"p\", {route} }}]\n\
+         [[splits]]\nname = \"s\"\nby = \"${{random}}\"\nparts = [{parts}]\n\
+         [[pools]]\nname = \"p\"\nservers = [\"127.0.0.1:1\"]"
+      );
+      Config::parse(&text).map_err(|error| error.to_string())
+    };
+    let (weights, exact) = ("{ value = 'a', weight = 7 }", "path = '/a', exact = true");
+    assert!(parse(weights, exact).is_ok());
+    assert!(parse(weights, "path = '/a%20b'").is_ok());
+    for (parts, route, words) in [
+      (
+        "{ value = 'a', weight = 7 }, { value = 'b', percent = 100 }",
+        exact,
+        "every part",
+      ),
+      ("{ value = 'a' }", exact, "every part"),
+      ("{ value = 'a', weight = 0 }", exact, "above 0"),
+      ("{ value = 'a', percent = 99 }", exact, "100 percent"),
+      (weights, "path = '/a'", "two routes"),
+      (weights, "path = '/a%2'", "is not a path"),
+      (weights, "path = '/%61'", "is not a path"),
+      (
+        weights,
+        "path = '/a', exact = true, strip_prefix = true",
+        "no sense",
+      ),
+    ] {
+      let error = parse(parts, route).expect_err(words);
+      assert!(error.contains(words), "{error}");
+    }
   }
 
   #[test]
