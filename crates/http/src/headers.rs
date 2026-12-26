@@ -31,18 +31,38 @@ pub fn remove_connection_headers(headers: &mut HeaderMap) {
   }
 }
 
-/// Tells the backend who the client is. What the client says about itself is thrown away.
-pub fn set_forwarded_headers(headers: &mut HeaderMap, client: IpAddr, scheme: &'static str) {
+/// Who the client is, for the backend.
+pub struct Forwarded<'a> {
+  pub client: IpAddr,
+  /// Trusted proxies between the client and us, nearest to the client first.
+  pub through: &'a [IpAddr],
+  /// The host the client asked for.
+  pub host: &'a str,
+  pub scheme: &'static str,
+  /// Whether the request comes from a trusted proxy, which may know host and scheme better.
+  pub trusted: bool,
+}
+
+/// Tells the backend who the client is. What a stranger says about itself is thrown away.
+pub fn set_forwarded_headers(headers: &mut HeaderMap, forwarded: &Forwarded) {
   headers.remove(header::FORWARDED);
   // An IPv4 client of an IPv6 socket is written as IPv4.
-  if let Ok(client) = HeaderValue::from_str(&client.to_canonical().to_string()) {
-    headers.insert("x-forwarded-for", client);
-  }
-  headers.insert("x-forwarded-proto", HeaderValue::from_static(scheme));
-  match headers.get(header::HOST).cloned() {
-    Some(host) => headers.insert("x-forwarded-host", host),
-    None => headers.remove("x-forwarded-host"),
+  let chain: Vec<String> = std::iter::once(&forwarded.client)
+    .chain(forwarded.through)
+    .map(|address| address.to_canonical().to_string())
+    .collect();
+  let mut set = |name: &'static str, value: &str, keep: bool| {
+    if keep && headers.get_all(name).iter().count() == 1 {
+      return;
+    }
+    match HeaderValue::from_str(value) {
+      Ok(value) => headers.insert(name, value),
+      Err(_) => headers.remove(name),
+    };
   };
+  set("x-forwarded-for", &chain.join(", "), false);
+  set("x-forwarded-proto", forwarded.scheme, forwarded.trusted);
+  set("x-forwarded-host", forwarded.host, forwarded.trusted);
 }
 
 #[cfg(test)]
@@ -85,23 +105,50 @@ mod tests {
     assert_eq!(map, headers(&[("host", "a"), ("content-length", "1")]));
   }
 
+  const CLAIMS: [(&str, &str); 5] = [
+    ("host", "a"),
+    ("x-forwarded-for", "6.6.6.6"),
+    ("x-forwarded-proto", "https"),
+    ("x-forwarded-host", "b"),
+    ("forwarded", "for=x"),
+  ];
+
   #[test]
-  fn replaces_what_the_client_claims() {
-    let mut map = headers(&[
-      ("host", "a"),
-      ("x-forwarded-for", "6.6.6.6"),
-      ("forwarded", "for=x"),
-    ]);
-    set_forwarded_headers(
-      &mut map,
-      "::ffff:10.0.0.1".parse().expect("an address"),
-      "http",
-    );
+  fn replaces_what_a_stranger_claims() {
+    let mut map = headers(&CLAIMS);
+    let forwarded = Forwarded {
+      client: "::ffff:10.0.0.1".parse().expect("an address"),
+      through: &[],
+      host: "a",
+      scheme: "http",
+      trusted: false,
+    };
+    set_forwarded_headers(&mut map, &forwarded);
     let expected = [
       ("host", "a"),
       ("x-forwarded-for", "10.0.0.1"),
       ("x-forwarded-proto", "http"),
       ("x-forwarded-host", "a"),
+    ];
+    assert_eq!(map, headers(&expected));
+  }
+
+  #[test]
+  fn keeps_what_a_trusted_proxy_knows_better() {
+    let mut map = headers(&CLAIMS);
+    let forwarded = Forwarded {
+      client: "1.1.1.1".parse().expect("an address"),
+      through: &["10.0.0.2".parse().expect("an address")],
+      host: "a",
+      scheme: "http",
+      trusted: true,
+    };
+    set_forwarded_headers(&mut map, &forwarded);
+    let expected = [
+      ("host", "a"),
+      ("x-forwarded-for", "1.1.1.1, 10.0.0.2"),
+      ("x-forwarded-proto", "https"),
+      ("x-forwarded-host", "b"),
     ];
     assert_eq!(map, headers(&expected));
   }

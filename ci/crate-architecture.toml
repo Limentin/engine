@@ -53,6 +53,16 @@ allowed_internal_dependencies = ["limentin-config"]
 allowed_external_dependencies = ["http"]
 
 [[packages]]
+name = "limentin-client"
+path = "crates/client"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config"]
+allowed_external_dependencies = [
+  "http",
+  "tokio",
+]
+
+[[packages]]
 name = "limentin-http"
 path = "crates/http"
 layer = "part"
@@ -72,10 +82,17 @@ layer = "part"
 allowed_internal_dependencies = ["limentin-base", "limentin-config"]
 allowed_external_dependencies = [
   "bytes",
+  "fastrand",
+  "getrandom",
+  "hmac",
   "http",
   "http-body",
+  "http-body-util",
   "hyper",
   "hyper-util",
+  "serde",
+  "sha2",
+  "tokio",
 ]
 
 [[packages]]
@@ -84,6 +101,7 @@ path = "crates/proxy"
 layer = "assembly"
 allowed_internal_dependencies = [
   "limentin-base",
+  "limentin-client",
   "limentin-config",
   "limentin-http",
   "limentin-request",
@@ -96,8 +114,30 @@ allowed_external_dependencies = [
   "http-body-util",
   "hyper",
   "hyper-util",
+  "serde",
   "tokio",
   "tokio-io-timeout",
+]
+
+[[packages]]
+name = "limentin-admin"
+path = "crates/admin"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-base",
+  "limentin-config",
+  "limentin-proxy",
+]
+allowed_external_dependencies = [
+  "bytes",
+  "http",
+  "http-body-util",
+  "hyper",
+  "hyper-util",
+  "serde",
+  "serde_json",
+  "tokio",
+  "toml_edit",
 ]
 
 [[packages]]
@@ -105,8 +145,11 @@ name = "limentin"
 path = "limentin"
 layer = "composition"
 allowed_internal_dependencies = [
+  "limentin-admin",
   "limentin-base",
   "limentin-config",
-  "limentin-proxy",
 ]
-allowed_external_dependencies = ["tokio"]
+allowed_external_dependencies = [
+  "http",
+  "tokio",
+]

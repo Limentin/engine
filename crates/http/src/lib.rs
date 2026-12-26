@@ -3,5 +3,5 @@
 mod body;
 mod headers;
 
-pub use body::{Body, Progress, limit_idle, track};
-pub use headers::{remove_connection_headers, set_forwarded_headers};
+pub use body::{Body, Progress, Untouched, hold, limit_idle, track};
+pub use headers::{Forwarded, remove_connection_headers, set_forwarded_headers};

@@ -12,11 +12,13 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 limentin-base.workspace = true
+limentin-client.workspace = true
 limentin-config.workspace = true
 limentin-http.workspace = true
 limentin-request.workspace = true
 limentin-rules.workspace = true
 limentin-upstream.workspace = true
+serde.workspace = true
 tokio.workspace = true
 tokio-io-timeout.workspace = true
 

@@ -1,15 +1,28 @@
 //! The command line. Wiring only: behaviour belongs to the crates.
 
 use std::io::{self, Write};
+use std::path::Path;
 use std::process::ExitCode;
 
+use http::Method;
+use limentin_admin::{Admin, call, open};
 use limentin_base::log;
 use limentin_config::Config;
-use limentin_proxy::Proxy;
+use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: limentin run <config.toml> | limentin check <config.toml> | \
-                     limentin --version";
+const USAGE: &str = "\
+usage: limentin run <config.toml>
+       limentin check <config.toml>
+       limentin --version
+
+with a running gateway, by the socket that its config names under [admin]:
+       limentin status <socket>
+       limentin reload <socket>
+       limentin server <socket> <pool> <address> enabled|drain|offline
+       limentin history <socket>
+       limentin return <socket> <number>
+       limentin save <socket>";
 
 fn main() -> ExitCode {
   let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -17,7 +30,24 @@ fn main() -> ExitCode {
   let done = match arguments.as_slice() {
     ["--version"] => say(&format!("limentin {}", env!("CARGO_PKG_VERSION"))),
     ["check", path] => read(path).and_then(|_| say("the config is good")),
-    ["run", path] => read(path).and_then(run),
+    ["run", path] => run(Path::new(path)),
+    ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
+    ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
+    ["save", socket] => ask(socket, Method::POST, "/config/save", ""),
+    ["history", socket] => ask(socket, Method::GET, "/history", ""),
+    ["return", socket, number] => ask(socket, Method::POST, &format!("/history/{number}"), ""),
+    [
+      "server",
+      socket,
+      pool,
+      address,
+      state @ ("enabled" | "drain" | "offline"),
+    ] => ask(
+      socket,
+      Method::PATCH,
+      &format!("/pools/{pool}/servers/{address}"),
+      &format!("{{\"state\":\"{state}\"}}"),
+    ),
     _ => Err(USAGE.to_owned()),
   };
   match done {
@@ -38,25 +68,42 @@ fn read(path: &str) -> Result<Config, String> {
   Config::parse(&text).map_err(|error| format!("{path}: {error}"))
 }
 
-fn run(config: Config) -> Result<(), String> {
-  let runtime = tokio::runtime::Runtime::new().map_err(|error| error.to_string())?;
+fn runtime() -> Result<Runtime, String> {
+  Runtime::new().map_err(|error| error.to_string())
+}
+
+fn ask(socket: &str, method: Method, path: &str, body: &str) -> Result<(), String> {
+  let answer = runtime()?.block_on(call(Path::new(socket), method, path, body.to_owned()))?;
+  say(&answer)
+}
+
+fn run(file: &Path) -> Result<(), String> {
+  let runtime = runtime()?;
   let served = runtime.block_on(async {
-    let mut terminate = signal(SignalKind::terminate())?;
-    let proxy = Proxy::bind(config).await?;
-    for address in proxy.addresses()? {
-      log(&format!("listening on {address}"));
-    }
-    let stop = async {
-      tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
-      }
-      log("stopping, open requests may finish");
+    let of = |kind| signal(kind).map_err(|error| error.to_string());
+    let mut terminate = of(SignalKind::terminate())?;
+    let mut interrupt = of(SignalKind::interrupt())?;
+    let mut hang_up = of(SignalKind::hangup())?;
+    let admin = Admin::start(file.to_owned()).await?;
+    let api = match admin.admin_socket() {
+      Some(socket) => Some(open(admin.clone(), &socket).await?),
+      None => None,
     };
-    proxy.run(stop).await;
-    Ok::<(), io::Error>(())
+    loop {
+      tokio::select! {
+        _ = terminate.recv() => break,
+        _ = interrupt.recv() => break,
+        _ = hang_up.recv() => if let Err(refused) = admin.reload().await {
+          log(&format!("the config stays as it is: {refused}"));
+        },
+      }
+    }
+    log("stopping, open requests may finish");
+    drop(api);
+    admin.gateway().stop().await;
+    Ok(())
   });
   // Whatever is still open after the time limit is cut.
   runtime.shutdown_background();
-  served.map_err(|error| error.to_string())
+  served
 }

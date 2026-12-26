@@ -15,7 +15,7 @@ pub fn select_virtual_server<'a>(
 ) -> Option<&'a VirtualServer> {
   servers
     .iter()
-    .filter(|server| server.listen == listen)
+    .filter(|server| server.enabled && server.listen.contains(&listen))
     .filter_map(|server| closeness(server, host).map(|closeness| (closeness, server)))
     .max_by_key(|(closeness, _)| *closeness)
     .map(|(_, server)| server)

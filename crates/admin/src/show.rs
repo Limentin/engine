@@ -1,0 +1,99 @@
+//! The status as text, for people.
+
+use std::fmt::Write;
+
+use limentin_proxy::Status;
+
+pub fn text(status: &Status, version: u64) -> String {
+  let mut out = format!("config {version}\n");
+  let mut rows = vec![
+    [
+      "VIRTUAL SERVER",
+      "STATE",
+      "ACTIVE",
+      "REQUESTS",
+      "REFUSED",
+      "LISTENS ON",
+    ]
+    .map(str::to_owned)
+    .to_vec(),
+  ];
+  for server in &status.virtual_servers {
+    let listen: Vec<String> = server.listen.iter().map(ToString::to_string).collect();
+    rows.push(vec![
+      server.name.clone(),
+      server.state.to_owned(),
+      server.active.to_string(),
+      server.requests.to_string(),
+      server.refused.to_string(),
+      listen.join(" "),
+    ]);
+  }
+  out.push('\n');
+  table(&mut out, &rows);
+
+  let mut rows = vec![
+    [
+      "POOL", "SERVER", "STATE", "GROUP", "WEIGHT", "ACTIVE", "REQUESTS", "FAILED", "MS", "WHY",
+    ]
+    .map(str::to_owned)
+    .to_vec(),
+  ];
+  for pool in &status.pools {
+    for server in &pool.servers {
+      rows.push(vec![
+        pool.name.clone(),
+        server.address.clone(),
+        server.state.to_owned(),
+        server.group.to_string(),
+        server.weight.to_string(),
+        server.active.to_string(),
+        server.requests.to_string(),
+        server.failures.to_string(),
+        format!("{:.1}", server.latency_ms),
+        server.reason.clone().unwrap_or_default(),
+      ]);
+    }
+  }
+  out.push('\n');
+  table(&mut out, &rows);
+  out
+}
+
+fn table(out: &mut String, rows: &[Vec<String>]) {
+  let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+  let width = |column: usize| {
+    rows
+      .iter()
+      .filter_map(|row| row.get(column))
+      .map(|cell| cell.chars().count())
+      .max()
+      .unwrap_or(0)
+  };
+  let widths: Vec<usize> = (0..columns).map(width).collect();
+  for row in rows {
+    let mut line = String::new();
+    for (cell, width) in row.iter().zip(&widths) {
+      // Writing into a text can't fail.
+      let _ = write!(line, "{cell:width$}  ");
+    }
+    out.push_str(line.trim_end());
+    out.push('\n');
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn columns_line_up_without_spaces_at_the_end() {
+    let row = |cells: [&str; 2]| cells.map(str::to_owned).to_vec();
+    let mut out = String::new();
+    table(
+      &mut out,
+      &[row(["A", "B"]), row(["long", ""]), row(["x", "y"])],
+    );
+    assert_eq!(out, "A     B\nlong\nx     y\n");
+  }
+}

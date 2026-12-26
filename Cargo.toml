@@ -15,12 +15,20 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "server", "server-graceful", "tokio"] }
+fastrand = "2"
+getrandom = "0.4"
+hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-io-timeout = "1"
 toml = "1"
+toml_edit = "0.25"
 
+limentin-admin = { path = "crates/admin" }
 limentin-base = { path = "crates/base" }
+limentin-client = { path = "crates/client" }
 limentin-config = { path = "crates/config" }
 limentin-http = { path = "crates/http" }
 limentin-proxy = { path = "crates/proxy" }
@@ -64,4 +72,6 @@ opt-level = 2
 debug = 0
 
 [profile.release]
+codegen-units = 1
+lto = "fat"
 strip = true

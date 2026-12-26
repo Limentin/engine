@@ -1,0 +1,7 @@
+//! Who the client is when other proxies stand between it and the gateway.
+
+mod forwarded;
+mod proxy_protocol;
+
+pub use forwarded::{Client, is_trusted, resolve};
+pub use proxy_protocol::{HeaderError, read_header, write_header};

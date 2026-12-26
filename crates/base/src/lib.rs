@@ -1,8 +1,10 @@
 //! What every other crate may use. It uses none of them.
 
 mod name;
+mod quiet;
 
 pub use name::{Name, NameError};
+pub use quiet::QuietLog;
 
 use std::io::Write;
 

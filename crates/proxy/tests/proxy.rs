@@ -6,7 +6,7 @@ mod tests {
   use std::time::{Duration, Instant};
 
   use limentin_config::Config;
-  use limentin_proxy::Proxy;
+  use limentin_proxy::Gateway;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::{TcpListener, TcpStream};
   use tokio::sync::{mpsc, oneshot};
@@ -66,14 +66,15 @@ mod tests {
       {limits}
       "#
     );
-    let proxy = Proxy::bind(Config::parse(&config).expect("a config"))
+    let gateway = Gateway::start(Config::parse(&config).expect("a config"))
       .await
-      .expect("a proxy");
-    let address = proxy.addresses().expect("addresses")[0];
+      .expect("a gateway");
+    let address = gateway.addresses().await[0];
     let (stop, stopped) = oneshot::channel();
-    let running = tokio::spawn(proxy.run(async {
+    let running = tokio::spawn(async move {
       let _ = stopped.await;
-    }));
+      gateway.stop().await;
+    });
     (address, stop, running)
   }
 

@@ -1,6 +1,9 @@
 //! The request path: from a client connection, through the config, to a backend and back.
 
+mod caps;
 mod forward;
+mod gateway;
 mod listen;
+mod snapshot;
 
-pub use listen::Proxy;
+pub use gateway::{Gateway, Status, VirtualServerStatus};

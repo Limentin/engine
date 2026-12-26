@@ -1,0 +1,58 @@
+# Three copies of a shop behind one address, with everything that a pool can do.
+
+[[virtual_servers]]
+name = "shop"
+listen = ["127.0.0.1:18473"]
+# hosts = ["shop.example.com"]
+routes = [{ path = "/", pool = "shop" }]
+# enabled = false                  # its address then answers for the others, or 404
+concurrent_requests = 5000
+# requests_per_second = 1000       # more get a 429
+unavailable = { status = 503, text = "The shop is closed, please come back soon." }
+
+[[pools]]
+name = "shop"
+# round-robin, least-connections, least-time, random or hash.
+balance = "least-connections"
+# hash = "client"                  # with balance = "hash": client, path, header:<name>, cookie:<name>
+servers = [
+  { address = "127.0.0.1:18474", weight = 2 },
+  { address = "127.0.0.1:18475", connections = 200 },
+  # Group 1 only helps while group 0 has fewer than `min_available` servers.
+  { address = "127.0.0.1:18476", group = 1 },
+]
+min_available = 1
+# A server that comes back gets its full share after this time.
+slow_start_seconds = 10
+# When every server is at its cap, requests wait here.
+queue = { length = 100, timeout_seconds = 2 }
+# Names in `servers` are looked up again this often.
+resolve_seconds = 10
+
+# Asks every server, also without traffic. Without `path`, it only connects.
+[pools.health]
+path = "/health"
+interval_seconds = 2
+timeout_seconds = 1
+rise = 2
+fall = 2
+
+# Learns from real requests. This is the default.
+[pools.passive]
+failures = 3
+pause_seconds = 10
+
+# Tries another server, but never repeats a request that may have had an effect.
+[pools.retry]
+attempts = 3
+within_seconds = 5
+statuses = [503]
+
+# Keeps a client on its server.
+[pools.sticky]
+by = "own-cookie"                    # or client, header:<name>, cookie:<name>
+cookie = "shop_server"
+
+# `limentin status` and the other commands talk to this socket.
+[admin]
+socket = "/tmp/limentin-shop.sock"

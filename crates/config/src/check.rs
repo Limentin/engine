@@ -1,11 +1,23 @@
 use std::collections::HashSet;
 use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use http::uri::Authority;
+use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
 
-use crate::{Config, HostPattern, Limits, Pool, Route, VirtualServer, file};
+use crate::{
+  Balance, Config, Health, HealthRequest, HostPattern, Key, Limits, Listener, Network, Passive,
+  Pool, ProxyProtocol, Queue, Retry, Route, Server, ServerState, Sticky, StickyBy, Unavailable,
+  VirtualServer, file,
+};
+
+/// The most servers of one pool, and tries for one request. More is a mistake.
+const MOST_SERVERS: usize = 1000;
+const MOST_ATTEMPTS: u32 = 10;
+const LARGEST_WEIGHT: u32 = 1000;
 
 /// What is wrong with a config.
 #[derive(Debug, Eq, PartialEq)]
@@ -54,21 +66,42 @@ pub fn check(file: file::File) -> Result<Config> {
     } else {
       server.hosts.iter().cloned().map(Some).collect()
     };
-    for host in hosts {
-      if !taken.insert((server.listen, host)) {
-        return wrong(format!(
-          "virtual server {}: another one, or itself, already has one of its hosts on {}",
-          server.name, server.listen
-        ));
+    for listen in &server.listen {
+      for host in &hosts {
+        if server.enabled && !taken.insert((*listen, host.clone())) {
+          return wrong(format!(
+            "virtual server {}: another one, or itself, already has one of its hosts on {listen}",
+            server.name
+          ));
+        }
       }
     }
     virtual_servers.push(server);
   }
 
+  let mut trusted_proxies = Vec::new();
+  for text in &file.trusted_proxies {
+    let Some(network) = Network::parse(text) else {
+      return wrong(format!(
+        "trusted_proxies: {text:?} is not a network, write for example 10.0.0.0/8"
+      ));
+    };
+    trusted_proxies.push(network);
+  }
+
+  let used = taken.iter().map(|(listen, _)| *listen).collect();
+  let written = virtual_servers
+    .iter()
+    .flat_map(|server| server.listen.iter().copied())
+    .collect();
   Ok(Config {
+    listeners: check_listeners(file.listeners, &used, &written, !trusted_proxies.is_empty())?,
     virtual_servers,
     pools,
+    trusted_proxies,
     limits: check_limits(&file.limits)?,
+    admin_socket: file.admin.socket.map(PathBuf::from),
+    cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
   })
 }
 
@@ -76,25 +109,324 @@ fn check_name(what: &str, text: &str) -> Result<Name> {
   Name::try_from(text).or_else(|error| wrong(format!("{what} {text:?}: {error}")))
 }
 
+fn above_zero(name: &str, value: u32) -> Result<u32> {
+  if value == 0 {
+    wrong(format!("{name} must be above 0"))
+  } else {
+    Ok(value)
+  }
+}
+
+fn seconds(name: &str, value: u32) -> Result<Duration> {
+  above_zero(name, value).map(|value| Duration::from_secs(u64::from(value)))
+}
+
+fn count(name: &str, value: u32) -> Result<usize> {
+  usize::try_from(above_zero(name, value)?).or_else(|_| wrong(format!("{name} is too large")))
+}
+
+/// The options written down, and the usual ones for every other address in use.
+fn check_listeners(
+  listeners: Vec<file::Listener>,
+  used: &HashSet<SocketAddr>,
+  written: &HashSet<SocketAddr>,
+  trusts_someone: bool,
+) -> Result<Vec<Listener>> {
+  let mut checked: Vec<Listener> = Vec::new();
+  for listener in listeners {
+    let what = format!("listener {:?}", listener.address);
+    let Ok(address) = listener.address.parse() else {
+      return wrong(format!("{what}: write an address, for example 0.0.0.0:80"));
+    };
+    if !written.contains(&address) {
+      return wrong(format!("{what}: no virtual server listens there"));
+    }
+    if checked.iter().any(|other| other.address == address) {
+      return wrong(format!("{what}: it is there twice"));
+    }
+    if listener.proxy_protocol && !trusts_someone {
+      return wrong(format!(
+        "{what}: proxy_protocol needs trusted_proxies, or every client could choose its address"
+      ));
+    }
+    checked.push(Listener {
+      address,
+      proxy_protocol: listener.proxy_protocol,
+      backlog: above_zero(&format!("{what}: backlog"), listener.backlog)?,
+      keepalive: listener.keepalive,
+      receive_buffer: listener.receive_buffer,
+      send_buffer: listener.send_buffer,
+    });
+  }
+  checked.retain(|listener| used.contains(&listener.address));
+  let mut others: Vec<SocketAddr> = used
+    .iter()
+    .filter(|address| checked.iter().all(|other| other.address != **address))
+    .copied()
+    .collect();
+  others.sort_unstable();
+  checked.extend(others.into_iter().map(|address| Listener {
+    address,
+    proxy_protocol: false,
+    backlog: 1024,
+    keepalive: true,
+    receive_buffer: None,
+    send_buffer: None,
+  }));
+  Ok(checked)
+}
+
 fn check_pool(pool: file::Pool) -> Result<Pool> {
   let name = check_name("pool", &pool.name)?;
+  let what = format!("pool {name}");
   if pool.servers.is_empty() {
-    return wrong(format!("pool {name}: it needs at least one server"));
+    return wrong(format!("{what}: it needs at least one server"));
   }
-  let mut servers = Vec::new();
-  for text in pool.servers {
-    match text.parse::<Authority>() {
-      Ok(server) if server.port_u16().is_some_and(|port| port > 0) && !text.contains('@') => {
-        servers.push(server);
-      }
-      _ => {
+  if pool.servers.len() > MOST_SERVERS {
+    return wrong(format!("{what}: it has at most {MOST_SERVERS} servers"));
+  }
+  let mut servers: Vec<Server> = Vec::new();
+  for server in pool.servers {
+    let server = check_server(&what, server)?;
+    if servers.iter().any(|other| other.address == server.address) {
+      return wrong(format!("{what}: {} is there twice", server.address));
+    }
+    servers.push(server);
+  }
+  let balance = check_balance(&what, &pool.balance, pool.hash.as_deref())?;
+  let retry = Retry {
+    attempts: above_zero(&format!("{what}: attempts"), pool.retry.attempts)?,
+    within: seconds(
+      &format!("{what}: within_seconds"),
+      pool.retry.within_seconds,
+    )?,
+    statuses: pool
+      .retry
+      .statuses
+      .iter()
+      .map(|status| match StatusCode::from_u16(*status) {
+        Ok(status) if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+          Ok(status)
+        }
+        _ => wrong(format!(
+          "{what}: retry only on 429 or 500 to 599, not {status}"
+        )),
+      })
+      .collect::<Result<_>>()?,
+  };
+  if retry.attempts > MOST_ATTEMPTS {
+    return wrong(format!("{what}: at most {MOST_ATTEMPTS} attempts"));
+  }
+  Ok(Pool {
+    servers,
+    balance,
+    sticky: pool
+      .sticky
+      .map(|sticky| check_sticky(&what, sticky))
+      .transpose()?,
+    health: pool
+      .health
+      .map(|health| check_health(&what, &health))
+      .transpose()?,
+    passive: Passive {
+      failures: pool.passive.failures,
+      pause: seconds(
+        &format!("{what}: pause_seconds"),
+        pool.passive.pause_seconds,
+      )?,
+    },
+    retry,
+    queue: pool
+      .queue
+      .map(|queue| {
+        Ok(Queue {
+          length: count(&format!("{what}: queue length"), queue.length)?,
+          timeout: seconds(
+            &format!("{what}: queue timeout_seconds"),
+            queue.timeout_seconds,
+          )?,
+        })
+      })
+      .transpose()?,
+    slow_start: Duration::from_secs(u64::from(pool.slow_start_seconds)),
+    min_available: count(&format!("{what}: min_available"), pool.min_available)?,
+    send_proxy_protocol: match pool.send_proxy_protocol.as_deref() {
+      None => None,
+      Some("v1") => Some(ProxyProtocol::V1),
+      Some("v2") => Some(ProxyProtocol::V2),
+      Some(other) => {
         return wrong(format!(
-          "pool {name}: {text:?} is not a server, write host:port"
+          "{what}: send_proxy_protocol is v1 or v2, not {other:?}"
         ));
       }
+    },
+    resolve_every: seconds(&format!("{what}: resolve_seconds"), pool.resolve_seconds)?,
+    name,
+  })
+}
+
+fn check_server(what: &str, server: file::TextOr<file::Server>) -> Result<Server> {
+  let server = match server {
+    file::TextOr::Table(server) => server,
+    file::TextOr::Text(address) => file::Server {
+      address,
+      weight: 1,
+      group: 0,
+      connections: None,
+      state: "enabled".to_owned(),
+    },
+  };
+  let text = &server.address;
+  let address = match text.to_ascii_lowercase().parse::<Authority>() {
+    Ok(address) if address.port_u16().is_some_and(|port| port > 0) && !text.contains('@') => {
+      address
     }
+    _ => return wrong(format!("{what}: {text:?} is not a server, write host:port")),
+  };
+  let what = format!("{what}: {address}");
+  if !(1..=LARGEST_WEIGHT).contains(&server.weight) {
+    return wrong(format!("{what}: weight is from 1 to {LARGEST_WEIGHT}"));
   }
-  Ok(Pool { name, servers })
+  Ok(Server {
+    weight: server.weight,
+    group: server.group,
+    connections: server
+      .connections
+      .map(|most| count(&format!("{what}: connections"), most))
+      .transpose()?,
+    state: match server.state.as_str() {
+      "enabled" => ServerState::Enabled,
+      "drain" => ServerState::Drain,
+      "offline" => ServerState::Offline,
+      other => {
+        return wrong(format!(
+          "{what}: state is enabled, drain or offline, not {other:?}"
+        ));
+      }
+    },
+    address,
+  })
+}
+
+fn check_balance(what: &str, balance: &str, hash: Option<&str>) -> Result<Balance> {
+  let balance = match (balance, hash) {
+    ("hash", Some(key)) => Balance::Hash(check_key(what, key)?),
+    ("hash", None) => {
+      return wrong(format!(
+        "{what}: balance = \"hash\" needs hash = \"client\", \"path\", \"header:name\" or \
+         \"cookie:name\""
+      ));
+    }
+    (_, Some(_)) => return wrong(format!("{what}: hash needs balance = \"hash\"")),
+    ("round-robin", None) => Balance::RoundRobin,
+    ("least-connections", None) => Balance::LeastConnections,
+    ("least-time", None) => Balance::LeastTime,
+    ("random", None) => Balance::Random,
+    (other, None) => {
+      return wrong(format!(
+        "{what}: balance is round-robin, least-connections, least-time, random or hash, not \
+         {other:?}"
+      ));
+    }
+  };
+  Ok(balance)
+}
+
+fn check_key(what: &str, text: &str) -> Result<Key> {
+  match text.split_once(':') {
+    None if text == "client" => return Ok(Key::Client),
+    None if text == "path" => return Ok(Key::Path),
+    Some(("header", name)) => {
+      if let Ok(name) = name.parse::<HeaderName>() {
+        return Ok(Key::Header(name));
+      }
+    }
+    Some(("cookie", name)) if is_cookie_name(name) => return Ok(Key::Cookie(name.to_owned())),
+    _ => {}
+  }
+  wrong(format!(
+    "{what}: {text:?} is not a key, write client, path, header:name or cookie:name"
+  ))
+}
+
+fn is_cookie_name(name: &str) -> bool {
+  !name.is_empty()
+    && name
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn check_sticky(what: &str, sticky: file::Sticky) -> Result<Sticky> {
+  let by = match (sticky.by.as_str(), sticky.cookie) {
+    ("own-cookie", name) => {
+      let name = name.unwrap_or_else(|| "limentin".to_owned());
+      if !is_cookie_name(&name) {
+        return wrong(format!("{what}: {name:?} can't be the name of a cookie"));
+      }
+      StickyBy::OwnCookie(name)
+    }
+    (_, Some(_)) => return wrong(format!("{what}: cookie is only for by = \"own-cookie\"")),
+    (key, None) => StickyBy::Table {
+      key: check_key(what, key)?,
+      entries: count(&format!("{what}: sticky entries"), sticky.entries)?,
+    },
+  };
+  let lifetime = match (&by, sticky.seconds) {
+    (_, Some(value)) => Some(seconds(&format!("{what}: sticky seconds"), value)?),
+    (StickyBy::OwnCookie(_), None) => None,
+    (StickyBy::Table { .. }, None) => Some(Duration::from_secs(1800)),
+  };
+  Ok(Sticky {
+    by,
+    lifetime,
+    refuse_when_down: sticky.refuse_when_down,
+  })
+}
+
+fn check_health(what: &str, health: &file::Health) -> Result<Health> {
+  let what = format!("{what}: health");
+  let number = |text: &str| text.trim().parse::<u16>().ok();
+  let statuses = match health.statuses.split_once('-') {
+    Some((from, to)) => number(from).zip(number(to)),
+    None => number(&health.statuses).map(|status| (status, status)),
+  };
+  let Some((from, to)) = statuses.filter(|(from, to)| (100..=599).contains(from) && from <= to)
+  else {
+    return wrong(format!(
+      "{what}: statuses is 200 or 200-399, not {:?}",
+      health.statuses
+    ));
+  };
+  let http = match (&health.path, &health.host) {
+    (None, None) => None,
+    (None, Some(_)) => return wrong(format!("{what}: host needs a path")),
+    (Some(path), host) => {
+      let Some(path) = path.parse().ok().filter(|_| path.starts_with('/')) else {
+        return wrong(format!("{what}: {path:?} is not a path"));
+      };
+      Some(HealthRequest {
+        path,
+        host: match host {
+          Some(host) if check_host(host).is_none() => {
+            return wrong(format!("{what}: {host:?} is not a host"));
+          }
+          Some(host) => HeaderValue::from_str(host).ok(),
+          None => None,
+        },
+        statuses: (from, to),
+      })
+    }
+  };
+  Ok(Health {
+    http,
+    interval: seconds(
+      &format!("{what}: interval_seconds"),
+      health.interval_seconds,
+    )?,
+    timeout: seconds(&format!("{what}: timeout_seconds"), health.timeout_seconds)?,
+    rise: above_zero(&format!("{what}: rise"), health.rise)?,
+    fall: above_zero(&format!("{what}: fall"), health.fall)?,
+  })
 }
 
 fn check_virtual_server(
@@ -102,12 +434,21 @@ fn check_virtual_server(
   pools: &HashSet<Name>,
 ) -> Result<VirtualServer> {
   let name = check_name("virtual server", &server.name)?;
-  let Ok(listen) = server.listen.parse() else {
+  let mut listen = Vec::new();
+  for text in &server.listen.0 {
+    let Ok(address) = text.parse() else {
+      return wrong(format!(
+        "virtual server {name}: {text:?} is not an address to listen on, write for example \
+         0.0.0.0:80"
+      ));
+    };
+    listen.push(address);
+  }
+  if listen.is_empty() {
     return wrong(format!(
-      "virtual server {name}: {:?} is not an address to listen on, write for example 0.0.0.0:80",
-      server.listen
+      "virtual server {name}: it needs at least one address"
     ));
-  };
+  }
   let mut hosts = Vec::new();
   for host in &server.hosts {
     let Some(pattern) = check_host(host) else {
@@ -118,24 +459,59 @@ fn check_virtual_server(
     };
     hosts.push(pattern);
   }
-  if server.routes.is_empty() {
+  let Ok(status) = StatusCode::from_u16(server.unavailable.status) else {
     return wrong(format!(
-      "virtual server {name}: it needs at least one route"
+      "virtual server {name}: {} is not a status",
+      server.unavailable.status
+    ));
+  };
+  if status.as_u16() < 200 {
+    return wrong(format!("virtual server {name}: {status} is not an answer"));
+  }
+  Ok(VirtualServer {
+    routes: check_routes(&name, server.routes, pools)?,
+    listen,
+    enabled: server.enabled,
+    hosts,
+    concurrent_requests: server
+      .concurrent_requests
+      .map(|most| count(&format!("virtual server {name}: concurrent_requests"), most))
+      .transpose()?,
+    requests_per_second: server
+      .requests_per_second
+      .map(|most| above_zero(&format!("virtual server {name}: requests_per_second"), most))
+      .transpose()?,
+    unavailable: Unavailable {
+      status,
+      text: server.unavailable.text,
+    },
+    name,
+  })
+}
+
+fn check_routes(
+  server: &Name,
+  written: Vec<file::Route>,
+  pools: &HashSet<Name>,
+) -> Result<Vec<Route>> {
+  if written.is_empty() {
+    return wrong(format!(
+      "virtual server {server}: it needs at least one route"
     ));
   }
   let mut paths = HashSet::new();
   let mut routes = Vec::new();
-  for route in server.routes {
+  for route in written {
     let pool = check_name("pool", &route.pool)?;
     if !pools.contains(&pool) {
       return wrong(format!(
-        "virtual server {name}: there is no pool named {pool}"
+        "virtual server {server}: there is no pool named {pool}"
       ));
     }
-    let path = check_path(&name, &route.path)?;
+    let path = check_path(server, &route.path)?;
     if !paths.insert(path.clone()) {
       return wrong(format!(
-        "virtual server {name}: two routes have the path {path}"
+        "virtual server {server}: two routes have the path {path}"
       ));
     }
     routes.push(Route {
@@ -144,12 +520,7 @@ fn check_virtual_server(
       strip_prefix: route.strip_prefix,
     });
   }
-  Ok(VirtualServer {
-    name,
-    listen,
-    hosts,
-    routes,
-  })
+  Ok(routes)
 }
 
 fn check_host(text: &str) -> Option<HostPattern> {
@@ -197,19 +568,9 @@ fn check_path(server: &Name, text: &str) -> Result<String> {
 }
 
 fn check_limits(limits: &file::Limits) -> Result<Limits> {
-  let above_zero = |name: &str, value: u32| {
-    if value == 0 {
-      wrong(format!("limits: {name} must be above 0"))
-    } else {
-      Ok(value)
-    }
-  };
-  let seconds = |name: &str, value: u32| {
-    above_zero(name, value).map(|value| Duration::from_secs(u64::from(value)))
-  };
+  let seconds = |name: &str, value: u32| seconds(&format!("limits: {name}"), value);
   Ok(Limits {
-    connections: usize::try_from(above_zero("connections", limits.connections)?)
-      .or_else(|_| wrong("limits: connections is too large".to_owned()))?,
+    connections: count("limits: connections", limits.connections)?,
     header_timeout: seconds("header_timeout_seconds", limits.header_timeout_seconds)?,
     connect_timeout: seconds("connect_timeout_seconds", limits.connect_timeout_seconds)?,
     idle_timeout: seconds("idle_timeout_seconds", limits.idle_timeout_seconds)?,
@@ -316,5 +677,112 @@ mod tests {
     let text = format!("{GOOD}\n[limits]\nidle_timeout_seconds = 0");
     let error = Config::parse(&text).expect_err("a refusal").to_string();
     assert_eq!(error, "limits: idle_timeout_seconds must be above 0");
+  }
+
+  const FULL: &str = r#"
+    trusted_proxies = ["10.0.0.0/8"]
+
+    [[virtual_servers]]
+    name = "web"
+    listen = ["127.0.0.1:80", "[::1]:80"]
+    concurrent_requests = 5
+    requests_per_second = 9
+    unavailable = { status = 502, text = "back soon" }
+    routes = [{ path = "/", pool = "app" }]
+
+    [[virtual_servers]]
+    name = "off"
+    enabled = false
+    listen = "127.0.0.1:80"
+    routes = [{ path = "/", pool = "app" }]
+
+    [[listeners]]
+    address = "127.0.0.1:80"
+    proxy_protocol = true
+
+    [[pools]]
+    name = "app"
+    balance = "hash"
+    hash = "header:X-User"
+    sticky = { by = "cookie:SESSION", seconds = 60 }
+    health = { path = "/up?x=1", host = "app", statuses = "200" }
+    retry = { attempts = 3, within_seconds = 2, statuses = [503] }
+    queue = { length = 10, timeout_seconds = 1 }
+    send_proxy_protocol = "v2"
+    servers = [
+      "a:1",
+      { address = "b:1", weight = 3, group = 1, connections = 9, state = "drain" },
+    ]
+  "#;
+
+  #[test]
+  fn reads_every_option_of_step_2() {
+    let config = Config::parse(FULL).expect("a good config");
+    let pool = &config.pools[0];
+    assert_eq!(
+      pool.balance,
+      Balance::Hash(Key::Header(HeaderName::from_static("x-user")))
+    );
+    assert_eq!(pool.servers[0].weight, 1);
+    let second = &pool.servers[1];
+    assert_eq!((second.weight, second.group), (3, 1));
+    assert_eq!(second.state, ServerState::Drain);
+    let health = pool.health.as_ref().expect("a check");
+    let request = health.http.as_ref().expect("a request");
+    assert_eq!(request.statuses, (200, 200));
+    // The first has its options, the second address the usual ones.
+    assert_eq!(config.listeners.len(), 2);
+    assert!(config.listeners[0].proxy_protocol && !config.listeners[1].proxy_protocol);
+  }
+
+  #[test]
+  fn refuses_options_that_make_no_sense() {
+    for (from, to, words) in [
+      ("[\"10.0.0.0/8\"]", "[]", "needs trusted_proxies"),
+      ("10.0.0.0/8", "10.0.0.1/8", "is not a network"),
+      (
+        "enabled = false",
+        "enabled = true",
+        "already has one of its hosts",
+      ),
+      (
+        "address = \"127.0.0.1:80\"",
+        "address = \"127.0.0.1:81\"",
+        "no virtual server listens",
+      ),
+      ("header:X-User", "header:", "is not a key"),
+      ("hash = \"header:X-User\"", "", "needs hash ="),
+      ("balance = \"hash\"", "", "hash needs balance"),
+      (
+        "balance = \"hash\"",
+        "balance = \"best\"",
+        "hash needs balance",
+      ),
+      ("weight = 3", "weight = 0", "weight is from 1"),
+      ("weight = 3", "wieght = 3", "wieght"),
+      ("state = \"drain\"", "state = \"gone\"", "not \"gone\""),
+      ("\"a:1\"", "\"B:1\"", "b:1 is there twice"),
+      (
+        "statuses = \"200\"",
+        "statuses = \"399-200\"",
+        "statuses is",
+      ),
+      ("[503]", "[200]", "retry only on"),
+      ("attempts = 3", "attempts = 99", "at most 10 attempts"),
+      ("path = \"/up?x=1\", ", "", "host needs a path"),
+      ("\"v2\"", "\"v3\"", "v1 or v2"),
+      ("status = 502", "status = 100", "is not an answer"),
+      (
+        "[\"127.0.0.1:80\", \"[::1]:80\"]",
+        "[]",
+        "at least one address",
+      ),
+    ] {
+      assert!(FULL.contains(from), "{from:?} is not in the full config");
+      let error = Config::parse(&FULL.replace(from, to))
+        .expect_err(to)
+        .to_string();
+      assert!(error.contains(words), "{error:?} doesn't say {words:?}");
+    }
   }
 }
