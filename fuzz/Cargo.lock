@@ -1480,6 +1480,7 @@ dependencies = [
  "limentin-base",
  "limentin-config",
  "limentin-expression",
+ "limentin-workers",
  "tokio",
 ]
 
@@ -1518,6 +1519,7 @@ dependencies = [
  "limentin-base",
  "limentin-config",
  "limentin-expression",
+ "limentin-workers",
  "serde",
  "serde_json",
  "tokio",
