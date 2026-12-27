@@ -18,5 +18,5 @@ pub use hello::{Hello, HelloError, read_hello};
 pub use open::{open_quic, open_tcp, open_udp};
 pub use rewind::Rewind;
 pub use sessions::{Sessions, WAITING};
-pub use sockets::{Place, Purpose, Sockets};
+pub use sockets::{Place, Purpose, Sockets, is_of_use, left_out};
 pub use start::{StartError, Started, wait_for_tls};

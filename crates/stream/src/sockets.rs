@@ -1,13 +1,15 @@
 //! The open addresses of this process. It can give them to the next one, so that no client finds
 //! them closed while the program is replaced.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use limentin_config::{Listener, UdpListener};
+use limentin_config::{Config, Listener, UdpListener};
+use nix::errno::Errno;
+use socket2::{Domain, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use crate::{Socket, open_quic, open_tcp, open_udp};
@@ -160,6 +162,39 @@ impl Sockets {
   }
 }
 
+/// Whether it makes sense to open this address. Many configs name `[::]` to be complete, and on a
+/// computer without IPv6 nobody can come in there. Any other address of IPv6 is a mistake then.
+#[must_use]
+pub fn is_of_use(address: SocketAddr) -> bool {
+  !is_any_ipv6(address) || has_ipv6()
+}
+
+/// Tells which addresses of the config stay closed for that reason.
+#[must_use]
+pub fn left_out(config: &Config) -> Option<String> {
+  let tcp = config.listeners.iter().map(|one| one.address);
+  let udp = config.udp_listeners.iter().map(|one| one.address);
+  let all: BTreeSet<SocketAddr> = tcp.chain(udp).filter(|one| is_any_ipv6(*one)).collect();
+  if all.is_empty() || has_ipv6() {
+    return None;
+  }
+  let all: Vec<String> = all.iter().map(SocketAddr::to_string).collect();
+  Some(format!(
+    "this computer has no IPv6, so {} can't be opened and is left out",
+    all.join(", ")
+  ))
+}
+
+fn is_any_ipv6(address: SocketAddr) -> bool {
+  address.is_ipv6() && address.ip().is_unspecified()
+}
+
+fn has_ipv6() -> bool {
+  let tried = socket2::Socket::new(Domain::IPV6, Type::DGRAM, None);
+  let error = tried.err().and_then(|error| error.raw_os_error());
+  error != Some(Errno::EAFNOSUPPORT as i32)
+}
+
 #[cfg(test)]
 mod tests {
   use std::net::TcpStream;
@@ -186,6 +221,20 @@ mod tests {
     TcpStream::connect(local).expect("it is still open");
     next.keep_only(|_| false);
     TcpStream::connect(local).expect_err("nobody has it now");
+  }
+
+  #[test]
+  fn only_the_general_address_of_ipv6_can_be_left_out() {
+    let of = |text: &str| is_of_use(text.parse().expect("an address"));
+    assert!(of("0.0.0.0:80") && of("[::1]:80") && of("10.0.0.1:80"));
+    assert_eq!(of("[::]:80"), has_ipv6());
+    let config = "[[virtual_servers]]\nname = 'a'\nlisten = ['0.0.0.0:80', '[::]:80']\n\
+                  routes = [{ path = '/', rules = [{ answer = { text = 'a' } }] }]";
+    let config = Config::parse(config).expect("a good config");
+    match left_out(&config) {
+      Some(note) => assert!(!has_ipv6() && note.contains("so [::]:80 can't"), "{note}"),
+      None => assert!(has_ipv6()),
+    }
   }
 
   #[test]

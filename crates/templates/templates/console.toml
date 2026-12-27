@@ -2,8 +2,9 @@
 #: host: the name of the console, such as gateway.example.com. It has to lead to this computer
 #: contact: where the certificate authority can write to, such as admin@example.com
 #: admin: the name of whoever may change everything, such as sam
-#: keys = /etc/limentin/console-keys: the file with a line for each key. `limentin key <name>` makes both
+#: keys = /etc/limentin/console-keys: the file with the lines that `limentin key` writes
 #: console = /usr/share/limentin/console: the folder with the files of the console
+#> limentin key <admin> --file <keys>
 
 [[virtual_servers]]
 name = "to-https"
@@ -35,7 +36,7 @@ file = "<keys>"
 
 [admin]
 socket = "/run/limentin/admin.sock"
-change_log = "/var/log/limentin/changes.log"
+change_log = "/var/log/limentin/changes.jsonl"
 # A viewer may look, an operator may take servers out and change tables, an admin may do everything.
 users = [{ name = "<admin>", role = "admin" }]
 

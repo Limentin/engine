@@ -8,6 +8,7 @@ Those for a running gateway find it by its socket. If yours is somewhere else th
 
 | Command | Does |
 |---|---|
+| `limentin <command> --help` | Shows how a command is written |
 | `limentin new` | Lists the templates |
 | `limentin new <template> <file> <name>=<value>...` | Writes a config from one |
 | `limentin check <config.toml>` | Says whether it is good, and otherwise what is wrong |
@@ -48,7 +49,7 @@ Those for a running gateway find it by its socket. If yours is somewhere else th
 
 | Command | Does |
 |---|---|
-| `limentin key <name> [<plan>]` | Makes an API key, and the line for the file |
+| `limentin key <name> [<plan>] [--file <file>]` | Makes an API key, and the line for the file with the keys. With `--file`, the line is added there |
 | `limentin sign <secret file> <address> <minutes> [<for whom>]` | Makes a link that ends |
 | `limentin authority create <folder>` | A private authority for certificates |
 | `limentin authority sign <folder> <name> <host>...` | A certificate from it |

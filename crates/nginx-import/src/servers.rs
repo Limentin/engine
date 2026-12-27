@@ -748,6 +748,13 @@ impl<'a> Import<'a> {
     if let Some(name) = self.made.get(&made) {
       return Ok(name.clone());
     }
+    self.hint_at_rights();
+    if file.starts_with("/etc/letsencrypt/") {
+      self.hint(
+        "`certbot --nginx` can't renew a certificate once NGINX is gone. The gateway can get its \
+         own: `[acme]`, and in `[[certificates]]` the option `hosts` instead of the files.",
+      );
+    }
     let mut steps = file.rsplit('/');
     let last = steps.next().unwrap_or_default();
     let last = last

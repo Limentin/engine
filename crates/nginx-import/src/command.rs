@@ -1,33 +1,39 @@
-//! `limentin import`: from the files of NGINX to one of ours.
+//! `limentin import`: what the command says, and the report next to the config.
 
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
-use crate::{Disk, Options, import};
+use crate::{Disk, Imported, Options, import};
 
-/// Writes the config and next to it the report, and says in short what became of the lines.
+/// Translates the config in this file. `words` can be `--port <old>=<new>`, also several times.
 ///
 /// # Errors
-/// When an option or a file is wrong, or when one of the new files is there already.
-pub fn write_import(from: &str, to: &str, words: &[&str]) -> Result<String, String> {
-  let options = options(words)?;
-  let (to, report) = (Path::new(to), Path::new(to).with_extension("md"));
-  let done = import(&Disk, Path::new(from), options)?;
-  write_new(to, &done.config)?;
-  write_new(&report, &done.report.text)?;
-  let counts = &done.report;
-  Ok(format!(
-    "{}: {} lines, {} translated, {} not needed, {} with a difference, {} not translated\n{}: \
-     what became of them",
-    to.display(),
-    counts.lines,
-    counts.done,
-    counts.not_needed,
-    counts.different,
-    counts.missing,
-    report.display()
-  ))
+/// When an option or a file is wrong.
+pub fn translate(from: &str, words: &[&str]) -> Result<Imported, String> {
+  import(&Disk, Path::new(from), options(words)?)
+}
+
+impl Imported {
+  /// Writes the report next to the config, and says in short what became of the lines.
+  ///
+  /// # Errors
+  /// When the file can't be written, or when it is there already.
+  pub fn write_report(&self, config: &str) -> Result<String, String> {
+    let file = Path::new(config).with_extension("md");
+    write_new(&file, &self.report.text)?;
+    let counts = &self.report;
+    Ok(format!(
+      "{config}: {} lines, {} translated, {} not needed, {} with a difference, {} not \
+       translated\n{}: what became of them",
+      counts.lines,
+      counts.done,
+      counts.not_needed,
+      counts.different,
+      counts.missing,
+      file.display()
+    ))
+  }
 }
 
 fn options(words: &[&str]) -> Result<Options, String> {
@@ -67,14 +73,16 @@ mod tests {
       "http { server { listen 80; return 204; } }",
     )
     .expect("a file");
-    let import = |words: &[&str]| write_import(&path("nginx.conf"), &path("new.toml"), words);
+    let import = |words: &[&str]| translate(&path("nginx.conf"), words);
     assert!(import(&["--port", "80"]).is_err() && import(&["--else"]).is_err());
-    let said = import(&["--port", "80=18080"]).expect("it is new");
+    let done = import(&["--port", "80=18080"]).expect("a good config");
+    assert!(done.config.contains("0.0.0.0:18080"), "{}", done.config);
+    let said = done.write_report(&path("new.toml")).expect("it is new");
     assert!(said.contains("4 lines, 4 translated"), "{said}");
-    let config = std::fs::read_to_string(path("new.toml")).expect("it is there");
-    assert!(config.contains("0.0.0.0:18080"), "{config}");
     assert!(std::fs::exists(path("new.md")).expect("a folder"));
-    assert!(import(&[]).is_err(), "it is there now");
+    done
+      .write_report(&path("new.toml"))
+      .expect_err("it is there now");
     std::fs::remove_dir_all(&folder).expect("it is ours");
   }
 }

@@ -11,7 +11,7 @@ use limentin_calls::{Gate, Source};
 use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::{Endpoint, Ports};
 use limentin_status::{Http3Counts, Metrics, Status, View};
-use limentin_stream::{Place, Purpose, Sockets};
+use limentin_stream::{Place, Purpose, Sockets, is_of_use, left_out};
 use limentin_waf::Suggestion;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -201,6 +201,10 @@ impl Gateway {
     let mut notes = Vec::new();
     if old.config.admin_socket != config.admin_socket {
       notes.push("the socket of the config API moves with the next start".to_owned());
+    }
+    if let Some(note) = left_out(&config) {
+      log(&note);
+      notes.push(note);
     }
     let limits = config.limits.clone();
     let listeners = to_open(&config);
@@ -766,7 +770,7 @@ fn port_of(
 fn to_open(config: &Config) -> Vec<Listener> {
   let all = &config.listeners;
   let addresses = || all.iter().map(|one| one.address);
-  let needs_one = |one: &&Listener| !is_behind(one.address, addresses());
+  let needs_one = |one: &&Listener| is_of_use(one.address) && !is_behind(one.address, addresses());
   all.iter().filter(needs_one).cloned().collect()
 }
 
@@ -810,6 +814,7 @@ fn open_webrtc(
 fn udp_to_open(config: &Config) -> Vec<UdpListener> {
   let all = &config.udp_listeners;
   let addresses = || all.iter().map(|one| one.address);
-  let needs_one = |one: &&UdpListener| !is_behind(one.address, addresses());
+  let needs_one =
+    |one: &&UdpListener| is_of_use(one.address) && !is_behind(one.address, addresses());
   all.iter().filter(needs_one).cloned().collect()
 }

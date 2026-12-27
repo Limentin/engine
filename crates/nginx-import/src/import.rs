@@ -153,6 +153,25 @@ impl<'a> Import<'a> {
     self.conf_file(file)
   }
 
+  /// Where the gateway writes instead, if NGINX has this in a folder of its own.
+  pub fn own_place(file: &str) -> Option<String> {
+    ["/var/log", "/var/cache"].iter().find_map(|above| {
+      let rest = Path::new(file).strip_prefix(above).ok()?;
+      let name = rest.strip_prefix("nginx").ok()?.to_str()?.replace('/', "-");
+      let name = if name.is_empty() { "nginx" } else { &name };
+      Some(format!("{above}/limentin/{name}"))
+    })
+  }
+
+  /// For whatever only some users may read.
+  pub fn hint_at_rights(&mut self) {
+    self.hint(
+      "NGINX starts as root, and the service of the gateway as the user `limentin`. Keys, sockets \
+       and folders have to be open to that user. `limentin reload` names the first one that isn't, \
+       and the old config stays in use.",
+    );
+  }
+
   /// The port that ours gets for one of NGINX.
   pub fn port(&self, port: u16) -> u16 {
     let mut ports = self.options.ports.iter();

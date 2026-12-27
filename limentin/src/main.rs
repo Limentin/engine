@@ -7,14 +7,14 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Method;
-use limentin_access::{new_api_key, read_secret, sign_link};
+use limentin_access::{add_api_key, new_api_key, read_secret, sign_link};
 use limentin_admin::{Admin, call, in_words, open, open_after, show, usual_socket};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
 use limentin_compare::compare;
 use limentin_config::Config;
-use limentin_nginx_import::write_import;
-use limentin_templates::{list, write_new};
+use limentin_nginx_import::translate;
+use limentin_templates::{list, write_config, write_new};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
@@ -45,7 +45,7 @@ certificates of your own, for backends, clients and tests:
        limentin authority revoke <folder> <name>
 
 keys and links, for the rules api_key and signed_link:
-       limentin key <name> [<plan>]
+       limentin key <name> [<plan>] [--file <file>]
        limentin sign <secret file> <address> <minutes> [<whom it is for>]
 
 with a running gateway, by the socket that its config names under [admin]. Without one, it is
@@ -100,14 +100,16 @@ fn main() -> ExitCode {
   };
   let done = match arguments.as_slice() {
     ["--version"] => say(&format!("limentin {}", env!("CARGO_PKG_VERSION"))),
-    ["new"] => say(&list()),
+    ["--help" | "-h" | "help"] => say(USAGE),
+    ["new"] | ["new", "--help" | "-h"] => say(&list()),
+    [command, .., "--help" | "-h"] => say(&usage_of(command)),
     ["new", name, file, values @ ..] => write_new(name, file, values)
       .and_then(|said| check(file, &own_name()).and_then(|()| say(&said))),
     ["schema"] => say(&format!("{:#}", limentin_config::schema())),
     ["check", path] => check(path, &own_name()),
     ["check", path, "--name", name] => check(path, name),
     ["run", path, options @ ..] => run(Path::new(path), options),
-    ["import", from, to, options @ ..] => write_import(from, to, options)
+    ["import", from, to, options @ ..] => import(from, to, options)
       .and_then(|said| say(&said))
       .and_then(|()| check(to, &own_name())),
     ["compare", old, new, file, options @ ..] => runtime()
@@ -123,8 +125,10 @@ fn main() -> ExitCode {
       sign(Path::new(folder), name, hosts)
     }
     ["authority", "revoke", folder, name] => revoke(Path::new(folder), name),
-    ["key", name] => key(name, None),
-    ["key", name, plan] => key(name, Some(plan)),
+    ["key", name] => key(name, None, None),
+    ["key", name, "--file", file] => key(name, None, Some(file)),
+    ["key", name, plan] => key(name, Some(plan), None),
+    ["key", name, plan, "--file", file] => key(name, Some(plan), Some(file)),
     ["sign", secret, address, minutes] => link(secret, address, minutes, ""),
     ["sign", secret, address, minutes, whom] => link(secret, address, minutes, whom),
     ["sign-out", socket, sign_in, user] => {
@@ -230,11 +234,16 @@ fn capture(words: &[&str]) -> Result<Value, String> {
   Ok(options.into())
 }
 
-fn key(name: &str, plan: Option<&str>) -> Result<(), String> {
+fn key(name: &str, plan: Option<&str>, file: Option<&str>) -> Result<(), String> {
   let (key, line) = new_api_key(name, plan)?;
-  say(&format!(
-    "the key, which is shown only now:\n{key}\n\nthe line for the file of the keys:\n{line}"
-  ))
+  let key = format!("the key, which is shown only now:\n{key}\n");
+  let Some(file) = file else {
+    return say(&format!(
+      "{key}\nthe line for the file of the keys:\n{line}"
+    ));
+  };
+  add_api_key(Path::new(file), &line)?;
+  say(&format!("{key}\n{file} has the line for it now"))
 }
 
 fn link(secret: &str, address: &str, minutes: &str, whom: &str) -> Result<(), String> {
@@ -249,6 +258,26 @@ fn link(secret: &str, address: &str, minutes: &str, whom: &str) -> Result<(), St
 
 fn say(text: &str) -> Result<(), String> {
   writeln!(io::stdout(), "{text}").map_err(|error| error.to_string())
+}
+
+/// The lines about one command, or all if there is no such command.
+fn usage_of(command: &str) -> String {
+  let mut is_about_it = false;
+  let mut lines = Vec::new();
+  for line in USAGE.lines() {
+    is_about_it = match line.split_once("limentin ") {
+      Some((_, words)) => words.split(' ').next() == Some(command),
+      // A long line goes on below, further to the right.
+      None => is_about_it && line.starts_with("        "),
+    };
+    if is_about_it {
+      lines.push(line.trim_start_matches("usage:").trim_start());
+    }
+  }
+  match lines.is_empty() {
+    true => USAGE.to_owned(),
+    false => format!("usage: {}", lines.join("\n       ")),
+  }
 }
 
 /// Shows the console until somebody presses Ctrl-C.
@@ -270,6 +299,13 @@ fn own_name() -> String {
   let name = nix::unistd::gethostname().unwrap_or_default();
   let name = name.to_string_lossy();
   name.split('.').next().unwrap_or_default().to_owned()
+}
+
+fn import(from: &str, to: &str, options: &[&str]) -> Result<String, String> {
+  let imported = translate(from, options)?;
+  let next = write_config(to, &imported.config)?;
+  let said = imported.write_report(to)?;
+  Ok(format!("{said}. Have a look at both, and then: {next}"))
 }
 
 fn check(path: &str, name: &str) -> Result<(), String> {
@@ -355,6 +391,19 @@ fn run(file: &Path, options: &[&str]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn one_command_has_its_own_help() {
+    let help = usage_of("authority");
+    assert!(
+      help.starts_with("usage: limentin authority create"),
+      "{help}"
+    );
+    assert_eq!(help.lines().count(), 3, "{help}");
+    let help = usage_of("compare");
+    assert!(help.ends_with("[--any-certificate]"), "{help}");
+    assert_eq!(usage_of("nothing"), USAGE);
+  }
 
   #[test]
   fn the_guide_has_every_command() {

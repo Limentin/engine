@@ -28,7 +28,7 @@ mod words;
 
 use std::path::Path;
 
-pub use command::write_import;
+pub use command::translate;
 pub use folder::{Disk, Folder};
 pub use import::Options;
 pub use notes::Report;

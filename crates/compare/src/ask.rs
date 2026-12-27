@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 
 use crate::questions::Question;
 
@@ -105,6 +106,35 @@ impl Asker {
     Ok(Self { place, tls })
   }
 
+  /// Whether somebody is there who could answer. Two gateways that can't be reached are alike too,
+  /// but nobody wants to know that.
+  ///
+  /// # Errors
+  /// Says why not.
+  pub async fn reach(&self, question: &Question) -> Result<(), String> {
+    let place = format!("{}://{}", self.place.scheme(), self.place.authority);
+    let connected = timeout(PATIENCE, self.connect()).await;
+    let stream = connected.unwrap_or_else(|_| Err("nobody answers".to_owned()));
+    let stream = stream.map_err(|error| format!("{place}: {error}"))?;
+    if let Some(tls) = &self.tls {
+      let secured = timeout(PATIENCE, secure(tls, stream, question)).await;
+      let secured = secured.unwrap_or_else(|_| Err("no TLS in time".to_owned()));
+      secured.map_err(|error| {
+        let hint = match error.contains("certificate") {
+          true => ". --host says which name it should be for, and --any-certificate takes any",
+          false => "",
+        };
+        format!("{place}: {error}{hint}")
+      })?;
+    }
+    Ok(())
+  }
+
+  async fn connect(&self) -> Result<TcpStream, String> {
+    let stream = TcpStream::connect(&self.place.address).await;
+    stream.map_err(|error| error.to_string())
+  }
+
   /// # Errors
   /// Says why there is no answer.
   pub async fn ask(&self, question: &Question) -> Result<Heard, String> {
@@ -113,20 +143,14 @@ impl Asker {
   }
 
   async fn ask_without_end(&self, question: &Question) -> Result<Heard, String> {
-    let stream = TcpStream::connect(&self.place.address).await;
-    let stream = stream.map_err(|error| error.to_string())?;
-    let Some(tls) = &self.tls else {
-      return self.send(stream, question).await;
-    };
-    let host = question.header(&HOST);
-    let host = host
-      .parse::<Authority>()
-      .map_err(|error| format!("{host}: {error}"))?;
-    let connector = TlsConnector::from(tls.config(false).clone());
-    let stream = connector.connect(tls.name(host.host())?, stream).await;
-    self
-      .send(stream.map_err(|error| error.to_string())?, question)
-      .await
+    let stream = self.connect().await?;
+    match &self.tls {
+      Some(tls) => {
+        let stream = secure(tls, stream, question).await?;
+        self.send(stream, question).await
+      }
+      None => self.send(stream, question).await,
+    }
   }
 
   async fn send(
@@ -174,6 +198,21 @@ impl Asker {
       port: self.place.port,
     })
   }
+}
+
+/// Whoever is asked shows a certificate for the host of the question.
+async fn secure(
+  tls: &BackendTls,
+  stream: TcpStream,
+  question: &Question,
+) -> Result<TlsStream<TcpStream>, String> {
+  let host = question.header(&HOST);
+  let host = host
+    .parse::<Authority>()
+    .map_err(|error| format!("{host}: {error}"))?;
+  let connector = TlsConnector::from(tls.config(false).clone());
+  let stream = connector.connect(tls.name(host.host())?, stream).await;
+  stream.map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

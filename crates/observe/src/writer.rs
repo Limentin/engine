@@ -116,7 +116,7 @@ fn write_all(shared: &Shared, target: &mut Target) {
   let mut lines = Vec::new();
   loop {
     let is_over = shared.take(&mut lines);
-    let mut result = Ok(());
+    let mut result = target.follow();
     for line in lines.drain(..) {
       result = result.and(target.write(&line));
     }
@@ -187,16 +187,22 @@ impl Target {
     result.map_err(|error| error.to_string())
   }
 
-  /// Also notices when a file was moved away, as `logrotate` does, and starts a new one.
-  fn flush(&mut self) -> Result<(), String> {
+  /// Starts a new file when the old one was moved away, as `logrotate` does.
+  fn follow(&mut self) -> Result<(), String> {
     if let Self::File(path, file, id) = self {
-      file.flush().map_err(|error| error.to_string())?;
       let now = std::fs::metadata(&*path).ok();
       if now.map(|about| (about.dev(), about.ino())) != Some(*id) {
         (*file, *id) = open(path)?;
       }
     }
     Ok(())
+  }
+
+  fn flush(&mut self) -> Result<(), String> {
+    match self {
+      Self::File(_, file, _) => file.flush().map_err(|error| error.to_string()),
+      _ => Ok(()),
+    }
   }
 }
 
@@ -212,7 +218,6 @@ mod tests {
     writer.write("one".to_owned());
     thread::sleep(PAUSE * 2);
     std::fs::rename(&path, &old).expect("a move");
-    thread::sleep(PAUSE * 2);
     writer.write("two".to_owned());
     writer.finish();
     writer.write("three".to_owned());

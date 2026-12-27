@@ -18,8 +18,10 @@ license: All rights reserved
 overrides:
   deb:
     depends: [libc6 (>= 2.31), libgcc-s1, ca-certificates, passwd]
+    recommends: [logrotate]
   rpm:
     depends: [glibc >= 2.31, libgcc, ca-certificates, shadow-utils]
+    recommends: [logrotate]
 
 contents:
   - src: ${STAGE}/bin/limentin
@@ -31,6 +33,9 @@ contents:
     expand: true
   - src: packaging/linux/limentin.service
     dst: /usr/lib/systemd/system/limentin.service
+  - src: packaging/linux/logrotate
+    dst: /etc/logrotate.d/limentin
+    type: config|noreplace
   - dst: /etc/limentin
     type: dir
     file_info: { mode: 0750, owner: limentin, group: limentin }

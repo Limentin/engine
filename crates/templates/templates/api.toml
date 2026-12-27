@@ -2,7 +2,8 @@
 #: host: the name of the API, such as api.example.com. It has to lead to this computer
 #: to...: where the API listens, such as 127.0.0.1:3000 or 10.0.0.1:80
 #: contact: where the certificate authority can write to, such as admin@example.com
-#: keys = /etc/limentin/api-keys: the file with the lines that `limentin key <name> <plan>` writes
+#: keys = /etc/limentin/api-keys: the file with the lines that `limentin key` writes
+#> limentin key a-program small --file <keys>
 
 [[virtual_servers]]
 name = "api"

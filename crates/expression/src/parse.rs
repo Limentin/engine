@@ -217,7 +217,13 @@ impl Parser {
     if self.take("contains") {
       return Ok(Test::Contains(field, self.text()?));
     }
-    Ok(Test::Has(field))
+    match self.peek() {
+      Some(Word::Name(word)) if !["and", "or"].contains(&word.as_str()) => wrong(format!(
+        "there is no comparison {word:?}. There are ==, !=, ~, !~, <, <=, >, >=, in, not in, \
+         starts_with, ends_with and contains"
+      )),
+      _ => Ok(Test::Has(field)),
+    }
   }
 
   fn is(&mut self, field: Field) -> Result<Test, ExpressionError> {

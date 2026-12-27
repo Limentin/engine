@@ -178,7 +178,7 @@ pub struct File {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccessLog {
-  /// The file. After it was moved away, `kill -HUP` starts a new one.
+  /// The file. Once it was moved away, the gateway begins a new one.
   pub file: Option<String>,
   /// Instead of a file: the address of a syslog server.
   pub syslog: Option<String>,

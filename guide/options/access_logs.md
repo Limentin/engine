@@ -4,7 +4,7 @@
 
 Logs about requests, connections and calls.
 
-- **`file`** (text): The file. After it was moved away, `kill -HUP` starts a new one.
+- **`file`** (text): The file. Once it was moved away, the gateway begins a new one.
 - **`syslog`** (text): Instead of a file: the address of a syslog server.
 - **`line`** (text): How a line looks, such as `${time.stamp} ${client} ${status}`.
 - **`fields`** (table): Instead of `line`: writes JSON, with a text for each field.

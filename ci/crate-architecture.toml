@@ -278,7 +278,7 @@ allowed_external_dependencies = ["toml"]
 name = "limentin-templates"
 path = "crates/templates"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
 allowed_external_dependencies = []
 
 [[packages]]

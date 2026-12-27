@@ -22,7 +22,8 @@ import tomllib
 from pathlib import Path
 
 GUIDE = Path(__file__).resolve().parent.parent
-PROGRAM = os.environ.get("LIMENTIN", str(GUIDE.parent / "target/release/limentin"))
+# Whole, because it is started from other folders.
+PROGRAM = Path(os.environ.get("LIMENTIN", GUIDE.parent / "target/release/limentin")).resolve()
 BLOCK = re.compile(r"(?:<!-- (in|wrong|skip): (.*?) -->\n+)?^```toml\n(.*?)^```$", re.S | re.M)
 HEADING = re.compile(r"^#+ (.*)$", re.M)
 # What an entry needs besides what the guide shows.
@@ -83,8 +84,6 @@ def prepare(folder: Path) -> None:
   subprocess.run([PROGRAM, "authority", "create", etc / "authority", "--classic"], check=True)
   sign = [PROGRAM, "authority", "sign", etc / "authority", "example", "example.com"]
   subprocess.run(sign, check=True)
-  for file in (GUIDE / "test/files").iterdir():
-    (etc / file.name).write_bytes(file.read_bytes())
 
 
 def broken_links(page: Path) -> list[str]:

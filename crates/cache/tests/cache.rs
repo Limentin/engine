@@ -540,7 +540,8 @@ mod tests {
       "miss"
     );
     assert_eq!(server.count(), 4);
-    assert_eq!(cache.purge(&Purge::Tag("red".into())), 3);
+    // Both are in memory. The first one is on disk too, and the other one may be by now.
+    assert_eq!(cache.purge(&Purge::Tag("red".into())), 2);
     assert!(foreign.exists());
     let _ = std::fs::remove_dir_all(folder);
   }

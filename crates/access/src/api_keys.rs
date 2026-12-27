@@ -1,11 +1,14 @@
 //! Keys for programs, and how much each may use.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use limentin_base::{Name, Tally, write_secret};
+use limentin_base::{Name, Tally, give_to_the_owner_of_the_folder, write_secret};
 use limentin_config::{ApiKeys as Config, Quota};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -72,6 +75,37 @@ pub fn new_api_key(name: &str, plan: Option<&str>) -> Result<(String, String), S
   let hash = hex(&Sha256::digest(&key));
   let plan = plan.map_or_else(String::new, |plan| format!(":{plan}"));
   Ok((key, format!("{name}:{hash}{plan}")))
+}
+
+/// Adds a line to the file of the keys, and makes the file when there is none.
+///
+/// # Errors
+/// When the file can't be read or written.
+pub fn add_api_key(file: &Path, line: &str) -> Result<(), String> {
+  let add = || -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).mode(0o640);
+    // A new file is only made where nothing is. Otherwise, a link in the folder of the gateway could
+    // lead root to make one elsewhere, and to give it away.
+    let mut keys = match options.clone().create_new(true).open(file) {
+      Ok(new) => {
+        give_to_the_owner_of_the_folder(&new, file);
+        new
+      }
+      Err(error) if error.kind() == ErrorKind::AlreadyExists => options.open(file)?,
+      Err(error) => return Err(error),
+    };
+    let mut text = String::new();
+    keys.read_to_string(&mut text)?;
+    // Somebody may have written the last line without an end.
+    let end = if text.is_empty() || text.ends_with('\n') {
+      ""
+    } else {
+      "\n"
+    };
+    keys.write_all(format!("{end}{line}\n").as_bytes())
+  };
+  add().map_err(|error| format!("{}: {error}", file.display()))
 }
 
 impl ApiKeys {
@@ -246,8 +280,8 @@ fn read_usage(file: &Path) -> Result<HashMap<String, (u64, Tally)>, String> {
 mod tests {
   use std::collections::BTreeMap;
   use std::fs;
+  use std::os::unix::fs::{PermissionsExt, symlink};
   use std::path::PathBuf;
-
   use std::time::Duration;
 
   use limentin_config::Period;
@@ -281,6 +315,31 @@ mod tests {
   fn clean(config: &Config) {
     let folder: Option<PathBuf> = config.file.parent().map(Into::into);
     let _ = fs::remove_dir_all(folder.expect("a folder"));
+  }
+
+  #[test]
+  fn a_line_is_added_to_the_file_without_harm_to_the_others() {
+    let config = config("add", "# no end");
+    let file = &config.file;
+    let mut keys = Vec::new();
+    for name in ["one", "two"] {
+      let (key, line) = new_api_key(name, Some("small")).expect("a key");
+      add_api_key(file, &line).expect("a line more");
+      keys.push(key);
+    }
+    let there = ApiKeys::load(config.clone(), None).expect("keys");
+    assert!(keys.iter().all(|key| there.find(key).is_some()));
+    fs::remove_file(file).expect("the file");
+    add_api_key(file, "a:b").expect("a new file");
+    let mode = fs::metadata(file).expect("the file").permissions().mode();
+    assert_eq!(mode & 0o007, 0, "nobody else may read it");
+    add_api_key(&file.join("below"), "a:b").expect_err("this is no folder");
+    fs::remove_file(file).expect("the file");
+    let elsewhere = file.with_file_name("elsewhere");
+    symlink(&elsewhere, file).expect("a link");
+    add_api_key(file, "a:b").expect_err("the link leads nowhere");
+    assert!(!elsewhere.exists());
+    clean(&config);
   }
 
   #[test]

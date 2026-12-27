@@ -43,7 +43,7 @@ address = "0.0.0.0:443"
 tls = { certificates = ["shop"], min_version = "1.3" }
 ```
 
-A new file is noticed within seconds. If it doesn't fit its key, the old one stays, and the log says so. With several certificates, the name that the client asks for decides which one it gets.
+The user `limentin` has to be able to read both files. For those of `certbot`, [two commands](from-nginx.md#2-run-it-next-to-nginx) see to that. A new file is noticed within seconds. If it doesn't fit its key, the old one stays, and the log says so. With several certificates, the name that the client asks for decides which one it gets.
 
 ## Certificates of your own
 

@@ -65,6 +65,14 @@ soon grep -q '"status":200' /var/log/limentin/access.log
 limentin save > /dev/null || fail "it can't write its own config"
 echo "answers on port 80, and writes its log and its config"
 
+if command -v logrotate > /dev/null; then
+  logrotate --force /etc/logrotate.d/limentin || fail "logrotate"
+  [ -s /var/log/limentin/access.log.1 ] || fail "the log is still in its place"
+  curl -sS http://127.0.0.1/ > /dev/null
+  soon grep -q '"status":200' /var/log/limentin/access.log
+  echo "begins a new log when the old one is moved away"
+fi
+
 (limentin console --port 18480 > /tmp/console 2>&1 & echo $! > /tmp/console.pid)
 soon curl -fsS http://127.0.0.1:18480/
 curl -sS http://127.0.0.1:18480/ | grep -q '<title>Limentin' || fail "no console"

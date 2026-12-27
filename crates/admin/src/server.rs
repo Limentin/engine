@@ -467,7 +467,6 @@ async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<B
   }
 }
 
-/// `If-Match: "7"` makes a change only if config 7 is still in use.
 fn etag(version: u64) -> Option<(header::HeaderName, HeaderValue)> {
   let version = HeaderValue::from_str(&format!("\"{version}\"")).ok()?;
   Some((header::ETAG, version))
@@ -487,6 +486,7 @@ fn part<'a>(setting: &'a str, name: &[&'a str]) -> Result<Part<'a>, (StatusCode,
   }
 }
 
+/// `If-Match: "7"` makes a change only if config 7 is still in use.
 fn expected_version(headers: &http::HeaderMap) -> Result<Option<u64>, (StatusCode, String)> {
   let Some(value) = headers.get(header::IF_MATCH) else {
     return Ok(None);

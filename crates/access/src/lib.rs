@@ -17,7 +17,7 @@ mod tokens;
 mod web;
 
 pub use all::{Access, Counts, News, Part};
-pub use api_keys::{ApiKeys, Holder, Left, new_api_key};
+pub use api_keys::{ApiKeys, Holder, Left, add_api_key, new_api_key};
 pub use browser::{CorsAnswer, cors, is_from_here};
 pub use credentials::Credentials;
 pub use jwt::{Refusal, name_in};

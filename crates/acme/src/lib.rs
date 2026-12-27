@@ -14,7 +14,7 @@ use instant_acme::{
 };
 use limentin_base::write_secret;
 use limentin_config::{Acme, Certificate, Config};
-use rcgen::generate_simple_self_signed;
+use rcgen::{CertificateParams, KeyPair};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
@@ -23,6 +23,7 @@ const FOLDER_OF_CHALLENGES: &str = "/.well-known/acme-challenge/";
 const DNS_TIME: Duration = Duration::from_secs(120);
 /// For the authority to look and decide.
 const PATIENCE: Duration = Duration::from_secs(120);
+const YEAR: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the authority may ask for over HTTP right now, by its token.
 #[derive(Clone, Default)]
@@ -57,15 +58,19 @@ pub fn fill_in(config: &Config) -> Result<(), String> {
     if certificate.automatic.is_empty() || certificate.chain.exists() {
       continue;
     }
-    let own = generate_simple_self_signed(certificate.automatic.clone())
+    let (chain, key) = signed_by_itself(&certificate.automatic)
       .map_err(|error| format!("certificate {}: {error}", certificate.name))?;
-    write_pair(
-      certificate,
-      &own.cert.pem(),
-      &own.signing_key.serialize_pem(),
-    )?;
+    write_pair(certificate, &chain, &key)?;
   }
   Ok(())
+}
+
+fn signed_by_itself(hosts: &[String]) -> Result<(String, String), rcgen::Error> {
+  let key = KeyPair::generate()?;
+  let mut params = CertificateParams::new(hosts)?;
+  // The usual end is thousands of years away, which looks like a mistake in the status.
+  params.not_after = (SystemTime::now() + YEAR).into();
+  Ok((params.self_signed(&key)?.pem(), key.serialize_pem()))
 }
 
 /// Whether it is time to ask for this certificate. Reads its files.
@@ -321,6 +326,8 @@ mod tests {
     assert_eq!(mode & 0o777, 0o600);
     assert!(limentin_tls::Tls::load(&config, None).is_ok());
     assert!(needs_renewal(certificate));
+    let there = limentin_tls::Certificate::load(certificate).expect("a certificate");
+    assert_eq!(there.status(SystemTime::now()).days_left, 364);
     let before = fs::read(&certificate.key).expect("a key");
     fill_in(&config).expect("a folder");
     assert_eq!(fs::read(&certificate.key).expect("a key"), before);

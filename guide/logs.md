@@ -36,7 +36,7 @@ percent = 10
 
 A log never makes a request wait. When the disk is too slow, lines are lost instead, and the numbers count how many.
 
-Let `logrotate` move the file, and then tell the gateway to begin a new one with `systemctl kill --signal=HUP limentin`.
+The packages bring a rule for `logrotate`: every file `/var/log/limentin/*.log` is turned over once a day and kept for two weeks. For a file elsewhere, write one like `/etc/logrotate.d/limentin`. The gateway notices by itself that a file was moved away, and begins a new one.
 
 ## Numbers for Prometheus
 

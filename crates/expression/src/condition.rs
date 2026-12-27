@@ -284,6 +284,7 @@ pub(crate) mod tests {
       ("methods == 'GET'", "there is no \"methods\""),
       ("method == 'GET", "isn't closed"),
       ("method == 'GET' path", "expected and, or"),
+      ("path matches '^/a'", "There are ==, !=, ~"),
       ("(method == 'GET'", "expected )"),
       ("path ~ '('", "regular expression"),
       ("path ~ 5", "a text in quotes"),

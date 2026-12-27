@@ -95,7 +95,22 @@ impl<'a> Import<'a> {
     } else if ["/dev/stdout", "/dev/stderr", "stderr"].contains(&target) {
       // Without a file, lines go to the error output.
     } else if variables(target).is_empty() {
-      entries.push(entry("file", self.whole_file(target)));
+      let file = self.whole_file(target);
+      let place = match Self::own_place(&file) {
+        Some(place) => {
+          let how = format!("it goes to {place}, because NGINX still writes into the old one");
+          self.notes.different(one, &how);
+          place
+        }
+        None => {
+          self.hint(
+            "The service of the packages writes logs into /var/log/limentin only. For another \
+             folder, `systemctl edit limentin` needs a line with `ReadWritePaths=`.",
+          );
+          file
+        }
+      };
+      entries.push(entry("file", place));
     } else {
       return Err("a log has one file, whatever a request is about".to_owned());
     }
@@ -186,5 +201,39 @@ mod tests {
     .has_not("c-test\"]")
     .says("there is nothing like $pipe here");
     http("server { return 204; }").says("NGINX writes a log of all requests anyway");
+  }
+
+  #[test]
+  fn two_programs_never_write_into_the_same_log() {
+    let kept = "proxy_cache_path /var/cache/nginx keys_zone=a:1m max_size=1m;";
+    let all = http(&format!(
+      "{kept} access_log /var/log/nginx/access.log; access_log /var/log/nginx/shop/all.log;
+       server {{ location / {{ proxy_pass http://10.0.0.1; proxy_cache a; }} }}"
+    ));
+    all.has("file = \"/var/log/limentin/access.log\"");
+    all.has("file = \"/var/log/limentin/shop-all.log\"");
+    all.has("disk = { folder = \"/var/cache/limentin/nginx\", mb = 1 }");
+    all.says("it goes to /var/log/limentin/access.log, because NGINX still writes");
+    assert_eq!(all.report.different, 2, "{}", all.report.text);
+
+    let own = http("access_log /srv/logs/a.log; server { return 204; }");
+    own
+      .has("file = \"/srv/logs/a.log\"")
+      .says("ReadWritePaths=");
+  }
+
+  #[test]
+  fn tells_what_the_user_of_the_gateway_has_to_be_able_to_read() {
+    let rights = "as the user `limentin`";
+    let certificate = "ssl_certificate /etc/letsencrypt/live/a/fullchain.pem;
+      ssl_certificate_key /etc/letsencrypt/live/a/privkey.pem;";
+    http(&format!(
+      "server {{ listen 443 ssl; {certificate} return 204; }}"
+    ))
+    .says(rights)
+    .says("can't renew a certificate once NGINX is gone");
+    http("server { location / { proxy_pass http://unix:/run/a.sock; } }").says(rights);
+    let without = http("server { location / { proxy_pass http://10.0.0.1; } }");
+    assert!(!without.report.text.contains(rights));
   }
 }

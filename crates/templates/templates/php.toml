@@ -33,6 +33,9 @@ matches = '/\.'
 except = '^/\.well-known/'
 rules = [{ answer = { status = 404 } }]
 
+# On Debian and Ubuntu, only the group www-data may use this socket. This lets the gateway in:
+#   sudo usermod --append --groups www-data limentin && sudo systemctl restart limentin
+# On Fedora and RHEL, add limentin to listen.acl_users in /etc/php-fpm.d/www.conf instead.
 [[pools]]
 name = "php"
 servers = ["<php>"]

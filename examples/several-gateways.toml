@@ -35,7 +35,7 @@ first = "right"
 # Only for whoever runs the gateway: limentin status|reload|save|upgrade|changes <socket>
 socket = "/run/limentin/admin.sock"
 # A line for each change, and for each that was refused.
-change_log = "/var/log/limentin/changes.log"
+change_log = "/var/log/limentin/changes.jsonl"
 # For everybody else, by the route with `admin` below. viewer: only looks. operator: also drains
 # servers, changes tables, purges and signs out. admin: also changes the config.
 users = [

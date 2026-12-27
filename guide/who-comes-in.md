@@ -57,10 +57,10 @@ The application needs no sign-in of its own: it reads `X-User`, and nobody else 
 
 ## Keys for programs
 
-`limentin key` makes a key and the line for the file. The gateway only stores the hash, so a stolen file is no use to anybody.
+`limentin key` makes a key, shows it once, and adds a line to the file. Only the hash of the key is in there, so a stolen file is no use to anybody.
 
 ```bash
-limentin key partner-one small
+sudo limentin key partner-one small --file /etc/limentin/keys
 ```
 
 ```toml

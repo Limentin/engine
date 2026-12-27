@@ -1,4 +1,4 @@
-# Files and the cache
+# Files, PHP and the cache
 
 ## A site from a folder
 
@@ -20,6 +20,30 @@ routes = [
 - The user `limentin` has to be able to read the folder: `sudo -u limentin ls /srv/site`.
 
 To put a new version in place at once, let `/srv/site` be a link and rename a new one over it.
+
+## PHP
+
+For WordPress, Laravel, Symfony and the like, there is a template. Files go out as they are, and scripts to `php-fpm`:
+
+<!-- do: a shop in PHP
+sudo apt-get install -y --no-install-recommends --no-download php-fpm > /dev/null 2>&1 &&
+sudo mkdir -p /var/www/shop && echo '<?php echo "Hello from PHP at ", $_SERVER["REQUEST_URI"];' | sudo tee /var/www/shop/index.php > /dev/null &&
+echo "<svg/>" | sudo tee /var/www/shop/logo.svg > /dev/null && sudo systemctl start php8.3-fpm
+-->
+
+```console
+$ sudo limentin new php /etc/limentin/limentin.toml host=shop.example.com folder=/var/www/shop contact=you@example.com
+the config is good
+/etc/limentin/limentin.toml is written. Have a look at it, and then: limentin reload
+$ sudo usermod --append --groups www-data limentin
+$ sudo systemctl restart limentin
+```
+
+On Debian and Ubuntu, only the group `www-data` may talk to `php-fpm`, so the user of the gateway joins it. Otherwise visitors get a 502, and `limentin status` says `Permission denied`. On Fedora and RHEL, add `limentin` to `listen.acl_users` in `/etc/php-fpm.d/www.conf` instead.
+
+<!-- do: a page, an address that index.php takes care of, and a file
+get() { curl --insecure --resolve shop.example.com:443:127.0.0.1 "https://shop.example.com$1"; }; get / | grep "Hello from PHP at /" && get /product/7?size=2 | grep "Hello from PHP at /product/7?size=2" && get /logo.svg | grep svg
+-->
 
 ## Keep answers
 

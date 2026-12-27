@@ -404,13 +404,17 @@ impl<'a> Import<'a> {
     let name = self.names.new_name("cache", zone);
     let mut entries = vec![entry("name", name.as_str())];
     let folder = path.word(0);
+    let place = Self::own_place(folder);
     let most = option(path, "max_size")
       .and_then(|text| size(text).ok())
       .unwrap_or(1 << 30);
     let mb = u32::try_from(most >> 20).unwrap_or(u32::MAX).max(1);
     entries.push(entry(
       "disk",
-      table(vec![entry("folder", folder), entry("mb", mb)]),
+      table(vec![
+        entry("folder", place.as_deref().unwrap_or(folder)),
+        entry("mb", mb),
+      ]),
     ));
     let comment = format!("{} {}", path.place, path.show());
     self
@@ -418,8 +422,8 @@ impl<'a> Import<'a> {
       .push(Section::new("[[caches]]", comment, entries));
     self.notes.done(path);
     self.hint(
-      "A cache begins empty. Give it a folder of its own if NGINX still runs, because it can't \
-       read what NGINX has kept.",
+      "A cache begins empty, because the gateway can't read what NGINX has kept. It needs a folder \
+       of its own: what NGINX has in /var/cache/nginx is in /var/cache/limentin here.",
     );
     self.made.insert(key, name.clone());
     name

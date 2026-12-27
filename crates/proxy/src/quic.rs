@@ -16,6 +16,7 @@ use limentin_quic::{
   Attempt, Clients, Connection, DatagramsFor, Endpoint, Facts, Knock, Numbers, Recent, Terms,
   Verdict, WantsWebSocket, judge,
 };
+use limentin_stream::is_of_use;
 use limentin_tls::Identity;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -78,7 +79,7 @@ pub fn to_open(config: &Config) -> Vec<Listener> {
     config
       .listeners
       .iter()
-      .filter(|one| one.http3 != Http3::Off)
+      .filter(|one| one.http3 != Http3::Off && is_of_use(one.address))
   };
   let needs_one = |one: &&Listener| !is_behind(one.address, all().map(|one| one.address));
   all().filter(needs_one).cloned().collect()

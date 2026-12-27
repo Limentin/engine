@@ -2,7 +2,8 @@
 #: to...: servers with vLLM, SGLang or llama.cpp, such as 10.0.0.11:8000
 #: model: the name that the model has there, such as qwen3-32b
 #: listen = 127.0.0.1:18473: where the gateway listens. Put TLS on it before others can reach it
-#: keys = /etc/limentin/model-keys: the file with the lines that `limentin key <name>` writes
+#: keys = /etc/limentin/model-keys: the file with the lines that `limentin key` writes
+#> limentin key a-program --file <keys>
 
 [[virtual_servers]]
 name = "models"

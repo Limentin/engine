@@ -1,12 +1,14 @@
 //! `limentin new`: configs for common setups, to begin with. Each template is a config with
-//! comments, and its first lines say what it is for and which values it needs.
+//! comments. Its first lines say what it is for, which values it needs, and what somebody has to do
+//! before a gateway can use it.
 
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::io::{Error, ErrorKind};
-use std::os::unix::fs::{MetadataExt, chown};
 use std::path::Path;
+
+use limentin_base::give_to_the_owner_of_the_folder;
 
 /// What a package puts in the place of the config. Nobody misses it.
 const OF_THE_PACKAGE: &str = include_str!("../../../packaging/limentin.toml");
@@ -15,6 +17,7 @@ const OF_THE_PACKAGE: &str = include_str!("../../../packaging/limentin.toml");
 /// has a better place, and can't see this one.
 const SOCKET_TO_TRY: &str = "/tmp/limentin.sock";
 const SOCKET_OF_THE_PACKAGE: &str = "/run/limentin/admin.sock";
+const ADMIN: &str = "[admin]";
 
 /// Homebrew keeps the files of services below a folder of its own.
 const HOMEBREW: Option<&str> = if !cfg!(target_os = "macos") {
@@ -42,7 +45,15 @@ const TEMPLATES: [(&str, &str); 10] = [
 struct Template {
   about: &'static str,
   values: Vec<Wanted>,
+  /// Commands and other things to do before the config can be used.
+  before: Vec<&'static str>,
   config: String,
+}
+
+/// A template with the values of somebody.
+struct Filled {
+  config: String,
+  before: Vec<String>,
 }
 
 /// A value that somebody has to say.
@@ -61,11 +72,13 @@ impl Template {
     let mut heads = text.lines().map_while(|line| line.strip_prefix("#: "));
     let about = heads.next()?;
     let values = heads.filter_map(Wanted::read).collect();
-    let rest = text.lines().skip_while(|line| line.starts_with("#:"));
-    let config: Vec<&str> = rest.collect();
+    let before = text.lines().filter_map(|line| line.strip_prefix("#> "));
+    let is_head = |line: &&str| line.starts_with("#:") || line.starts_with("#>");
+    let config: Vec<&str> = text.lines().skip_while(is_head).collect();
     Some(Self {
       about,
       values,
+      before: before.collect(),
       config: config.join("\n").trim_start().to_owned() + "\n",
     })
   }
@@ -119,11 +132,38 @@ fn describe(name: &str, template: &Template) -> String {
 /// When there is no such template, when a value is missing or can't be used, or when there is a
 /// config already.
 pub fn write_new(name: &str, file: &str, words: &[&str]) -> Result<String, String> {
+  let Filled { config, before } = fill(name, words)?;
+  let next = write_config(file, &config)?;
+  let mut said = format!("{file} is written. Have a look at it, and then:");
+  for step in &before {
+    let _ = write!(said, "\n  {}", with_folders_below(HOMEBREW, step));
+  }
+  said += if before.is_empty() { " " } else { "\n  " };
+  said += &next;
+  if config.contains(SOCKET_TO_TRY) && next.contains(" run ") {
+    let _ = write!(
+      said,
+      "\nWhile it runs, this shows what it does: limentin status {SOCKET_TO_TRY}"
+    );
+  }
+  Ok(said)
+}
+
+/// Writes a config that may come from elsewhere, and says which command uses it. In the place of the
+/// one that a package brings, it keeps the way in for the commands.
+///
+/// # Errors
+/// When there is a config already that somebody has changed, or when it can't be written.
+pub fn write_config(file: &str, config: &str) -> Result<String, String> {
+  let mut config = config.to_owned();
   let of_the_package = with_folders_below(HOMEBREW, OF_THE_PACKAGE);
   let is_installed = std::fs::read_to_string(file).is_ok_and(|text| text == of_the_package);
-  let mut config = fill(name, words)?;
   if is_installed {
     config = config.replace(SOCKET_TO_TRY, SOCKET_OF_THE_PACKAGE);
+    if !config.lines().any(|line| line == ADMIN) {
+      let (_, options) = OF_THE_PACKAGE.split_once(ADMIN).unwrap_or_default();
+      let _ = write!(config, "\n# From the package\n{ADMIN}{options}");
+    }
   }
   let config = with_folders_below(HOMEBREW, &config);
   let (written, next) = if is_installed {
@@ -131,27 +171,14 @@ pub fn write_new(name: &str, file: &str, words: &[&str]) -> Result<String, Strin
     (std::fs::write(file, config), "limentin reload".to_owned())
   } else {
     let there = OpenOptions::new().write(true).create_new(true).open(file);
-    let written = there.and_then(|mut file| file.write_all(config.as_bytes()));
-    if written.is_ok() {
-      give_to_the_owner_of_the_folder(Path::new(file));
-    }
+    let written = there.and_then(|mut new| {
+      give_to_the_owner_of_the_folder(&new, Path::new(file));
+      new.write_all(config.as_bytes())
+    });
     (written, format!("limentin run {file}"))
   };
   written.map_err(|error| format!("{file}: {}", why(&error)))?;
-  Ok(format!(
-    "{file} is written. Have a look at it, and then: {next}"
-  ))
-}
-
-/// Root writes the config, but it is the user of the gateway who saves changes into it.
-fn give_to_the_owner_of_the_folder(file: &Path) {
-  let folder = file
-    .parent()
-    .filter(|folder| !folder.as_os_str().is_empty());
-  if let Ok(folder) = std::fs::metadata(folder.unwrap_or(Path::new("."))) {
-    // Only root may, and nobody else needs it.
-    let _ = chown(file, Some(folder.uid()), Some(folder.gid()));
-  }
+  Ok(next)
 }
 
 fn why(error: &Error) -> String {
@@ -173,7 +200,7 @@ fn with_folders_below(prefix: Option<&str>, config: &str) -> String {
     .replace("/usr/share/limentin", &format!("{prefix}/share/limentin"))
 }
 
-fn fill(name: &str, words: &[&str]) -> Result<String, String> {
+fn fill(name: &str, words: &[&str]) -> Result<Filled, String> {
   let template = Template::find(name)
     .ok_or_else(|| format!("there is no template {name:?}. `limentin new` lists them"))?;
   let wrong = |what: String| format!("{what}\n\n{}", describe(name, &template));
@@ -192,6 +219,7 @@ fn fill(name: &str, words: &[&str]) -> Result<String, String> {
     said.push((name, value));
   }
   let mut config = template.config.clone();
+  let mut before = template.before.join("\n");
   for wanted in &template.values {
     let mut values: Vec<&str> = said
       .iter()
@@ -202,14 +230,20 @@ fn fill(name: &str, words: &[&str]) -> Result<String, String> {
       values.extend(wanted.usual);
     }
     let name = wanted.name;
-    config = match (values.as_slice(), wanted.is_list) {
+    match (values.as_slice(), wanted.is_list) {
       ([], _) => return Err(wrong(format!("{name} is missing"))),
-      (all, true) => config.replace(&format!("<{name}...>"), &all.join("\", \"")),
-      ([only], false) => config.replace(&format!("<{name}>"), only),
+      (all, true) => config = config.replace(&format!("<{name}...>"), &all.join("\", \"")),
+      ([only], false) => {
+        config = config.replace(&format!("<{name}>"), only);
+        before = before.replace(&format!("<{name}>"), only);
+      }
       (_, false) => return Err(wrong(format!("{name} is there twice"))),
-    };
+    }
   }
-  Ok(config)
+  Ok(Filled {
+    config,
+    before: before.lines().map(str::to_owned).collect(),
+  })
 }
 
 #[cfg(test)]
@@ -248,7 +282,9 @@ mod tests {
   #[test]
   fn each_template_is_a_good_config() {
     for (name, text) in TEMPLATES {
-      let config = fill(name, words(name)).expect("all values are there");
+      let config = fill(name, words(name))
+        .expect("all values are there")
+        .config;
       Config::parse_for(&config, "a").expect(name);
       assert!(!config.contains("#:") && !config.contains("...>"), "{name}");
       assert!(text.lines().all(|line| line.len() < 230), "{name}");
@@ -264,7 +300,9 @@ mod tests {
         let place = format!("<{}{dots}>", value.name);
         assert!(template.config.contains(&place), "{name}: {place}");
       }
-      let filled = fill(name, words(name)).expect("all values are there");
+      let filled = fill(name, words(name))
+        .expect("all values are there")
+        .config;
       let left = filled.lines().find(|line| {
         let after = line.split_once('<').map(|(_, after)| after);
         after.is_some_and(|after| after.starts_with(|c: char| c.is_ascii_lowercase()))
@@ -277,8 +315,36 @@ mod tests {
   }
 
   #[test]
+  fn says_what_has_to_be_there_before_the_config_can_be_used() {
+    let file = std::env::temp_dir().join(format!("limentin-{}-team.toml", std::process::id()));
+    let name = file.display().to_string();
+    let words = [&["keys=/etc/keys"], words("console")].concat();
+    let said = write_new("console", &name, &words).expect("a new file");
+    std::fs::remove_file(&file).expect("the file");
+    let (_, steps) = said.split_once("and then:\n").expect("steps");
+    let steps: Vec<&str> = steps.lines().map(str::trim).collect();
+    let run = format!("limentin run {name}");
+    assert_eq!(steps, ["limentin key sam --file /etc/keys", &run]);
+  }
+
+  #[test]
+  fn each_file_with_secrets_is_named_before_the_config_is_used() {
+    for (name, text) in TEMPLATES {
+      let filled = fill(name, words(name)).expect("all values are there");
+      let needs = text.contains("[[api_keys]]") || text.contains("secret_file");
+      assert_eq!(!filled.before.is_empty(), needs, "{name}");
+      assert!(
+        filled.before.iter().all(|step| !step.contains('<')),
+        "{name}"
+      );
+    }
+  }
+
+  #[test]
   fn several_values_become_a_list() {
-    let config = fill("first", &["to=a:1", "to=b:2"]).expect("a config");
+    let config = fill("first", &["to=a:1", "to=b:2"])
+      .expect("a config")
+      .config;
     assert!(config.contains("servers = [\"a:1\", \"b:2\"]"), "{config}");
     assert!(config.contains("listen = \"127.0.0.1:18473\""), "{config}");
   }
@@ -295,7 +361,7 @@ mod tests {
       ("first", &["to=${secret}"], "can't be"),
       ("first", &["to="], "can't be"),
     ] {
-      let error = fill(name, words).expect_err(reason);
+      let error = fill(name, words).err().expect(reason);
       assert!(error.contains(reason), "{error}");
     }
   }
@@ -313,7 +379,11 @@ mod tests {
   fn never_writes_over_a_file() {
     let file = std::env::temp_dir().join(format!("limentin-{}-new.toml", std::process::id()));
     let name = file.display().to_string();
-    write_new("first", &name, &["to=a:1"]).expect("a new file");
+    let said = write_new("first", &name, &["to=a:1"]).expect("a new file");
+    assert!(
+      said.ends_with("limentin status /tmp/limentin.sock"),
+      "{said}"
+    );
     write_new("first", &name, &["to=b:2"]).expect_err("it is there already");
     let text = std::fs::read_to_string(&file).expect("the file");
     std::fs::remove_file(&file).expect("the file");
@@ -333,6 +403,13 @@ mod tests {
       text.contains(&with_folders_below(HOMEBREW, SOCKET_OF_THE_PACKAGE)),
       "{text}"
     );
+    let socket = with_folders_below(HOMEBREW, SOCKET_OF_THE_PACKAGE);
+    std::fs::write(&file, &of_the_package).expect("a file");
+    write_config(&name, "limits = { connections = 5 }\n").expect("nobody misses it");
+    let text = std::fs::read_to_string(&file).expect("the file");
+    let config = Config::parse_for(&text, "a").expect("a good config");
+    assert_eq!(config.admin_socket.as_deref(), Some(Path::new(&socket)));
+    assert_eq!(config.limits.connections, 5);
     std::fs::write(&file, of_the_package + "\n# mine\n").expect("a file");
     write_new("first", &name, &["to=b:2"]).expect_err("somebody has changed it");
     std::fs::remove_file(&file).expect("the file");
@@ -347,8 +424,10 @@ mod tests {
   fn homebrew_has_all_folders_in_its_own() {
     let config = with_folders_below(Some("/opt/homebrew"), OF_THE_PACKAGE);
     assert!(config.contains("\"/opt/homebrew/var/run/limentin/admin.sock\""));
-    assert!(config.contains("\"/opt/homebrew/var/log/limentin/changes.log\""));
-    let console = fill("console", words("console")).expect("all values are there");
+    assert!(config.contains("\"/opt/homebrew/var/log/limentin/changes.jsonl\""));
+    let console = fill("console", words("console"))
+      .expect("all values are there")
+      .config;
     let there = with_folders_below(Some("/opt/homebrew"), &console);
     assert!(there.contains("/opt/homebrew/etc/limentin/console-keys"));
     assert!(

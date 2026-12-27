@@ -5,6 +5,7 @@
 #: issuer: the address of the provider, letter by letter as it writes it
 #: client: the name that the provider gave to this application
 #: secret = /etc/limentin/sign-in-secret: the file with the secret that the provider gave to it
+#> write the secret of the provider into <secret>, and let the user of the gateway read it
 
 # At the provider, https://<host>/.sign-in/done is the address that people come back to.
 [[sign_ins]]

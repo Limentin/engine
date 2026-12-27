@@ -63,16 +63,25 @@ pub async fn compare(old: &str, new: &str, file: &str, words: &[&str]) -> Result
     Asker::new(old, options.checks_certificates)?,
     Asker::new(new, options.checks_certificates)?,
   ));
+  if let Some(question) = asked.first() {
+    both.0.reach(question).await?;
+    both.1.reach(question).await?;
+  }
   let next = Arc::new(AtomicUsize::new(0));
+  let silent = Arc::new(AtomicUsize::new(0));
   let mut workers = JoinSet::new();
   for _ in 0..options.at_once.min(asked.len()) {
     let (asked, both, next) = (Arc::clone(&asked), Arc::clone(&both), Arc::clone(&next));
+    let silent = Arc::clone(&silent);
     workers.spawn(async move {
       let mut found: Vec<(usize, Vec<Difference>)> = Vec::new();
       while let Some((index, question)) = take(&next, &asked) {
         let first = both.0.ask(question).await;
         let new = both.1.ask(question).await;
         let again = both.0.ask(question).await;
+        if first.is_err() && again.is_err() && new.is_err() {
+          silent.fetch_add(1, Ordering::Relaxed);
+        }
         found.push((index, differences(question, &first, &again, &new)));
       }
       found
@@ -84,7 +93,8 @@ pub async fn compare(old: &str, new: &str, file: &str, words: &[&str]) -> Result
       *place = differences;
     }
   }
-  Ok(report(&questions, &found, &options.known))
+  let silent = silent.load(Ordering::Relaxed);
+  Ok(report(&questions, &found, silent, &options.known))
 }
 
 fn take<'a>(next: &AtomicUsize, all: &'a [Question]) -> Option<(usize, &'a Question)> {
@@ -204,6 +214,40 @@ mod tests {
     for file in [file, &known] {
       std::fs::remove_file(file).expect("it is there");
     }
+  }
+
+  #[tokio::test]
+  async fn silence_is_never_told_as_an_answer() {
+    let file = std::env::temp_dir().join(format!("limentin-silence-{}", std::process::id()));
+    std::fs::write(&file, "GET /a\n\nGET /b\n").expect("a file");
+    let file = file.to_str().expect("a name");
+    let closes = |text: &str| match text.lines().next() {
+      Some("GET /a HTTP/1.1") => say("200", "", "a"),
+      _ => String::new(),
+    };
+    let (old, new) = (server(closes).await, server(closes).await);
+    let compared = compare(&old, &new, file, &[])
+      .await
+      .expect("both are there");
+    let told = "2 requests: 1 with the same answer, 0 different for a known reason, 0 different\n\
+                1 request that neither of them answers";
+    assert_eq!(compared.text, told);
+
+    // Bound, so that nobody else gets it, and closed.
+    let gone = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let nowhere = format!("http://{}", gone.local_addr().expect("it has one"));
+    drop(gone);
+    for (old, new) in [(&old, &nowhere), (&nowhere, &new), (&nowhere, &nowhere)] {
+      let error = compare(old, new, file, &[])
+        .await
+        .err()
+        .expect("nobody there");
+      assert!(error.starts_with(&nowhere), "{error}");
+    }
+    let secured = old.replace("http:", "https:");
+    let error = compare(&secured, &new, file, &[]).await.err();
+    assert!(error.expect("no TLS there").starts_with(&secured));
+    std::fs::remove_file(file).expect("it is there");
   }
 
   #[test]

@@ -9,4 +9,4 @@
 
 [admin]
 socket = "/run/limentin/admin.sock"
-change_log = "/var/log/limentin/changes.log"
+change_log = "/var/log/limentin/changes.jsonl"

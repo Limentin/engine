@@ -412,11 +412,9 @@ impl Store {
     let Some(mut shard) = self.shard(&entry.key.address) else {
       return Vec::new();
     };
-    self.sweep(
-      &mut shard,
-      |key, _| *key == entry.key,
-      |vary| *vary == entry.vary,
-    )
+    let of_its_key = |key: &Key, _: &[String]| *key == entry.key;
+    let (_, files) = self.sweep(&mut shard, of_its_key, |vary| *vary == entry.vary);
+    files
   }
 
   /// Returns how many answers it was, and the names of files that nobody needs any more. It looks
@@ -436,54 +434,65 @@ impl Store {
       }
       purges.push_back((self.now(), purge.clone()));
     }
-    let before =
-      self.entries.load(Ordering::Relaxed) + self.entries_on_disk.load(Ordering::Relaxed);
     let hits = |key: &Key, tags: &[String]| purge.hits(key, tags);
-    let mut names = Vec::new();
     if let Purge::Address(address) = purge {
-      if let Some(mut shard) = self.shard(address) {
-        names = self.sweep(&mut shard, hits, |_| true);
-      }
-    } else {
-      for shard in &self.shards {
-        names.extend(self.sweep(&mut lock(shard), hits, |_| true));
-      }
+      let shard = self.shard(address);
+      return shard.map_or_else(Default::default, |mut shard| {
+        self.sweep(&mut shard, hits, |_| true)
+      });
     }
-    let after = self.entries.load(Ordering::Relaxed) + self.entries_on_disk.load(Ordering::Relaxed);
-    (before.saturating_sub(after), names)
+    let mut count = 0;
+    let mut names = Vec::new();
+    for shard in &self.shards {
+      let (gone, files) = self.sweep(&mut lock(shard), hits, |_| true);
+      count += gone;
+      names.extend(files);
+    }
+    (count, names)
   }
 
+  /// Returns the same as `purge`. An answer in memory and on disk is one.
   fn sweep(
     &self,
     shard: &mut Shard,
     hits: impl Fn(&Key, &[String]) -> bool,
     fits: impl Fn(&Vary) -> bool,
-  ) -> Vec<String> {
+  ) -> (usize, Vec<String>) {
+    let mut count = 0;
     let mut names = Vec::new();
     let mut empty = Vec::new();
-    for (key, Group { variants, .. }) in shard.memory.iter_mut() {
+    for (key, Group { variants, .. }) in shard.disk.iter_mut() {
       let gone = variants.extract_if(.., |one| hits(key, &one.tags) && fits(&one.vary));
-      self.count_out(&gone.collect::<Vec<_>>());
+      let gone: Vec<_> = gone.collect();
+      let in_memory = shard.memory.peek(key).map(|group| &group.variants);
+      let goes_there_too = |one: &&Arc<Stored>| {
+        let mut others = in_memory.into_iter().flatten();
+        others.any(|other| other.vary == one.vary && hits(key, &other.tags))
+      };
+      count += gone.len() - gone.iter().filter(goes_there_too).count();
+      names.extend(self.count_out_of_disk(&gone));
       if variants.is_empty() {
         empty.push(key.clone());
       }
     }
     for key in empty.drain(..) {
-      shard.memory.pop(&key);
+      shard.disk.pop(&key);
       shard.drop_address(&key.address);
     }
-    for (key, Group { variants, .. }) in shard.disk.iter_mut() {
+    for (key, Group { variants, .. }) in shard.memory.iter_mut() {
       let gone = variants.extract_if(.., |one| hits(key, &one.tags) && fits(&one.vary));
-      names.extend(self.count_out_of_disk(&gone.collect::<Vec<_>>()));
+      let gone: Vec<_> = gone.collect();
+      count += gone.len();
+      self.count_out(&gone);
       if variants.is_empty() {
         empty.push(key.clone());
       }
     }
     for key in empty {
-      shard.disk.pop(&key);
+      shard.memory.pop(&key);
       shard.drop_address(&key.address);
     }
-    names
+    (count, names)
   }
 
   /// Whether the answer for a key could not be kept a moment ago. Then nobody waits for another
@@ -623,11 +632,11 @@ mod tests {
       let (count, files) = store.purge(&purge);
       (count, files.len(), store.entries.load(Ordering::Relaxed))
     };
-    assert_eq!(there(Purge::Address("https://a/x".into())), (2, 1, 2));
+    assert_eq!(there(Purge::Address("https://a/x".into())), (1, 1, 2));
     assert_eq!(there(Purge::Address("https://a/".into())), (0, 0, 3));
-    assert_eq!(there(Purge::Prefix("https://a/".into())), (3, 1, 1));
+    assert_eq!(there(Purge::Prefix("https://a/".into())), (2, 1, 1));
     assert_eq!(there(Purge::Tag("red".into())), (2, 0, 1));
-    assert_eq!(there(Purge::All), (4, 1, 0));
+    assert_eq!(there(Purge::All), (3, 1, 0));
   }
 
   #[test]

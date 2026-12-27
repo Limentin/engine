@@ -16,7 +16,7 @@
 - [HTTPS and certificates](https.md)
 - [Decide who comes in](who-comes-in.md)
 - [Limits and attacks](limits-and-attacks.md)
-- [Files and the cache](files-and-cache.md)
+- [Files, PHP and the cache](files-and-cache.md)
 - [Logs, numbers and traces](logs.md)
 - [Console, API and Terraform](console-and-api.md)
 - [TCP, UDP and DNS](tcp-udp-dns.md)

@@ -17,7 +17,13 @@ struct Group<'a> {
   all: Vec<(&'a Question, &'a str)>,
 }
 
-pub fn report(questions: &Questions, found: &[Vec<Difference>], known: &[Known]) -> Compared {
+/// `silent` is how many requests neither of them has answered, such as those that NGINX ends with 444.
+pub fn report(
+  questions: &Questions,
+  found: &[Vec<Difference>],
+  silent: usize,
+  known: &[Known],
+) -> Compared {
   let mut groups: Vec<Group> = Vec::new();
   let (mut same, mut explained, mut others) = (0, 0, 0);
   for ((question, _), differences) in questions.all.iter().zip(found) {
@@ -43,6 +49,7 @@ pub fn report(questions: &Questions, found: &[Vec<Difference>], known: &[Known])
     }
   }
   // Those that nobody has explained, and of them the most frequent, come last: there the eye is.
+  same -= silent.min(same);
   groups.sort_by_key(|group| (group.why.is_none(), group.all.len()));
   let mut text = String::new();
   let left_out = groups.len().saturating_sub(MOST_GROUPS);
@@ -57,6 +64,13 @@ pub fn report(questions: &Questions, found: &[Vec<Difference>], known: &[Known])
     "{}: {same} with the same answer, {explained} different for a known reason, {others} different",
     count(questions.all.len(), "request")
   );
+  if silent > 0 {
+    let _ = write!(
+      text,
+      "\n{} that neither of them answers",
+      count(silent, "request")
+    );
+  }
   let twice = questions.all.iter().map(|(_, count)| count - 1).sum();
   let rest = [
     (twice, "with a request that was there before"),
@@ -111,7 +125,7 @@ mod tests {
     let status = || vec![one("status 200, now 404")];
     let known = vec![one("header age: nothing, now \"1\"")];
     let found = [status(), status(), status(), status(), known, Vec::new()];
-    let compared = report(&questions, &found, &[]);
+    let compared = report(&questions, &found, 0, &[]);
     assert!(!compared.is_explained);
     assert_eq!(
       compared.text,
@@ -137,7 +151,7 @@ status 200, now 404
   fn lines_that_were_not_used_are_counted() {
     let log = "\"GET /a HTTP/1.1\"\n\"GET /a HTTP/1.1\"\n\"PUT /a HTTP/1.1\"\nnothing";
     let questions = crate::questions::read(log).expect("a log");
-    let compared = report(&questions, &[Vec::new()], &[]);
+    let compared = report(&questions, &[Vec::new()], 0, &[]);
     assert!(compared.is_explained);
     for part in [
       "1 request: 1 with",

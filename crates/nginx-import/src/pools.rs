@@ -89,6 +89,14 @@ impl<'a> Import<'a> {
       }
       None => as_name(&wanted.target),
     };
+    let is_socket =
+      |server: &Value| matches!(server, Value::Text(text) if text.starts_with("unix:"));
+    let has_socket = entries.iter().any(|(key, value)| {
+      key == "servers" && matches!(value, Value::List(servers) if servers.iter().any(is_socket))
+    });
+    if has_socket {
+      self.hint_at_rights();
+    }
     let name = self.names.new_name("pool", &wish);
     let place = upstream.unwrap_or(from);
     let mut section = Section::new(

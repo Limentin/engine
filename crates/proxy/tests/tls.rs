@@ -204,6 +204,33 @@ mod tests {
     assert!(other.starts_with("HTTP/1.1 421"), "{other}");
   }
 
+  /// A config for every computer names `[::]` too. Where there is no IPv6, the rest still opens.
+  #[tokio::test]
+  async fn starts_with_and_without_ipv6() {
+    let files = Files::new("no-ipv6");
+    files.sign("a", "shop.test");
+    let config = r#"
+      certificates = [{ name = "a", certificate = "DIR/a.pem", key = "DIR/a.key" }]
+      listeners = [{ address = "[::]:0", tls = { certificates = ["a"] } }]
+      [[virtual_servers]]
+      name = "a"
+      listen = ["127.0.0.1:0", "[::]:0"]
+      routes = [{ path = "/", rules = [{ answer = { text = "here" } }] }]
+    "#;
+    let (gateway, _) = files.gateway(config).await;
+    let addresses = gateway.addresses().await;
+    let has_ipv6 = std::net::UdpSocket::bind("[::]:0").is_ok();
+    assert_eq!(addresses.len(), if has_ipv6 { 2 } else { 1 });
+    let mut ipv4 = addresses.iter().filter(|one| one.is_ipv4());
+    let address = *ipv4.next().expect("an address of IPv4");
+    let answer = talk(
+      address,
+      "GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(answer.ends_with("here"), "{answer}");
+  }
+
   #[tokio::test]
   async fn a_client_certificate_reaches_the_backend() {
     let files = Files::new("client");

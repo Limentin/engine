@@ -22,7 +22,11 @@ The console can have an address of its own, where everybody comes with a key and
 
 ```bash
 sudo limentin new console /etc/limentin/limentin.toml host=gateway.example.com contact=you@example.com admin=ann
+sudo limentin key ann --file /etc/limentin/console-keys
+sudo limentin reload
 ```
+
+The second command shows the key of Ann, once. The console asks for it.
 
 | Role | May |
 |---|---|
@@ -36,13 +40,14 @@ sudo limentin new console /etc/limentin/limentin.toml host=gateway.example.com c
 
 It is on the socket of the gateway, and on every route with `admin = true`.
 
-```bash
-api() { sudo curl --silent --unix-socket /run/limentin/admin.sock "$@"; }
-
-api http://gateway/status
-api http://gateway/config/pools/app
-api http://gateway/config/pools/app --request PUT --data '{"servers": ["10.0.0.1:80", "10.0.0.2:80"]}'
-api http://gateway/config/save --request POST
+```console
+$ api() { sudo curl --silent --unix-socket /run/limentin/admin.sock "$@"; }
+$ api http://gateway/config/pools/app
+{…"servers":["127.0.0.1:3000","127.0.0.1:3001"]…}
+$ api http://gateway/config/pools/app --request PUT --data '{"servers": ["10.0.0.1:80", "10.0.0.2:80"]}'
+{…}
+$ api http://gateway/config/save --request POST
+…
 ```
 
 | Request | Does |
