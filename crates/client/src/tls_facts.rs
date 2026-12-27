@@ -24,6 +24,18 @@ pub struct TlsFacts {
 }
 
 impl TlsFacts {
+  /// Whether requests for this host may use the connection. A browser may use one for several
+  /// hosts, but only those that the certificate names. Everything else is a request that was meant
+  /// for somebody else.
+  #[must_use]
+  pub fn is_for(&self, host: &str) -> bool {
+    let Some(asked) = &self.host else {
+      return true;
+    };
+    let covers = |certificate: &Arc<Certificate>| certificate.covers(host);
+    asked == host || self.certificates.iter().any(covers)
+  }
+
   /// Of a client as they usually are.
   #[must_use]
   pub fn imagined(host: &str) -> Self {

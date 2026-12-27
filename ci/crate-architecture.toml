@@ -28,6 +28,13 @@ allowed_internal_dependencies = []
 allowed_external_dependencies = []
 
 [[packages]]
+name = "limentin-workers"
+path = "crates/workers"
+layer = "foundation"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["tokio"]
+
+[[packages]]
 name = "limentin-config-file"
 path = "crates/config-file"
 layer = "foundation"
@@ -115,7 +122,7 @@ allowed_external_dependencies = [
 name = "limentin-upstream"
 path = "crates/upstream"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls", "limentin-workers"]
 allowed_external_dependencies = [
   "bytes",
   "fastrand",
@@ -395,6 +402,13 @@ allowed_internal_dependencies = ["limentin-ai", "limentin-base", "limentin-confi
 allowed_external_dependencies = ["bytes", "fastrand", "http", "http-body", "http-body-util", "serde", "serde_json", "tokio"]
 
 [[packages]]
+name = "limentin-lane"
+path = "crates/lane"
+layer = "assembly"
+allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-limits", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream"]
+allowed_external_dependencies = ["fastrand", "http", "httparse", "httpdate", "tokio"]
+
+[[packages]]
 name = "limentin-streams"
 path = "crates/streams"
 layer = "assembly"
@@ -482,6 +496,7 @@ allowed_internal_dependencies = [
   "limentin-fastcgi",
   "limentin-files",
   "limentin-http",
+  "limentin-lane",
   "limentin-limits",
   "limentin-models",
   "limentin-mqtt",
@@ -498,6 +513,7 @@ allowed_internal_dependencies = [
   "limentin-upstream",
   "limentin-waf",
   "limentin-webrtc",
+  "limentin-workers",
 ]
 allowed_external_dependencies = [
   "aws-lc-rs",

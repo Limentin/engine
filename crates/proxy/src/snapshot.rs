@@ -6,12 +6,13 @@ use std::time::SystemTime;
 
 use bytes::Bytes;
 use limentin_access::{Access, Passwords};
-use limentin_base::Name;
+use limentin_base::{Name, Names};
 use limentin_calls::Doors;
 use limentin_cluster::Secrets;
 use limentin_config::{Action, AnswerBody, Config, Rule, WebRtc};
 use limentin_devices::Devices;
 use limentin_files::Folder;
+use limentin_lane::Plan;
 use limentin_limits::Limiters;
 use limentin_models::Models;
 use limentin_plugin_host::Plugins;
@@ -43,6 +44,8 @@ type Stamp = (SystemTime, u64);
 /// One config and everything made from it. A request keeps the snapshot it started with.
 pub struct Snapshot {
   pub config: Config,
+  /// Which requests are ordinary.
+  pub plan: Plan,
   pub tls: Arc<Tls>,
   pub pools: Pools,
   files: Arc<Files>,
@@ -60,8 +63,8 @@ pub struct Snapshot {
   pub limiters: Limiters,
   pub copies: Arc<Semaphore>,
   pub observer: Observer,
-  backends: HashMap<Name, Backend>,
-  counters: HashMap<Name, Arc<Counters>>,
+  backends: Names<Backend>,
+  counters: Names<Arc<Counters>>,
   /// For each address with TLS: turns true once other clients are let in than before, such as after
   /// a certificate was revoked. Then the connections from before have to end.
   outdated: HashMap<SocketAddr, watch::Sender<bool>>,
@@ -244,7 +247,7 @@ impl Snapshot {
     let cookies = secrets.as_ref().map(|secrets| secrets.key("cookies"));
     let known_pools = before.map(|before| &before.pools);
     let pools = Pools::new(&config, &tls, known_pools, cookies, other).await?;
-    let mut backends = HashMap::new();
+    let mut backends = Names::default();
     for pool in &config.pools {
       let Some(dial) = pools.get(&pool.name).map(|pool| pool.dial()) else {
         continue;
@@ -316,6 +319,7 @@ impl Snapshot {
         || Arc::new(Semaphore::new(MOST_COPIES)),
         |before| Arc::clone(&before.copies),
       ),
+      plan: Plan::new(&config),
       config,
       tls: Arc::new(tls),
       files: Arc::new(files),

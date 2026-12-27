@@ -158,7 +158,7 @@ fn find_server<'a>(
   known.path.clone_from(&target.path);
   known.sent_path = target.path;
   let tls = known.ends.tls.as_ref();
-  if tls.is_some_and(|tls| !belongs_here(tls, &target.host)) {
+  if tls.is_some_and(|tls| !tls.is_for(&target.host)) {
     let text = "this connection is for another host";
     return Err(Failure::new(StatusCode::MISDIRECTED_REQUEST, text));
   }
@@ -172,19 +172,6 @@ fn find_server<'a>(
     known.visitor = sent.filter(is_ours);
   }
   Ok((server, target.sent_path))
-}
-
-/// A browser may use one connection for several hosts, but only those that the certificate names.
-/// Everything else is a request that was meant for somebody else.
-fn belongs_here(tls: &TlsFacts, host: &str) -> bool {
-  let Some(asked) = &tls.host else {
-    return true;
-  };
-  asked == host
-    || tls
-      .certificates
-      .iter()
-      .any(|certificate| certificate.covers(host))
 }
 
 fn nothing() -> Failure {

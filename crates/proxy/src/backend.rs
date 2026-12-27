@@ -13,7 +13,7 @@ use limentin_http::{Body, full};
 use limentin_quic::{CallError, Peers};
 use limentin_tls::{BackendTls, Tls};
 use limentin_upstream::{
-  AskOtherwise, Asked, Asking, Backends, Dial, NoAnswer, OtherWay, SendError, open_quic,
+  AskOtherwise, Asked, Asking, Backends, Dial, NoAnswer, OtherWay, SendError, Wires, open_quic,
 };
 
 use crate::scripts::Scripts;
@@ -25,6 +25,8 @@ const LARGEST_ANSWER: usize = 4096;
 #[derive(Clone)]
 pub struct Backend {
   pub tcp: Backends<Body>,
+  /// The same for the lane.
+  pub wires: Arc<Wires>,
   pub quic: Option<Arc<Quic>>,
   /// Instead of all others.
   pub scripts: Option<Arc<Scripts>>,
@@ -33,6 +35,7 @@ pub struct Backend {
 impl Backend {
   pub fn new(dial: Dial, quic: Option<Arc<Quic>>, scripts: Option<Arc<Scripts>>) -> Self {
     Self {
+      wires: Wires::new(dial.clone()),
       tcp: Backends::new(dial),
       quic,
       scripts,

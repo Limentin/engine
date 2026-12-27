@@ -19,6 +19,7 @@ hyper-util.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-tls.workspace = true
+limentin-workers.workspace = true
 serde.workspace = true
 sha2.workspace = true
 socket2.workspace = true

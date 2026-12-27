@@ -658,6 +658,11 @@ impl Taken {
     }
   }
 
+  #[must_use]
+  pub fn address(&self) -> Place {
+    self.member.address
+  }
+
   /// Whether a check or the server itself found out in the meantime that it is down.
   #[must_use]
   pub fn is_down(&self) -> bool {

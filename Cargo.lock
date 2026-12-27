@@ -2204,6 +2204,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-lane"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "http",
+ "httparse",
+ "httpdate",
+ "limentin-base",
+ "limentin-client",
+ "limentin-config",
+ "limentin-expression",
+ "limentin-http",
+ "limentin-limits",
+ "limentin-observe",
+ "limentin-request",
+ "limentin-rules",
+ "limentin-upstream",
+ "tokio",
+]
+
+[[package]]
 name = "limentin-limits"
 version = "0.1.0"
 dependencies = [
@@ -2317,6 +2338,7 @@ dependencies = [
  "limentin-fastcgi",
  "limentin-files",
  "limentin-http",
+ "limentin-lane",
  "limentin-limits",
  "limentin-models",
  "limentin-mqtt",
@@ -2333,6 +2355,7 @@ dependencies = [
  "limentin-upstream",
  "limentin-waf",
  "limentin-webrtc",
+ "limentin-workers",
  "quinn",
  "rcgen",
  "rustls",
@@ -2540,6 +2563,7 @@ dependencies = [
  "limentin-base",
  "limentin-config",
  "limentin-tls",
+ "limentin-workers",
  "nix",
  "serde",
  "sha2 0.11.3",
@@ -2579,6 +2603,13 @@ dependencies = [
  "md-5 0.11.0",
  "serde",
  "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "limentin-workers"
+version = "0.1.0"
+dependencies = [
  "tokio",
 ]
 

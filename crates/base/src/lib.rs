@@ -1,6 +1,7 @@
 //! What every other crate may use. It uses none of them.
 
 mod name;
+mod names;
 mod owner;
 mod part;
 mod place;
@@ -10,6 +11,7 @@ mod tally;
 mod utc;
 
 pub use name::{Name, NameError};
+pub use names::{NameHasher, Names};
 pub use owner::give_to_the_owner_of_the_folder;
 pub use part::Part;
 pub use place::{Place, UnixSocket};

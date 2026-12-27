@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use limentin_base::{Name, Place, log};
+use limentin_base::{Name, Names, Place, log};
 use limentin_config::{self as config, Config, ServerName};
 use limentin_tls::Tls;
 use tokio::net::lookup_host;
@@ -18,7 +18,7 @@ const LOOKUP: Duration = Duration::from_secs(5);
 
 /// The pools of one config, by name.
 pub struct Pools {
-  pools: HashMap<Name, Arc<Pool>>,
+  pools: Names<Arc<Pool>>,
   secret: Secret,
   _lookups: Vec<Task>,
 }
@@ -44,7 +44,7 @@ impl Pools {
       (None, None, Some(before)) => before.secret.clone(),
       (file, ..) => Secret::load(file.as_deref())?,
     };
-    let mut pools = HashMap::new();
+    let mut pools = Names::default();
     let mut lookups = Vec::new();
     for pool in &config.pools {
       let dial = Dial {

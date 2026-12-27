@@ -145,6 +145,14 @@ fn host(request: &Parts) -> Result<String, Refusal> {
     (Some(host), _) | (None, Some(host)) => host,
     (None, None) => return Err(Refusal::Host),
   };
+  read_host(host)
+}
+
+/// The host in the value of `Host`: lowercase, without the port and without a dot at the end.
+///
+/// # Errors
+/// Refuses what isn't a host.
+pub fn read_host(host: &str) -> Result<String, Refusal> {
   let authority: http::uri::Authority = host.parse().map_err(|_| Refusal::Host)?;
   let name = authority.host();
   let name = name.strip_suffix('.').unwrap_or(name);

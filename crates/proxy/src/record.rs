@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::BodyExt;
-use limentin_base::Name;
+use limentin_base::{Name, Names};
 use limentin_config::{Config, SECRETS};
 use limentin_http::Body;
 use limentin_observe::{
@@ -32,7 +32,7 @@ pub struct Observer {
   pub logs: Logs,
   pub spans: Arc<Spans>,
   pub captures: Arc<Captures>,
-  requests: HashMap<Name, Arc<Requests>>,
+  requests: Names<Arc<Requests>>,
   /// For requests that no virtual server took.
   others: Arc<Requests>,
   pub sessions: Arc<SessionTotals>,
@@ -74,6 +74,10 @@ impl Observer {
         .map(|before| Arc::clone(&before.others))
         .unwrap_or_default(),
     })
+  }
+
+  pub fn numbers(&self, server: &Name) -> Option<&Requests> {
+    self.requests.get(server).map(|numbers| &**numbers)
   }
 
   /// The numbers of each virtual server, and of what none of them took.
@@ -232,7 +236,9 @@ impl HttpBody for Told {
     cx: &mut Context<'_>,
   ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
     let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
-    let is_over = frame.is_none() || self.body.is_end_stream();
+    // Nothing comes after trailers, and nobody asks again.
+    let has_trailers = matches!(&frame, Some(Ok(frame)) if frame.is_trailers());
+    let is_over = frame.is_none() || has_trailers || self.body.is_end_stream();
     let keep = self.keep;
     if let Some(end) = &mut self.known.end {
       if let Some(Ok(frame)) = &frame

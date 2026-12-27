@@ -15,6 +15,7 @@ use limentin_base::{QuietLog, log};
 use limentin_client::{end_tls, is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
 use limentin_http::{Body, hold};
+use limentin_workers::Worker;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
@@ -25,7 +26,7 @@ use tokio_io_timeout::TimeoutStream;
 use crate::forward::{Ends, Guard, answer};
 use crate::gateway::Gateway;
 use crate::reply::{Silence, plain_answer};
-use crate::{devices, streams, tunnels};
+use crate::{devices, lane, streams, tunnels};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
@@ -50,6 +51,8 @@ const PAUSE: Duration = Duration::from_millis(100);
 /// To look for connections that the system accepted before we closed the address.
 const LAST_LOOK: Duration = Duration::from_millis(10);
 
+const START_OF_HTTP2: &[u8] = b"PRI * HTTP/2.0";
+
 /// An open address with the task that accepts its connections.
 pub struct Running {
   pub options: Listener,
@@ -66,7 +69,19 @@ impl Running {
   ) -> io::Result<Self> {
     let local = listener.local_addr()?;
     let (stop, stopped) = oneshot::channel();
-    let task = tokio::spawn(run(listener, options.address, gateway, stopped));
+    let address = options.address;
+    let task = match limentin_workers::least_busy() {
+      None => tokio::spawn(run(listener, address, gateway, stopped)),
+      Some(worker) => {
+        let listener = listener.into_std()?;
+        worker.spawn(async move {
+          match TcpListener::from_std(listener) {
+            Ok(listener) => run(listener, address, gateway, stopped).await,
+            Err(error) => log(&format!("{address}: {error}")),
+          }
+        })
+      }
+    };
     Ok(Self {
       options,
       local,
@@ -194,10 +209,29 @@ impl Door {
     });
     let (address, gateway) = (self.address, Arc::clone(&self.gateway));
     let quiet = Arc::clone(&self.quiet);
-    tokio::spawn(async move {
+    let work = async move |stream| {
       if let Err(error) = serve(stream, address, peer, gateway, held).await {
         quiet.log(&format!("{address}: refused {peer}: {error}"));
       }
+    };
+    let worker = limentin_workers::least_busy();
+    let load = worker.map(Worker::load);
+    let Some(worker) = worker.filter(|worker| !worker.is_this_thread()) else {
+      tokio::spawn(async move {
+        work(stream).await;
+        drop(load);
+      });
+      return;
+    };
+    // A socket belongs to the thread that waits for it.
+    let Ok(stream) = stream.into_std() else {
+      return;
+    };
+    worker.spawn(async move {
+      if let Ok(stream) = TcpStream::from_std(stream) {
+        work(stream).await;
+      }
+      drop(load);
     });
   }
 }
@@ -286,13 +320,12 @@ async fn serve(
       let speak = speak_http_or_relay(stream, http2, &limits, gateway, ends, door);
       return Box::pin(speak).await;
     }
-    // Without TLS, only the first bytes of a client say which version it speaks.
-    let http2 = http2
-      && timeout(limits.header_timeout, starts_http2(&stream))
-        .await
-        .map_err(|_| "it says nothing".to_owned())?;
-    let stream = with_write_limit(stream, limits.idle_timeout);
-    speak_http(stream, http2, &limits, gateway, ends).await;
+    if let Some(again) = lane::go(stream, in_lane(&limits), &gateway, &ends).await {
+      // Without TLS, only the first bytes of a client say which version it speaks.
+      let http2 = http2 && again.first().starts_with(START_OF_HTTP2);
+      let stream = again.map(|stream| with_write_limit(stream, limits.idle_timeout));
+      Box::pin(speak_http(stream, http2, &limits, gateway, ends)).await;
+    }
     return Ok(());
   };
   // A connection that only waits keeps this future. In a box, one without TLS takes half as much.
@@ -320,8 +353,19 @@ where
     let speak = speak_http_or_relay(stream, false, limits, gateway, ends, door);
     return Box::pin(speak).await;
   }
-  speak_http(stream, http2, limits, gateway, ends).await;
+  if http2 {
+    Box::pin(speak_http(stream, http2, limits, gateway, ends)).await;
+  } else if let Some(again) = lane::go(stream, in_lane(limits), &gateway, &ends).await {
+    Box::pin(speak_http(again, http2, limits, gateway, ends)).await;
+  }
   Ok(())
+}
+
+fn in_lane(limits: &Limits) -> limentin_lane::Limits {
+  limentin_lane::Limits {
+    head: limits.header_timeout,
+    last_request: LAST_REQUEST.min(limits.shutdown_timeout / 3),
+  }
 }
 
 /// On an address that also takes the calls of clients without UDP.
@@ -363,24 +407,6 @@ where
   let mut stream = TimeoutStream::new(stream);
   stream.set_write_timeout(Some(limit));
   Box::pin(stream)
-}
-
-/// Looks at the first bytes without taking them.
-async fn starts_http2(stream: &TcpStream) -> bool {
-  const START: &[u8] = b"PRI * HTTP/2.0";
-  let mut bytes = [0; START.len()];
-  loop {
-    let count = stream.peek(&mut bytes).await.unwrap_or(0);
-    let bytes = bytes.get(..count).unwrap_or_default();
-    if count == 0 || !START.starts_with(bytes) {
-      return false;
-    }
-    if count == START.len() {
-      return true;
-    }
-    // The rest is on its way.
-    sleep(Duration::from_millis(5)).await;
-  }
 }
 
 /// The requests of one connection, to notice when it has nothing to do.

@@ -17,6 +17,7 @@ crc32fast = "1"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
+httparse = "1.10"
 httpdate = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -99,6 +100,7 @@ limentin-fastcgi = { path = "crates/fastcgi" }
 limentin-nginx-import = { path = "crates/nginx-import" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
+limentin-lane = { path = "crates/lane" }
 limentin-limits = { path = "crates/limits" }
 limentin-models = { path = "crates/models" }
 limentin-mqtt = { path = "crates/mqtt" }
@@ -118,6 +120,7 @@ limentin-tunnels = { path = "crates/tunnels" }
 limentin-upstream = { path = "crates/upstream" }
 limentin-waf = { path = "crates/waf" }
 limentin-webrtc = { path = "crates/webrtc" }
+limentin-workers = { path = "crates/workers" }
 
 # A gateway reads bytes sent by strangers: none of them may end a thread. Every crate takes these
 # lints with `[lints] workspace = true`, and `scripts/check_crates.py` fails if one doesn't.

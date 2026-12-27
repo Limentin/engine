@@ -14,6 +14,7 @@ mod send;
 mod socket;
 mod sticky;
 mod vitals;
+mod wires;
 
 pub use dial::{AskOtherwise, Asked, Asking, Dial, NoAnswer, OtherWay, Purpose, Stream, To, Wire};
 pub use pool::{
@@ -23,3 +24,4 @@ pub use pools::Pools;
 pub use send::{Answer, Backends, SendError, Server, shape_http2};
 pub use socket::open_quic;
 pub use sticky::StickyNews;
+pub use wires::Wires;
