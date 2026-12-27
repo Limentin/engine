@@ -14,7 +14,7 @@ use limentin_quic::{
   Meter, Offer, Opened, Session, SessionEnd, SessionLimits, SessionNumbers, carry,
 };
 use limentin_status::SessionTotals;
-use limentin_upstream::{Ask, Taken, shape_http2};
+use limentin_upstream::{Ask, Taken, noted_hash_key, shape_http2};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -87,6 +87,7 @@ pub async fn open_session(
       tried: &tried,
       only: None,
       key: None,
+      hash: noted_hash_key(&visit.parts.extensions),
       scores: None,
     };
     let Ok(taken) = pool.take(&ask).await else {

@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http::{HeaderMap, Request};
 use limentin_base::Place;
-use limentin_config::{Source, StartTls};
+use limentin_config::{Keep, Source, StartTls};
 use limentin_tls::BackendTls;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -27,6 +27,8 @@ pub struct Dial {
   pub tls: Option<Arc<BackendTls>>,
   pub http2: bool,
   pub timeout: Duration,
+  /// Which connections stay open for the next requests.
+  pub keep: Keep,
   pub source: Source,
   /// For health checks of servers that speak something else, which happens elsewhere.
   pub other: Option<OtherWay>,
@@ -174,6 +176,7 @@ impl Dial {
     same_tls
       && self.http2 == other.http2
       && self.timeout == other.timeout
+      && self.keep == other.keep
       && self.source == other.source
       && match (&self.other, &other.other) {
         (None, None) => true,

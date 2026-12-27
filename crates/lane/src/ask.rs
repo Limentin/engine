@@ -103,14 +103,16 @@ impl<'a> Question<'a, '_> {
     let mut request = Buffer::default();
     self.write_request(visit, &mut request);
     let retry: &Retry = self.pool.retry();
+    let hash = self.pool.hash_key(&visit.known);
+    let hash = hash.as_deref();
     let (mut tried, mut tries, start) = (Vec::new(), 0, self.since);
     // What the client gets if no other server can do better.
     let mut last = None;
     loop {
-      let mut taken = self.take(visit, &tried).await;
+      let mut taken = self.take(visit, &tried, hash).await;
       if taken.is_none() && retry.again && !tried.is_empty() {
         tried.clear();
-        taken = self.take(visit, &tried).await;
+        taken = self.take(visit, &tried, hash).await;
       }
       let Some(taken) = taken else {
         let last = last.unwrap_or_else(|| visit.refuse(unavailable(self.server)));
@@ -163,7 +165,7 @@ impl<'a> Question<'a, '_> {
     }
   }
 
-  async fn take(&self, visit: &Visit<'_>, tried: &[Place]) -> Option<Taken> {
+  async fn take(&self, visit: &Visit<'_>, tried: &[Place], hash: Option<&str>) -> Option<Taken> {
     // `Plan` keeps out the pools that want to see a header.
     let headers = HeaderMap::new();
     let ask = Ask {
@@ -173,6 +175,7 @@ impl<'a> Question<'a, '_> {
       tried,
       only: None,
       key: None,
+      hash,
       scores: None,
     };
     self.pool.take(&ask).await.ok()

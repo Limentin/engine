@@ -2604,6 +2604,7 @@ dependencies = [
  "hyper-util",
  "limentin-base",
  "limentin-config",
+ "limentin-expression",
  "limentin-tls",
  "limentin-workers",
  "nix",

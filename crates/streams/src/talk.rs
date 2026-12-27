@@ -295,8 +295,14 @@ impl Talk {
     }
   }
 
-  /// The next server for this client. Without one, the status says why.
-  pub async fn take(&mut self, pool: &Pool, tried: &[Place]) -> Option<Taken> {
+  /// What leads to a server, for a pool that wants to know.
+  pub fn hash_key(&self, pool: &Pool, rooms: &dyn Rooms) -> Option<String> {
+    pool.hash_key(&Seen { talk: self, rooms })
+  }
+
+  /// The next server for this client, whose key in this pool is `hash`. Without one, the status says
+  /// why.
+  pub async fn take(&mut self, pool: &Pool, tried: &[Place], hash: Option<&str>) -> Option<Taken> {
     let ask = Ask {
       client: self.between.client.ip(),
       path: "",
@@ -304,6 +310,7 @@ impl Talk {
       tried,
       only: None,
       key: None,
+      hash,
       scores: None,
     };
     match pool.take(&ask).await {

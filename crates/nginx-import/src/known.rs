@@ -2,7 +2,8 @@
 
 const ITSELF: &str = "the gateway does this by itself";
 const PROCESS: &str = "systemd, or whatever starts the gateway, decides this";
-const THREADS: &str = "the gateway uses all processors, with one process";
+const THREADS: &str =
+  "the gateway uses all processors, with one process, or as many as limits.threads says";
 const BUFFERS: &str = "the gateway passes bodies on in small pieces, with buffers of its own";
 const TEMP: &str = "the gateway keeps bodies in memory, and long ones in limits.buffer_folder";
 const TABLES: &str = "tables grow by themselves";
@@ -11,7 +12,8 @@ const SESSIONS: &str = "sessions of TLS are resumed with tickets, whose keys cha
 const FILES: &str = "files are opened anew, and a change counts at once";
 const NAMES: &str =
   "names are asked again every pool.resolve_seconds with the resolver of the system";
-const CONNECTIONS: &str = "connections to servers stay open and are used again";
+const CONNECTIONS: &str =
+  "connections to servers stay open and are used again, up to keep.connections of a pool";
 const LOGS: &str = "[[error_logs]] decides with level, when and virtual_servers what is written";
 const MODULE: &str = "there are no modules to load";
 const VERSION: &str = "no answer says which version the gateway has";

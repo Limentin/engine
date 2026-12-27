@@ -377,6 +377,8 @@ pub struct Pool {
   pub tls: Option<PoolTls>,
   /// How often the names of servers are looked up again.
   pub resolve_every: Duration,
+  pub connect_timeout: Duration,
+  pub keep: Keep,
   pub source: Source,
   /// Asks a small program on each server how much it can take.
   pub agent: Option<Agent>,
@@ -384,6 +386,23 @@ pub struct Pool {
   pub picker: Option<Picker>,
   /// The servers speak `FastCGI` and not HTTP.
   pub fastcgi: Option<Arc<FastCgi>>,
+}
+
+/// Connections of HTTP/1 to a server that stay open without a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Keep {
+  /// For each server and thread.
+  pub connections: usize,
+  pub idle: Duration,
+}
+
+impl Default for Keep {
+  fn default() -> Self {
+    Self {
+      connections: 256,
+      idle: Duration::from_secs(30),
+    }
+  }
 }
 
 /// Whether the servers of a pool speak HTTP/3, on the same port number as TCP.
@@ -518,6 +537,8 @@ pub enum Balance {
   /// The less busy one of two servers picked at random.
   Random,
   Hash(Key),
+  /// The same for a text that is made of what is known about the request or connection.
+  HashText(Template),
 }
 
 /// What tells clients apart.
@@ -646,13 +667,15 @@ pub enum ProxyProtocol {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Limits {
+  /// That serve connections. Without it, one for each processor.
+  pub threads: Option<usize>,
   /// Client connections open at the same time. More of them wait.
   pub connections: usize,
   /// UDP sessions at the same time. Datagrams of more clients are dropped.
   pub udp_sessions: usize,
   /// For a client to send the head of a request.
   pub header_timeout: Duration,
-  /// To connect to a backend.
+  /// To connect to a backend, if its pool doesn't say something else.
   pub connect_timeout: Duration,
   /// Without any progress, in either direction.
   pub idle_timeout: Duration,

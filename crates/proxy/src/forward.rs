@@ -407,6 +407,7 @@ impl<'a> Trip<'a> {
       Box::pin(prepare_for_scripts(visit, scripts)).await?;
     }
     visit.send_copies(&path).await?;
+    visit.note_hash_key(pool);
     if !snapshot.observer.captures.is_empty() {
       if !visit.way.websocket {
         visit.known.body_start = visit.read_ahead(CAPTURED_BODY).await?;

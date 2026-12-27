@@ -13,7 +13,7 @@ use crate::Pool;
 use crate::access::{Period, early};
 use crate::check::{Result, check_name, count, seconds, wrong};
 use crate::check_rule::{Names, header, known, share};
-use crate::check_stream::check_http_pool;
+use crate::check_stream::{check_http_pool, check_no_hash_text};
 use crate::file_ai as file;
 use crate::rule::Share;
 
@@ -506,6 +506,7 @@ pub fn check_ai_pools(providers: &[Provider], mcp: &[Mcp], pools: &[Pool]) -> Re
   for (what, name) in of_providers.chain(of_mcp) {
     if let Some(pool) = pools.iter().find(|pool| pool.name == *name) {
       check_http_pool(&what, pool)?;
+      check_no_hash_text(&what, pool)?;
       if pool.picker.is_some() {
         return wrong(format!(
           "{what}: pool {name} has a picker, which only works with pool in a route"

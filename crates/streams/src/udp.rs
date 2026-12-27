@@ -199,9 +199,14 @@ impl Session {
       }
       Verdict::Pool(pool) => rooms.pools().get(&pool).cloned(),
     };
+    let hash = pool.as_ref();
+    let hash = hash.and_then(|pool| talk.hash_key(pool, &*rooms));
     drop(rooms);
     if let Some(pool) = pool {
-      self.talk_with(&pool, &stream, &mut talk, &passes).await;
+      let hash = hash.as_deref();
+      self
+        .talk_with(&pool, hash, &stream, &mut talk, &passes)
+        .await;
     }
   }
 
@@ -271,12 +276,19 @@ impl Session {
 
   /// Goes to the next server when one is gone or doesn't answer, with everything that has no answer
   /// yet.
-  async fn talk_with(&mut self, pool: &Pool, stream: &Stream, talk: &mut Talk, passes: &Passes) {
+  async fn talk_with(
+    &mut self,
+    pool: &Pool,
+    hash: Option<&str>,
+    stream: &Stream,
+    talk: &mut Talk,
+    passes: &Passes,
+  ) {
     let mut start = std::time::Instant::now();
     let mut tried = Vec::new();
     let mut count = Count::default();
     loop {
-      let Some(taken) = talk.take(pool, &tried).await else {
+      let Some(taken) = talk.take(pool, &tried, hash).await else {
         return;
       };
       let answers_before = count.answers;

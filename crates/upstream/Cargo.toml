@@ -18,6 +18,7 @@ hyper.workspace = true
 hyper-util.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
+limentin-expression.workspace = true
 limentin-tls.workspace = true
 limentin-workers.workspace = true
 serde.workspace = true

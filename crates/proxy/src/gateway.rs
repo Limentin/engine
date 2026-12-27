@@ -105,6 +105,7 @@ impl Gateway {
   /// # Errors
   /// When a file is missing or wrong.
   pub async fn prepare(config: Config, before: Before) -> Result<Arc<Self>, String> {
+    limentin_workers::decide(config.limits.threads);
     let places = Places::new(config.limits.connections);
     let udp_places = Places::new(config.limits.udp_sessions);
     let snapshot = Arc::new(Snapshot::new(config, None).await?);
@@ -209,6 +210,9 @@ impl Gateway {
     let mut notes = Vec::new();
     if old.config.admin_socket != config.admin_socket {
       notes.push("the socket of the config API moves with the next start".to_owned());
+    }
+    if old.config.limits.threads != config.limits.threads {
+      notes.push("limits.threads counts from the next start on".to_owned());
     }
     if let Some(note) = left_out(&config) {
       Level::Warning.log(&note);

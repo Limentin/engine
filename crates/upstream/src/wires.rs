@@ -18,10 +18,7 @@ use crate::dial::{Dial, Purpose, Stream, To};
 use crate::member::lock;
 use crate::send::{SendError, Server};
 
-const KEEP_UNUSED: Duration = Duration::from_secs(30);
 const LOOK_FOR_OLD: Duration = Duration::from_secs(10);
-/// For each server and thread.
-const MOST_UNUSED: usize = 256;
 
 type Unused = HashMap<Place, Vec<(Stream, Instant)>>;
 
@@ -54,7 +51,8 @@ impl Wires {
   pub fn take(&self, server: Place) -> Option<Stream> {
     let (mine, count) = (self.mine(), self.threads.len());
     let own = self.threads.get(mine)?;
-    if let Some(stream) = take_from(own, server) {
+    let idle = self.dial.keep.idle;
+    if let Some(stream) = take_from(own, server, idle) {
       return Some(stream);
     }
     // What a thread knows about TLS can't move with a socket.
@@ -63,7 +61,7 @@ impl Wires {
     }
     let others = (1..count).filter_map(|step| self.threads.get((mine + step) % count));
     others
-      .filter_map(|other| take_from(other, server))
+      .filter_map(|other| take_from(other, server, idle))
       .find_map(move_here)
   }
 
@@ -88,18 +86,18 @@ impl Wires {
     };
     let mut own = lock(own);
     let unused = own.entry(server).or_default();
-    if unused.len() < MOST_UNUSED {
+    if unused.len() < self.dial.keep.connections {
       unused.push((stream, Instant::now()));
     }
   }
 }
 
 /// The last one used is the least likely to be closed by the server.
-fn take_from(unused: &Mutex<Unused>, server: Place) -> Option<Stream> {
+fn take_from(unused: &Mutex<Unused>, server: Place, idle: Duration) -> Option<Stream> {
   let mut unused = lock(unused);
   let unused = unused.get_mut(&server)?;
   while let Some((mut stream, since)) = unused.pop() {
-    if since.elapsed() < KEEP_UNUSED && is_open(&mut stream) {
+    if since.elapsed() < idle && is_open(&mut stream) {
       return Some(stream);
     }
   }
@@ -134,9 +132,10 @@ async fn close_old_ones(wires: Weak<Wires>) {
     let Some(wires) = wires.upgrade() else {
       return;
     };
+    let idle = wires.dial.keep.idle;
     for unused in &wires.threads {
       lock(unused).retain(|_, unused| {
-        unused.retain(|(_, since)| since.elapsed() < KEEP_UNUSED);
+        unused.retain(|(_, since)| since.elapsed() < idle);
         !unused.is_empty()
       });
     }

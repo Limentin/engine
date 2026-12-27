@@ -1,7 +1,6 @@
 //! Pools whose servers speak `FastCGI`, such as the one of PHP.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::PathAndQuery;
@@ -47,12 +46,13 @@ impl Connect for Dialer {
 
 impl Scripts {
   /// `known` stays if the config didn't change anything about its connections.
-  pub fn of(pool: &Pool, timeout: Duration, known: Option<&Arc<Self>>) -> Option<Arc<Self>> {
+  pub fn of(pool: &Pool, known: Option<&Arc<Self>>) -> Option<Arc<Self>> {
     let settings = pool.fastcgi.as_ref()?;
     let dial = Dial {
       tls: None,
       http2: false,
-      timeout,
+      timeout: pool.connect_timeout,
+      keep: pool.keep,
       source: pool.source.clone(),
       other: None,
     };

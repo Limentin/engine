@@ -445,6 +445,9 @@ impl<'a> Visit<'a> {
       websocket: false,
       ..self.way
     };
+    if let Some(pool) = self.snapshot.pools.get(pool) {
+      pool.note_hash_key(&self.known, &mut parts.extensions);
+    }
     let exchange = Exchange::new(self.snapshot, pool, &parts, &path, full(""), way);
     let nobody = || Failure::new(StatusCode::SERVICE_UNAVAILABLE, "no server is available");
     let (response, taken) = exchange.ok_or_else(nobody)?.run(nobody()).await?;
@@ -494,6 +497,13 @@ impl<'a> Visit<'a> {
     response
   }
 
+  /// For a pool that chooses servers by what is known about the request.
+  pub fn note_hash_key(&mut self, pool: &Name) {
+    if let Some(pool) = self.snapshot.pools.get(pool) {
+      pool.note_hash_key(&self.known, &mut self.parts.extensions);
+    }
+  }
+
   /// Sends the request, as the backend will get it, to those who only listen.
   pub async fn send_copies(&mut self, path: &PathAndQuery) -> Result<(), Failure> {
     if self.copies.is_empty() || self.way.websocket {
@@ -509,6 +519,7 @@ impl<'a> Visit<'a> {
         LEFT_OUT.log("a request was not copied, because too many copies are on their way");
         continue;
       };
+      self.note_hash_key(pool);
       let (snapshot, pool) = (Arc::clone(self.snapshot), pool.clone());
       let (parts, path, body) = (self.parts.clone(), path.clone(), full(whole.clone()));
       let way = self.way;

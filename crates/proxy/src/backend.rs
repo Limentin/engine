@@ -60,12 +60,8 @@ pub struct Quic {
 
 impl Quic {
   /// `known` stays if the config didn't change anything about its connections.
-  pub fn of(
-    pool: &Pool,
-    tls: &Tls,
-    timeout: Duration,
-    known: Option<&Arc<Self>>,
-  ) -> Option<Arc<Self>> {
+  pub fn of(pool: &Pool, tls: &Tls, known: Option<&Arc<Self>>) -> Option<Arc<Self>> {
+    let timeout = pool.connect_timeout;
     let is_only_way = match pool.http3 {
       PoolHttp3::Off => return None,
       PoolHttp3::Preferred => false,

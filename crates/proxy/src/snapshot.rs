@@ -168,10 +168,6 @@ impl Files {
   }
 }
 
-fn processors() -> usize {
-  std::thread::available_parallelism().map_or(1, usize::from)
-}
-
 fn stamp(file: &PathBuf) -> Option<Stamp> {
   let about = std::fs::metadata(file).ok()?;
   Some((about.modified().ok()?, about.len()))
@@ -229,14 +225,14 @@ impl Snapshot {
     let mut quics = HashMap::new();
     for pool in &config.pools {
       let known = known(&pool.name).and_then(|backend| backend.quic.as_ref());
-      if let Some(quic) = Quic::of(pool, &tls, config.limits.connect_timeout, known) {
+      if let Some(quic) = Quic::of(pool, &tls, known) {
         quics.insert(pool.name.clone(), quic);
       }
     }
     let mut scripts = HashMap::new();
     for pool in &config.pools {
       let known = known(&pool.name).and_then(|backend| backend.scripts.as_ref());
-      if let Some(one) = Scripts::of(pool, config.limits.connect_timeout, known) {
+      if let Some(one) = Scripts::of(pool, known) {
         scripts.insert(pool.name.clone(), one);
       }
     }
@@ -328,7 +324,7 @@ impl Snapshot {
       waf: Arc::new(waf),
       dns: Arc::new(dns),
       filtering: before.map_or_else(
-        || Arc::new(Semaphore::new(processors())),
+        || Arc::new(Semaphore::new(limentin_workers::count())),
         |before| Arc::clone(&before.filtering),
       ),
       pools,

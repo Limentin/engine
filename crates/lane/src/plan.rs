@@ -232,6 +232,7 @@ fn is_plain_pool(config: &Config, name: &Name) -> bool {
 fn is_plain(pool: &Pool) -> bool {
   let needs_headers = match &pool.balance {
     Balance::Hash(by) => !matches!(by, Key::Client | Key::Path),
+    Balance::HashText(text) => !text.fields().all(is_known),
     _ => false,
   };
   !needs_headers
