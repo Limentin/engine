@@ -47,3 +47,25 @@ python3 comparison/attack-filter/run.py <folder>  # the tests of the OWASP rules
 python3 demos/step_3b.py      # certificates that a quantum computer can't fake
 python3 demos/step_3.py       # chats and gRPC calls go on while the certificate is replaced
 ```
+
+## In a container
+
+One `Dockerfile` builds the code of this folder into two images. They share the build, so the second one takes seconds. The first one takes long, 23 minutes with four cores: the program is optimised as a whole, as for a release.
+
+| Image | Command | What is in it |
+|---|---|---|
+| Alpine | `docker build --tag limentin:alpine .` | The program, a shell, the usual authorities, the folders of the gateway and a health check |
+| Static | `docker build --tag limentin:static --target static .` | The program and not one other file |
+
+```bash
+docker run --publish 80:80 --publish 443:443 --publish 443:443/udp \
+  --volume "$PWD/limentin.toml:/etc/limentin/limentin.toml:ro" limentin:alpine
+```
+
+The static image runs the same way, but what a config needs has to be mounted:
+
+- A pool with TLS needs `authorities`, or the file of this computer: `--volume /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro`.
+- Long answers for slow clients wait in `/tmp`: `--tmpfs /tmp`.
+- A socket for `limentin status` needs its folder: `--tmpfs /run/limentin:uid=65532`. Then `docker exec <container> /limentin status` works.
+
+The image of a release is a third one. `packaging/image.sh` makes it out of the finished archives, with the console in it.
