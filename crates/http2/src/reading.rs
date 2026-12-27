@@ -2,12 +2,11 @@
 
 use std::time::Duration;
 
+use limentin_message::{Fields, Head, trailers};
 use tokio::time::Instant;
 
-use crate::fields::Fields;
 use crate::frame::{self, Code, Frame, LAST, WHOLE_HEAD, WITH_PRIORITY};
 use crate::hpack::{Reader, TABLE};
-use crate::request::{Head, trailers};
 use crate::state::{FIRST_WINDOW, STREAM_WINDOW, State, WINDOW};
 
 /// Every client begins with it.

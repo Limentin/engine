@@ -4,15 +4,14 @@ use std::borrow::Cow;
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::BodyExt;
 use limentin_base::Name;
 use limentin_config::{Config, Field};
-use limentin_http2::{Head, Stream, WantsWebSocket};
-use limentin_lane::{
-  Again, Between, House, Known, Limits, Outcome, Plan, Rooms, serve, serve_http2,
-};
+use limentin_lane::{Again, Between, House, Known, Limits, Outcome, Plan, Rooms, pass_one, serve};
 use limentin_limits::{Limiters, caps};
+use limentin_message::{Head, ToClient, WantsWebSocket, answer};
 use limentin_observe::{Logs, Requests};
 use limentin_upstream::{Pool, Wires};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -76,7 +75,7 @@ impl Rooms for Snapshot {
   }
 }
 
-fn between(ends: &Ends) -> Between<'_> {
+pub fn between(ends: &Ends) -> Between<'_> {
   let client = ends.client.ip().to_canonical();
   Between {
     listen: ends.listen,
@@ -101,8 +100,54 @@ where
   }
 }
 
-/// Answers all requests of an HTTP/2 connection. Those that aren't ordinary leave the lane one by
-/// one.
+/// Answers one request of a connection that can have many. If it isn't ordinary, it leaves the lane.
+pub async fn go_one<T: ToClient>(
+  head: Head,
+  stream: T,
+  idle: Duration,
+  gateway: &Arc<Gateway>,
+  ends: &Arc<Ends>,
+  between: &Between<'_>,
+) {
+  if let Some((head, stream)) = pass_one(head, stream, &**gateway, between).await {
+    Box::pin(go_beside(head, stream, idle, gateway, ends)).await;
+  }
+}
+
+async fn go_beside<T: ToClient>(
+  head: Head,
+  mut stream: T,
+  idle: Duration,
+  gateway: &Arc<Gateway>,
+  ends: &Arc<Ends>,
+) {
+  let (method, body) = (head.method.clone(), stream.body());
+  if head.expects_go_ahead() && stream.head(100, std::iter::empty(), false).is_err() {
+    return;
+  }
+  let Ok(mut request) = head.into_request(T::VERSION, body.boxed_unsync()) else {
+    let refused = Failure::bad_request("the request is not valid").into_reply(false);
+    let _ = answer(&mut stream, refused.response, &method, idle).await;
+    return;
+  };
+  let wants_websocket = request.extensions_mut().remove::<WantsWebSocket>();
+  if wants_websocket.is_some() {
+    let websocket = hyper::ext::Protocol::from_static("websocket");
+    request.extensions_mut().insert(websocket);
+  }
+  // The connection knows itself what is still open.
+  let response = respond(gateway, Arc::clone(ends), request, Arc::new(()));
+  let response = tokio::select! {
+    response = response => response,
+    () = poll_fn(|cx| stream.poll_left(cx)) => return,
+  };
+  if response.extensions().get::<Silence>().is_none() {
+    // A client that is gone is no trouble.
+    let _ = answer(&mut stream, response, &method, idle).await;
+  }
+}
+
+/// Answers all requests of an HTTP/2 connection.
 pub async fn go_http2<S>(
   stream: S,
   limits: &limentin_config::Limits,
@@ -116,35 +161,7 @@ pub async fn go_http2<S>(
     head: limits.header_timeout,
     idle: limits.idle_timeout,
   };
-  let other = async |head: Head, stream: Stream| {
-    let (method, body) = (head.method.clone(), stream.body());
-    if head.expects_go_ahead() && stream.go_ahead().is_err() {
-      return;
-    }
-    let Ok(mut request) = head.into_request(body.boxed_unsync()) else {
-      let refused = Failure::bad_request("the request is not valid").into_reply(false);
-      let _ = stream.answer(refused.response, &method, limits.idle).await;
-      return;
-    };
-    if request
-      .extensions_mut()
-      .remove::<WantsWebSocket>()
-      .is_some()
-    {
-      let websocket = hyper::ext::Protocol::from_static("websocket");
-      request.extensions_mut().insert(websocket);
-    }
-    let response = respond(&gateway, Arc::clone(&ends), request, Arc::new(()));
-    let response = tokio::select! {
-      response = response => response,
-      () = poll_fn(|cx| stream.poll_left(cx)) => return,
-    };
-    if response.extensions().get::<Silence>().is_none() {
-      // A client that is gone is no trouble.
-      let _ = stream.answer(response, &method, limits.idle).await;
-    }
-  };
-  let leave = ends.have_to_leave();
-  let between = between(&ends);
-  serve_http2(stream, &*gateway, &between, limits, leave, other).await;
+  let (leave, between) = (ends.have_to_leave(), between(&ends));
+  let answer = |head, stream| go_one(head, stream, limits.idle, &gateway, &ends, &between);
+  limentin_http2::serve(stream, limits, leave, answer).await;
 }

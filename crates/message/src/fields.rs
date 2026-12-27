@@ -22,6 +22,7 @@ struct Ends {
 pub const EXTRA: usize = 32;
 
 impl Fields {
+  #[must_use]
   pub fn new(most: usize) -> Self {
     Self {
       text: Vec::with_capacity(512),
@@ -32,7 +33,9 @@ impl Fields {
   }
 
   /// Adds a header whose texts are made by `name` and `value`.
-  pub(crate) fn add_with<E>(
+  /// # Errors
+  /// Those of the two.
+  pub fn add_with<E>(
     &mut self,
     name: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     value: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
@@ -79,15 +82,18 @@ impl Fields {
     self.all.iter().map(|ends| self.pick(*ends))
   }
 
+  #[must_use]
   pub fn len(&self) -> usize {
     self.all.len()
   }
 
+  #[must_use]
   pub fn is_empty(&self) -> bool {
     self.all.is_empty()
   }
 
   /// Whether something didn't fit. It isn't here then.
+  #[must_use]
   pub fn is_too_long(&self) -> bool {
     self.is_too_long
   }

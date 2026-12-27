@@ -99,6 +99,12 @@ impl Worker {
     Load(self)
   }
 
+  /// Sockets and tasks that `make` makes belong to this worker.
+  pub fn furnish<T>(&self, make: impl FnOnce() -> T) -> T {
+    let _inside = self.handle.enter();
+    make()
+  }
+
   /// Runs a task there. Sockets belong to the runtime in which they were made, so the task has to
   /// make its own.
   pub fn spawn<F>(&self, task: F) -> JoinHandle<F::Output>

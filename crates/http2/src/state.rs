@@ -330,8 +330,7 @@ impl State {
       return Poll::Ready(Err(gone()));
     };
     if data.is_empty() {
-      if is_last {
-        line.is_answered = true;
+      if is_last && !std::mem::replace(&mut line.is_answered, true) {
         self.frame(frame::DATA, LAST, id, &[]);
       }
       return Poll::Ready(Ok(0));

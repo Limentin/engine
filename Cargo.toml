@@ -104,6 +104,7 @@ limentin-http = { path = "crates/http" }
 limentin-http2 = { path = "crates/http2" }
 limentin-lane = { path = "crates/lane" }
 limentin-limits = { path = "crates/limits" }
+limentin-message = { path = "crates/message" }
 limentin-models = { path = "crates/models" }
 limentin-mqtt = { path = "crates/mqtt" }
 limentin-observe = { path = "crates/observe" }

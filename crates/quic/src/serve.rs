@@ -10,6 +10,7 @@ use h3::ext::Protocol;
 use h3::server::{RequestResolver, RequestStream};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty};
+use limentin_message::WantsWebSocket;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -153,10 +154,6 @@ impl Connection {
   }
 }
 
-/// In the extensions of a request that starts a WebSocket (RFC 9220). Its frames are in the bodies.
-#[derive(Clone, Copy, Debug)]
-pub struct WantsWebSocket;
-
 /// What it takes to answer one request.
 struct One<H> {
   limits: Limits,
@@ -192,7 +189,11 @@ where
         return;
       }
     };
-    if let Some(wanted) = request.headers().get(PRIORITY).and_then(urgency) {
+    if let Some(wanted) = request
+      .headers()
+      .get(PRIORITY)
+      .and_then(|value| urgency(value.as_bytes()))
+    {
       line.prefer(wanted);
     }
     let is_safe = request.method().is_safe();
@@ -340,9 +341,9 @@ fn expects_go_ahead(headers: &HeaderMap) -> bool {
 
 /// The urgency of a request (RFC 9218) from 0 to 7, turned around: the QUIC library sends the
 /// highest number first.
-fn urgency(value: &HeaderValue) -> Option<i32> {
+pub fn urgency(value: &[u8]) -> Option<i32> {
   const USUAL: i32 = 3;
-  let mut fields = value.to_str().ok()?.split(',').map(str::trim);
+  let mut fields = std::str::from_utf8(value).ok()?.split(',').map(str::trim);
   let urgency = fields.find_map(|field| field.strip_prefix("u="))?;
   let urgency: i32 = urgency.parse().ok()?;
   (0..=7).contains(&urgency).then_some(USUAL - urgency)
@@ -431,7 +432,7 @@ mod tests {
 
   #[test]
   fn urgent_requests_get_a_higher_number() {
-    let urgency = |text| urgency(&HeaderValue::from_static(text));
+    let urgency = |text: &str| urgency(text.as_bytes());
     assert_eq!(urgency("u=0"), Some(3));
     assert_eq!(urgency("i, u=7"), Some(-4));
     for text in ["i", "u=8", "u=-1", "u=x"] {

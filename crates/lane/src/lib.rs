@@ -42,6 +42,7 @@ pub use plan::Plan;
 
 use io::{Clock, after, poll_read};
 use visit::Step;
+pub use visit::pass_one;
 use way::Alone;
 
 /// How long a client that sends its body slowly may stay. Then somebody else goes on, who passes on
@@ -207,26 +208,4 @@ where
 
 fn unusual<S>(stream: S, buffer: Buffer) -> Outcome<S> {
   Outcome::Unusual(Again::new(buffer.bytes().to_vec(), stream))
-}
-
-/// The same for a connection of HTTP/2. `other` answers what isn't ordinary.
-pub async fn serve_http2<S, H, F>(
-  stream: S,
-  house: &dyn House,
-  between: &Between<'_>,
-  limits: limentin_http2::Limits,
-  leave: impl Future<Output = ()>,
-  other: H,
-) where
-  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-  H: Fn(limentin_http2::Head, limentin_http2::Stream) -> F + Sync,
-  F: Future<Output = ()> + Send,
-{
-  let other = &other;
-  let answer = async move |head, stream| {
-    if let Some((head, stream)) = visit::pass_one(head, stream, house, between).await {
-      Box::pin(other(head, stream)).await;
-    }
-  };
-  limentin_http2::serve(stream, limits, leave, |head, stream| answer(head, stream)).await;
 }

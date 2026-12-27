@@ -9,10 +9,11 @@ mod tests {
 
   use bytes::Bytes;
   use h2::client::{SendRequest, handshake};
-  use http::{HeaderMap, Request, Response, StatusCode, header};
+  use http::{HeaderMap, Request, Response, StatusCode, Version, header};
   use http_body_util::combinators::UnsyncBoxBody;
   use http_body_util::{BodyExt, Full, StreamBody};
-  use limentin_http2::{Body, BoxError, Head, Limits, Stream, serve};
+  use limentin_http2::{Body, Limits, Stream, serve};
+  use limentin_message::{BoxError, Head, ToClient, answer as send_answer};
   use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
   use tokio::sync::oneshot;
   use tokio::time::{sleep, timeout};
@@ -41,11 +42,13 @@ mod tests {
   {
     let (ours, theirs) = duplex(room);
     tokio::spawn(async move {
-      let answer = async |head: Head, stream: Stream| {
+      let answer = async |head: Head, mut stream: Stream| {
         let method = head.method.clone();
-        let request = head.into_request(stream.body()).expect("a request");
+        let request = head
+          .into_request(Version::HTTP_2, stream.body())
+          .expect("a request");
         let response = answer(request).await;
-        let _ = stream.answer(response, &method, LIMITS.idle).await;
+        let _ = send_answer(&mut stream, response, &method, LIMITS.idle).await;
       };
       serve(theirs, LIMITS, pending(), answer).await;
     });
@@ -232,7 +235,7 @@ mod tests {
     let ended = Arc::new(AtomicUsize::new(0));
     let (ours, theirs) = duplex(10_000);
     let count = Arc::clone(&ended);
-    let answer = move |_: Head, stream: Stream| {
+    let answer = move |_: Head, mut stream: Stream| {
       let counted = Counted(Arc::clone(&count));
       async move {
         std::future::poll_fn(|cx| stream.poll_left(cx)).await;
@@ -258,11 +261,10 @@ mod tests {
   async fn leaving_lets_open_requests_finish() {
     let (leave, left) = oneshot::channel::<()>();
     let (ours, theirs) = duplex(10_000);
-    let answer = async |head: Head, stream: Stream| {
+    let answer = async |head: Head, mut stream: Stream| {
       sleep(Duration::from_millis(200)).await;
-      let _ = stream
-        .answer(Response::new(full("late")), &head.method, LIMITS.idle)
-        .await;
+      let late = Response::new(full("late"));
+      let _ = send_answer(&mut stream, late, &head.method, LIMITS.idle).await;
     };
     let serving = tokio::spawn(async move {
       let leave = async { drop(left.await) };

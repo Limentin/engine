@@ -441,15 +441,22 @@ impl Gateway {
       gate,
       socket: socket.try_clone().map_err(wrong)?,
     };
-    let endpoint = Endpoint::open(
-      socket,
-      tls,
-      Some(&id),
-      secret.as_deref(),
-      traces,
-      strangers,
-      &self.quic_ports,
-    );
+    let open = || {
+      Endpoint::open(
+        socket,
+        tls,
+        Some(&id),
+        secret.as_deref(),
+        traces,
+        strangers,
+        &self.quic_ports,
+      )
+    };
+    // One thread reads all packets of an address.
+    let endpoint = match limentin_workers::least_busy() {
+      Some(worker) => worker.furnish(open),
+      None => open(),
+    };
     Ok((endpoint.map_err(wrong)?, beside))
   }
 

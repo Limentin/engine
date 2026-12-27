@@ -27,6 +27,7 @@ limentin-files.workspace = true
 limentin-http.workspace = true
 limentin-devices.workspace = true
 limentin-dns.workspace = true
+limentin-message.workspace = true
 limentin-models.workspace = true
 limentin-mqtt.workspace = true
 limentin-expression.workspace = true

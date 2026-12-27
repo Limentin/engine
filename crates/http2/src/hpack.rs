@@ -3,8 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::fields::{EXTRA, Fields};
-use crate::huffman;
+use limentin_message::{EXTRA, Fields, huffman};
 
 /// How much both sides remember, in bytes. It is what everybody starts with.
 pub const TABLE: usize = 4096;

@@ -35,6 +35,13 @@ allowed_internal_dependencies = []
 allowed_external_dependencies = ["tokio"]
 
 [[packages]]
+name = "limentin-message"
+path = "crates/message"
+layer = "foundation"
+allowed_internal_dependencies = []
+allowed_external_dependencies = ["bytes", "http", "http-body", "httpdate", "tokio"]
+
+[[packages]]
 name = "limentin-config-file"
 path = "crates/config-file"
 layer = "foundation"
@@ -203,11 +210,12 @@ allowed_external_dependencies = ["aws-lc-rs", "base64", "bytes", "md-5", "serde"
 name = "limentin-quic"
 path = "crates/quic"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-message", "limentin-tls"]
 allowed_external_dependencies = [
   "aws-lc-rs",
   "bytes",
   "futures-core",
+  "futures-util",
   "h3",
   "http",
   "http-body",
@@ -405,14 +413,14 @@ allowed_external_dependencies = ["bytes", "fastrand", "http", "http-body", "http
 name = "limentin-http2"
 path = "crates/http2"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-workers"]
-allowed_external_dependencies = ["bytes", "futures-util", "http", "http-body", "httpdate", "tokio"]
+allowed_internal_dependencies = ["limentin-base", "limentin-message", "limentin-workers"]
+allowed_external_dependencies = ["bytes", "futures-util", "h2", "http", "http-body", "http-body-util", "tokio"]
 
 [[packages]]
 name = "limentin-lane"
 path = "crates/lane"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-http2", "limentin-limits", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
+allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-limits", "limentin-message", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
 allowed_external_dependencies = ["fastrand", "http", "httparse", "httpdate", "tokio"]
 
 [[packages]]
@@ -470,6 +478,7 @@ allowed_internal_dependencies = [
   "limentin-dns",
   "limentin-http",
   "limentin-limits",
+  "limentin-message",
   "limentin-models",
   "limentin-observe",
   "limentin-plugin-host",
@@ -506,6 +515,7 @@ allowed_internal_dependencies = [
   "limentin-http2",
   "limentin-lane",
   "limentin-limits",
+  "limentin-message",
   "limentin-models",
   "limentin-mqtt",
   "limentin-observe",

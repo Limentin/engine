@@ -10,8 +10,8 @@ bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true
 http-body.workspace = true
-httpdate.workspace = true
 limentin-base.workspace = true
+limentin-message.workspace = true
 limentin-workers.workspace = true
 tokio.workspace = true
 

@@ -150,6 +150,7 @@ static TURNS: [[Turn; 16]; 256] = turns();
 static ENDS: [bool; 256] = ends();
 
 /// Puts the text behind `to`. `None`: it isn't in this code.
+#[must_use]
 pub fn read(bytes: &[u8], to: &mut Vec<u8>) -> Option<()> {
   let mut place = 0_usize;
   for byte in bytes {
@@ -165,11 +166,11 @@ pub fn read(bytes: &[u8], to: &mut Vec<u8>) -> Option<()> {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
   use super::*;
 
   /// The other direction, to have something to read.
-  pub fn write(text: &[u8]) -> Vec<u8> {
+  fn write(text: &[u8]) -> Vec<u8> {
     let (mut bits, mut count, mut bytes) = (0_u64, 0, Vec::new());
     for byte in text {
       let number = usize::from(*byte);

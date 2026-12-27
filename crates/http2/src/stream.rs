@@ -1,29 +1,22 @@
 //! What somebody who answers a request has in their hands.
 
-use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
 
 use bytes::{Bytes, BytesMut};
-use http::{HeaderMap, Method, Response, header};
+use http::{HeaderMap, Version};
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use tokio::time::timeout;
+use limentin_message::{BoxError, ToClient};
 
 use crate::frame::Code;
-use crate::request::is_for_http1;
 use crate::state::Shared;
-
-pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The way back to the client. Dropping it before the answer is over ends the request without one.
 pub struct Stream {
   shared: Arc<Shared>,
   id: u32,
-  /// Why it ends when it ends without an answer.
-  code: Code,
 }
 
 impl Drop for Stream {
@@ -32,30 +25,28 @@ impl Drop for Stream {
     if state.lines.get(&self.id).is_some_and(|line| !line.is_reset) {
       state.given_up = state.given_up.saturating_sub(1);
     }
-    state.close(self.id, self.code);
+    state.close(self.id, Code::Internal);
   }
 }
 
 impl Stream {
   pub(crate) fn new(shared: Arc<Shared>, id: u32) -> Self {
-    Self {
-      shared,
-      id,
-      code: Code::Internal,
-    }
+    Self { shared, id }
   }
+}
 
-  /// What the client sends. There is only one.
-  pub fn body(&self) -> Body {
+impl ToClient for Stream {
+  const VERSION: Version = Version::HTTP_2;
+  type Body = Body;
+
+  fn body(&mut self) -> Body {
     Body {
       shared: Arc::clone(&self.shared),
       id: self.id,
     }
   }
 
-  /// Takes the body once all of it is there. `None`: it has trailers, or more than `most` bytes.
-  /// Then everything is still there for [`Stream::body`].
-  pub fn poll_whole(&self, cx: &Context<'_>, most: usize) -> Poll<Option<BytesMut>> {
+  fn poll_whole(&mut self, cx: &mut Context<'_>, most: usize) -> Poll<Option<BytesMut>> {
     let mut state = self.shared.lock();
     let Some(line) = state.lines.get_mut(&self.id) else {
       return Poll::Ready(None);
@@ -72,8 +63,7 @@ impl Stream {
     Poll::Ready(Some(body))
   }
 
-  /// Ready when the client doesn't want an answer any more.
-  pub fn poll_left(&self, cx: &Context<'_>) -> Poll<()> {
+  fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     let mut state = self.shared.lock();
     match state.lines.get_mut(&self.id) {
       Some(line) if !line.is_reset => {
@@ -84,9 +74,8 @@ impl Stream {
     }
   }
 
-  /// Sends the head of the answer. `is_all`: nothing follows it.
-  pub fn head<'a>(
-    &self,
+  fn head<'a>(
+    &mut self,
     status: u16,
     fields: impl Iterator<Item = (&'a str, &'a [u8])>,
     is_all: bool,
@@ -94,9 +83,8 @@ impl Stream {
     self.shared.lock().head(self.id, status, fields, is_all)
   }
 
-  /// Sends a piece of the body, as much as the client takes.
-  pub fn poll_data(
-    &self,
+  fn poll_data(
+    &mut self,
     cx: &mut Context<'_>,
     data: &[u8],
     is_last: bool,
@@ -104,75 +92,8 @@ impl Stream {
     self.shared.lock().poll_data(cx, self.id, data, is_last)
   }
 
-  pub fn trailers(&self, trailers: &HeaderMap) -> io::Result<()> {
+  fn trailers(&mut self, trailers: &HeaderMap) -> io::Result<()> {
     self.shared.lock().trailers(self.id, trailers)
-  }
-
-  /// Ends the request without an answer.
-  pub fn refuse(mut self) {
-    self.code = Code::Refused;
-  }
-
-  /// Tells a client that it may send the body that it asked about.
-  pub fn go_ahead(&self) -> io::Result<()> {
-    self.head(100, std::iter::empty(), false)
-  }
-
-  /// Sends a whole answer to a request with this method. A client that takes nothing for `idle` is
-  /// given up.
-  pub async fn answer<B>(
-    self,
-    response: Response<B>,
-    method: &Method,
-    idle: Duration,
-  ) -> Result<(), BoxError>
-  where
-    B: HttpBody<Data = Bytes, Error = BoxError> + Unpin,
-  {
-    let (parts, mut body) = response.into_parts();
-    let (status, headers) = (parts.status.as_u16(), &parts.headers);
-    let is_head = *method == Method::HEAD;
-    let may_have_body = !matches!(status, 204 | 304);
-    let is_all = is_head || !may_have_body || body.is_end_stream();
-    // The answer to HEAD has no body, but another request would get one.
-    let length = body.size_hint().exact();
-    let length = length.filter(|length| may_have_body && (*length > 0 || !is_head));
-    let length = length.filter(|_| !headers.contains_key(header::CONTENT_LENGTH));
-    let length = length.map(|length| (header::CONTENT_LENGTH, length.to_string()));
-    let date = (!headers.contains_key(header::DATE))
-      .then(|| (header::DATE, httpdate::fmt_http_date(SystemTime::now())));
-    let own = [length, date];
-    let own = own.iter().flatten();
-    let own = own.map(|(name, value)| (name.as_str(), value.as_bytes()));
-    let sent = headers.iter();
-    let sent = sent.map(|(name, value)| (name.as_str(), value.as_bytes()));
-    let sent = sent.filter(|(name, _)| !is_for_http1(name.as_bytes()));
-    self.head(status, sent.chain(own), is_all)?;
-    if is_all {
-      return Ok(());
-    }
-    while let Some(frame) = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
-      match frame?.into_data() {
-        Ok(data) => {
-          let is_last = body.is_end_stream();
-          let mut left = &data[..];
-          while !left.is_empty() {
-            let sent = timeout(idle, poll_fn(|cx| self.poll_data(cx, left, is_last))).await??;
-            left = left.get(sent..).unwrap_or_default();
-          }
-          if is_last && !data.is_empty() {
-            return Ok(());
-          }
-        }
-        Err(frame) => {
-          if let Ok(trailers) = frame.into_trailers() {
-            return Ok(self.trailers(&trailers)?);
-          }
-        }
-      }
-    }
-    poll_fn(|cx| self.poll_data(cx, &[], true)).await?;
-    Ok(())
   }
 }
 

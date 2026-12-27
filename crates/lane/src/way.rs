@@ -7,8 +7,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http::header;
-use limentin_http2::Stream;
+use http::{Version, header};
+use limentin_message::ToClient;
 use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -134,15 +134,18 @@ where
   }
 }
 
-/// HTTP/2: a connection has many requests at the same time.
-pub struct Among {
-  pub stream: Stream,
-  /// The client knows that nothing more comes.
+/// HTTP/2 and HTTP/3: a connection has many requests at the same time.
+pub struct Among<T> {
+  pub stream: T,
+  /// There is no body, and nothing more to say.
   pub is_over: bool,
 }
 
-impl Way for Among {
-  const VERSION: &'static str = "2";
+impl<T: ToClient> Way for Among<T> {
+  const VERSION: &'static str = match T::VERSION {
+    Version::HTTP_3 => "3",
+    _ => "2",
+  };
 
   fn begin(
     &mut self,
@@ -173,17 +176,13 @@ impl Way for Among {
     data: &[u8],
     is_last: bool,
   ) -> io::Result<()> {
-    if self.is_over || data.is_empty() && !is_last {
-      return Ok(());
-    }
-    let mut left = data;
+    let mut left = if self.is_over { &[] } else { data };
     loop {
-      let stream = &self.stream;
+      let stream = &mut self.stream;
       let sent = clock.within(limit, |cx| stream.poll_data(cx, left, is_last));
       let sent = sent.await.ok_or(io::ErrorKind::TimedOut)??;
       left = left.get(sent..).unwrap_or_default();
       if left.is_empty() {
-        self.is_over = is_last;
         return Ok(());
       }
     }

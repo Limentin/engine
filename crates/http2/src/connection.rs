@@ -10,13 +10,13 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, Stream as _};
+use limentin_message::Head;
 use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
 
 use crate::frame::{self, Code, Frame};
 use crate::reading::{ALIVE, GOODBYE, PREFACE, Reading, first_words};
-use crate::request::Head;
 use crate::state::{MOST_WAITING, Shared};
 use crate::stream::Stream;
 

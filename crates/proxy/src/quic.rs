@@ -12,9 +12,10 @@ use limentin_base::QuietLog;
 use limentin_calls::Gate;
 use limentin_client::{TlsFacts, certificate_header, is_trusted};
 use limentin_config::{Config, Http3, Listener, Protocol, ServerId, is_behind};
+use limentin_message::WantsWebSocket;
 use limentin_quic::{
   Attempt, Clients, Connection, DatagramsFor, Endpoint, Facts, Knock, Numbers, Recent, Terms,
-  Verdict, WantsWebSocket, judge,
+  Verdict, judge,
 };
 use limentin_stream::is_of_use;
 use limentin_tls::Identity;
@@ -24,6 +25,7 @@ use tokio::time::interval;
 
 use crate::forward::Ends;
 use crate::gateway::Gateway;
+use crate::lane::{between, go_one};
 use crate::listen::{Held, respond};
 
 /// How often the numbers of an open connection reach the metrics.
@@ -210,12 +212,20 @@ impl Door {
     let (address, client) = (self.address, knock.client());
     let (gateway, clients) = (Arc::clone(&self.gateway), Arc::clone(&self.clients));
     let quiet = Arc::clone(&self.quiet);
-    tokio::spawn(async move {
+    let worker = limentin_workers::least_busy();
+    let load = worker.map(|worker| worker.load());
+    let task = async move {
+      let _load = load;
       let serve = serve(knock, handshake, address, local, gateway, clients, held);
       if let Err(error) = serve.await {
         quiet.log(&format!("{address} (HTTP/3): refused {client}: {error}"));
       }
-    });
+    };
+    // QUIC goes on with a connection on the thread that accepts it.
+    match worker {
+      Some(worker) => drop(worker.spawn(task)),
+      None => drop(tokio::spawn(task)),
+    }
   }
 }
 
@@ -258,11 +268,12 @@ async fn serve(
   };
   let limits = snapshot.config.limits.clone();
   let early_data = config.max_early_data_size > 0;
+  let datagrams = datagrams_for(&snapshot.config, address);
   let terms = Terms {
     tls: config,
     early_data,
     handshake: limits.header_timeout,
-    datagrams: datagrams_for(&snapshot.config, address),
+    datagrams,
     trace_folder: snapshot.config.quic.debug_folder.clone(),
   };
   let outdated = snapshot.outdated(address);
@@ -313,10 +324,21 @@ async fn serve(
       Box::pin(async move { respond(&gateway, ends, request, Arc::new(())).await })
     }
   };
-  let serve = connection.serve(limits, leave, answer);
   let tell = telling.again_and_again();
+  if datagrams != DatagramsFor::Nothing || early_data {
+    tokio::select! {
+      () = connection.serve(limits, leave, answer) => {}
+      () = tell => {}
+    }
+    return Ok(());
+  }
+  let answer = async |head, stream| {
+    let ends = visitor.ends();
+    go_one(head, stream, limits.idle, &gateway, &ends, &between(&ends)).await;
+  };
+  let answer = |head, stream| answer(head, stream);
   tokio::select! {
-    () = serve => {}
+    () = connection.serve_requests(limits, leave, answer) => {}
     () = tell => {}
   }
   Ok(())

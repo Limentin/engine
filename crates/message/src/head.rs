@@ -6,11 +6,13 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Uri, Version};
 
 use crate::fields::Fields;
 
-/// A request that breaks the rules of HTTP/2 (RFC 9113, section 8).
+/// A request that breaks the rules of HTTP/2 or HTTP/3 (RFC 9113, section 8, and RFC 9114,
+/// section 4).
 #[derive(Debug, Eq, PartialEq)]
 pub struct Malformed;
 
-/// In the extensions of a request that starts a WebSocket (RFC 8441). Its frames are in the bodies.
+/// In the extensions of a request that starts a WebSocket (RFC 8441 and RFC 9220). Its
+/// frames are in the bodies.
 #[derive(Clone, Copy, Debug)]
 pub struct WantsWebSocket;
 
@@ -92,6 +94,8 @@ impl First {
 }
 
 impl Head {
+  /// # Errors
+  /// When it breaks the rules.
   pub fn read(sent: &Fields) -> Result<Self, Malformed> {
     let mut first = First::default();
     let mut fields = Fields::new(usize::MAX);
@@ -182,14 +186,18 @@ impl Head {
     })
   }
 
-  /// The client waits for a word before it sends the body.
+  /// Whether the client waits for a word before it sends the body.
+  #[must_use]
   pub fn expects_go_ahead(&self) -> bool {
     let mut fields = self.fields.iter();
     fields.any(|(name, value)| name == b"expect" && value.eq_ignore_ascii_case(b"100-continue"))
   }
 
   /// In the way that most libraries have it.
-  pub fn into_request<B>(self, body: B) -> Result<http::Request<B>, Malformed> {
+  ///
+  /// # Errors
+  /// When they don't take it.
+  pub fn into_request<B>(self, version: Version, body: B) -> Result<http::Request<B>, Malformed> {
     let mut parts = http::uri::Parts::default();
     if !self.authority.is_empty() {
       let authority = Authority::from_maybe_shared(Bytes::from(self.authority));
@@ -205,7 +213,7 @@ impl Head {
     let mut request = http::Request::new(body);
     *request.uri_mut() = Uri::from_parts(parts).map_err(|_| Malformed)?;
     *request.method_mut() = self.method;
-    *request.version_mut() = Version::HTTP_2;
+    *request.version_mut() = version;
     *request.headers_mut() = collect(&self.fields)?;
     if self.is_websocket {
       request.extensions_mut().insert(WantsWebSocket);
@@ -225,6 +233,9 @@ fn collect(fields: &Fields) -> Result<HeaderMap, Malformed> {
 }
 
 /// What may come after a body.
+///
+/// # Errors
+/// When it may not.
 pub fn trailers(fields: &Fields) -> Result<HeaderMap, Malformed> {
   let is_good =
     |(name, value): (&[u8], &[u8])| is_name(name) && !is_for_http1(name) && is_value(value);
@@ -261,7 +272,7 @@ mod tests {
   fn reads_an_ordinary_request() {
     let head = read(&GET, &[("accept", "*/*"), ("content-length", "3")]).expect("a head");
     assert_eq!(head.length, Some(3));
-    let request = head.into_request(()).expect("a request");
+    let request = head.into_request(Version::HTTP_2, ()).expect("a request");
     assert_eq!(request.uri(), "https://example.com/a?b=c");
     assert_eq!(request.version(), Version::HTTP_2);
     assert_eq!(request.headers().get("accept").expect("one"), "*/*");

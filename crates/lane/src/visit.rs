@@ -23,6 +23,7 @@ use crate::relay::Limits;
 use crate::rules::{Next, Own, Visit, join};
 use crate::way::{Alone, Among, Way};
 use crate::{BODY_TIMEOUT, Between, Client, House, Rooms};
+use limentin_message::ToClient;
 
 /// The longest request, with its head and its body. We have all of it before a server hears of it,
 /// so it can go to another one if the first one fails.
@@ -118,14 +119,14 @@ where
   }
 }
 
-/// Answers one request of HTTP/2. If it isn't an ordinary one, it comes back, and nothing has
+/// Answers one request of HTTP/2 or HTTP/3. If it isn't an ordinary one, it comes back, and nothing has
 /// happened to it.
-pub async fn pass_one(
-  head: limentin_http2::Head,
-  stream: limentin_http2::Stream,
+pub async fn pass_one<T: ToClient>(
+  head: limentin_message::Head,
+  mut stream: T,
   house: &dyn House,
   between: &Between<'_>,
-) -> Option<(limentin_http2::Head, limentin_http2::Stream)> {
+) -> Option<(limentin_message::Head, T)> {
   {
     let mut headers = [httparse::EMPTY_HEADER; MOST_HEADERS];
     let request = take_apart(&head, &mut headers);
