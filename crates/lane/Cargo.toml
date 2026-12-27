@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+bytes.workspace = true
 fastrand.workspace = true
 http.workspace = true
 httparse.workspace = true

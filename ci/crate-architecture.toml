@@ -421,7 +421,7 @@ name = "limentin-lane"
 path = "crates/lane"
 layer = "assembly"
 allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-limits", "limentin-message", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
-allowed_external_dependencies = ["fastrand", "http", "httparse", "httpdate", "tokio"]
+allowed_external_dependencies = ["bytes", "fastrand", "http", "httparse", "httpdate", "tokio"]
 
 [[packages]]
 name = "limentin-streams"

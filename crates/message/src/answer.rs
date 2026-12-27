@@ -4,10 +4,10 @@ use std::error::Error;
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Response, Version, header};
 use http_body::Body;
 use tokio::time::timeout;
@@ -19,6 +19,8 @@ pub type BoxError = Box<dyn Error + Send + Sync>;
 /// One request of a client. Dropping it before the answer is over ends the request without one.
 pub trait ToClient: Send {
   const VERSION: Version;
+  /// Whether it keeps what it sends, so that it is better to give it the memory too.
+  const KEEPS: bool = false;
   type Body: Body<Data = Bytes, Error = BoxError> + Send + 'static;
 
   /// What the client sends after the head. There is only one.
@@ -52,6 +54,19 @@ pub trait ToClient: Send {
     data: &[u8],
     is_last: bool,
   ) -> Poll<io::Result<usize>>;
+
+  /// The same for bytes that may stay with the client's connection until it has them, which saves
+  /// a copy. What is sent is taken off `data`.
+  fn poll_bytes(
+    &mut self,
+    cx: &mut Context<'_>,
+    data: &mut Bytes,
+    is_last: bool,
+  ) -> Poll<io::Result<()>> {
+    let sent = ready!(self.poll_data(cx, data, is_last))?;
+    data.advance(sent.min(data.len()));
+    Poll::Ready(Ok(()))
+  }
 
   /// Sends what comes after the body. Here too, a last call with nothing has to follow.
   ///
@@ -112,12 +127,16 @@ where
     match frame?.into_data() {
       Ok(data) => {
         let is_last = body.is_end_stream();
-        let mut left = &data[..];
+        let has_some = !data.is_empty();
+        let mut left = data;
         while !left.is_empty() {
-          let sent = timeout(idle, poll_fn(|cx| client.poll_data(cx, left, is_last))).await??;
-          left = left.get(sent..).unwrap_or_default();
+          timeout(
+            idle,
+            poll_fn(|cx| client.poll_bytes(cx, &mut left, is_last)),
+          )
+          .await??;
         }
-        if is_last && !data.is_empty() {
+        if is_last && has_some {
           return Ok(());
         }
       }

@@ -106,13 +106,15 @@ impl<W: Way> Client<'_, W> {
         }
         drop(taken);
       }
-      let data = buffer.bytes().get(..piece.length).unwrap_or_default();
-      let sent = self.send(limits.client, &mut out, data, is_last).await;
-      if sent.is_err() {
+      let (length, limit) = (piece.length, limits.client);
+      let clock = &mut *self.clock;
+      let sent = self
+        .way
+        .send_from(clock, limit, &mut out, &mut buffer, length, is_last);
+      if sent.await.is_err() {
         return false;
       }
-      known.bytes = known.bytes.map(|bytes| bytes + piece.length as u64);
-      buffer.used(usize::MAX);
+      known.bytes = known.bytes.map(|bytes| bytes + length as u64);
       if is_last {
         known.finished = true;
         return true;

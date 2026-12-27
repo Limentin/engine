@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::{Version, header};
 use limentin_message::ToClient;
 use limentin_workers::Buffer;
@@ -21,7 +22,7 @@ const EARLY: usize = 256;
 /// them to the system one by one.
 const SMALL: usize = 4 * 1024;
 
-pub trait Way {
+pub trait Way: Send {
   /// The version of the protocol, as the logs have it.
   const VERSION: &'static str;
 
@@ -44,6 +45,24 @@ pub trait Way {
     data: &[u8],
     is_last: bool,
   ) -> impl Future<Output = io::Result<()>> + Send;
+
+  /// The same for the first `length` bytes of a buffer. It is empty afterwards.
+  fn send_from(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    buffer: &mut Buffer,
+    length: usize,
+    is_last: bool,
+  ) -> impl Future<Output = io::Result<()>> + Send {
+    async move {
+      let data = buffer.bytes().get(..length).unwrap_or_default();
+      self.send(clock, limit, out, data, is_last).await?;
+      buffer.used(usize::MAX);
+      Ok(())
+    }
+  }
 
   /// Ready when nobody waits for the answer any more.
   fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()>;
@@ -186,6 +205,30 @@ impl<T: ToClient> Way for Among<T> {
         return Ok(());
       }
     }
+  }
+
+  async fn send_from(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    buffer: &mut Buffer,
+    length: usize,
+    is_last: bool,
+  ) -> io::Result<()> {
+    if !T::KEEPS || length <= SMALL {
+      let data = buffer.bytes().get(..length).unwrap_or_default();
+      self.send(clock, limit, out, data, is_last).await?;
+      buffer.used(usize::MAX);
+      return Ok(());
+    }
+    let mut left = Bytes::from_owner(buffer.split_off(length));
+    while !left.is_empty() {
+      let stream = &mut self.stream;
+      let sent = clock.within(limit, |cx| stream.poll_bytes(cx, &mut left, is_last));
+      sent.await.ok_or(io::ErrorKind::TimedOut)??;
+    }
+    Ok(())
   }
 
   fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {

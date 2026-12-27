@@ -9,7 +9,7 @@ const SIZE: usize = 16 * 1024;
 const LARGE: usize = 64 * 1024;
 /// What each thread keeps for the next one who needs some.
 const MOST_KEPT: usize = 64;
-const MOST_LARGE_KEPT: usize = 32;
+const MOST_LARGE_KEPT: usize = 128;
 
 thread_local! {
   static KEPT: RefCell<[Vec<Vec<u8>>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
@@ -54,6 +54,15 @@ impl Buffer {
     if self.is_empty() {
       (self.start, self.end) = (0, 0);
     }
+  }
+
+  /// Takes the first `count` bytes out, with the memory in which they are. The others are gone.
+  pub fn split_off(&mut self, count: usize) -> Self {
+    let mut empty = Self::default();
+    empty.is_large = self.is_large;
+    let mut part = std::mem::replace(self, empty);
+    part.end = part.start.saturating_add(count).min(part.end);
+    part
   }
 
   /// Room for more. There is none once everything is full.
@@ -109,6 +118,13 @@ impl Buffer {
       give_back(std::mem::take(&mut self.memory));
       (self.start, self.end) = (0, 0);
     }
+  }
+}
+
+/// For somebody who keeps them for a while and doesn't want a copy.
+impl AsRef<[u8]> for Buffer {
+  fn as_ref(&self) -> &[u8] {
+    self.bytes()
   }
 }
 
@@ -170,6 +186,17 @@ mod tests {
     buffer.add(&long);
     assert_eq!(buffer.bytes().len(), long.len() + 1);
     assert!(buffer.bytes().ends_with(&long));
+  }
+
+  #[test]
+  fn its_bytes_can_leave_with_their_memory() {
+    let mut buffer = Buffer::large();
+    buffer.add(b"hello");
+    buffer.used(1);
+    let part = buffer.split_off(3);
+    assert_eq!(part.as_ref(), b"ell");
+    assert!(buffer.is_empty() && buffer.memory.is_empty());
+    assert_eq!(buffer.room().len(), LARGE);
   }
 
   #[test]

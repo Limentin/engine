@@ -5,7 +5,7 @@ use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use h3::error::Code;
 use http::{HeaderMap, Version};
 use http_body::{Frame, SizeHint};
@@ -20,6 +20,8 @@ use crate::varint;
 
 /// What becomes one frame, in bytes.
 const LONGEST: usize = 64 * 1024;
+/// Pieces up to this size are copied behind what comes before them.
+const SMALL: usize = 4 * 1024;
 
 /// One request. Dropping it before the answer is over ends it without one.
 pub struct Stream {
@@ -31,7 +33,7 @@ pub struct Stream {
   /// Heads that go with the next piece.
   heads: BytesMut,
   /// What QUIC hasn't taken yet, and how much of the last piece is in it.
-  waiting: Bytes,
+  waiting: [Bytes; 2],
   taken: usize,
   stopped: Option<Stopped>,
 }
@@ -56,7 +58,7 @@ impl Stream {
       incoming: Some(incoming),
       shared,
       heads: BytesMut::new(),
-      waiting: Bytes::new(),
+      waiting: Default::default(),
       taken: 0,
       stopped: None,
     }
@@ -101,6 +103,15 @@ impl Stream {
     }
   }
 
+  /// The answer is complete.
+  fn finish(&mut self) -> io::Result<()> {
+    if let Some(mut send) = self.send.take() {
+      send.finish().map_err(io::Error::other)?;
+      self.shared.keep(send);
+    }
+    Ok(())
+  }
+
   fn put_head(&mut self, block: &[u8]) {
     varint::put(&mut self.heads, HEADERS);
     varint::put(&mut self.heads, block.len() as u64);
@@ -110,10 +121,9 @@ impl Stream {
   /// Hands to QUIC what waits.
   fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
     let send = self.send.as_mut().ok_or_else(gone)?;
-    while !self.waiting.is_empty() {
+    while self.waiting.iter().any(|piece| !piece.is_empty()) {
       // It takes what it has room for off the front, and keeps nothing between two calls.
-      let pieces = std::slice::from_mut(&mut self.waiting);
-      let written = ready!(pin!(send.write_chunks(pieces)).poll(cx));
+      let written = ready!(pin!(send.write_chunks(&mut self.waiting)).poll(cx));
       written.map_err(io::Error::other)?;
     }
     Poll::Ready(Ok(()))
@@ -130,6 +140,7 @@ fn put_field(name: &str, value: &[u8], to: &mut Vec<u8>) {
 
 impl ToClient for Stream {
   const VERSION: Version = Version::HTTP_3;
+  const KEEPS: bool = true;
   type Body = Body;
 
   fn body(&mut self) -> Body {
@@ -169,7 +180,7 @@ impl ToClient for Stream {
     self.put_head(&block);
     if status < 200 {
       // Nobody knows when the next piece comes.
-      self.waiting = self.heads.split().freeze();
+      self.waiting = [self.heads.split().freeze(), Bytes::new()];
       let mut cx = Context::from_waker(std::task::Waker::noop());
       if let Poll::Ready(sent) = self.poll_flush(&mut cx) {
         return sent;
@@ -194,18 +205,41 @@ impl ToClient for Stream {
         varint::put(&mut all, piece.len() as u64);
         all.extend_from_slice(piece);
       }
-      (self.waiting, self.taken) = (all.freeze(), piece.len());
+      (self.waiting, self.taken) = ([all.freeze(), Bytes::new()], piece.len());
       ready!(self.poll_flush(cx))?;
     }
     let taken = std::mem::take(&mut self.taken);
-    if is_last
-      && taken == data.len()
-      && let Some(mut send) = self.send.take()
-    {
-      send.finish().map_err(io::Error::other)?;
-      self.shared.keep(send);
+    if is_last && taken == data.len() {
+      self.finish()?;
     }
     Poll::Ready(Ok(taken))
+  }
+
+  fn poll_bytes(
+    &mut self,
+    cx: &mut Context<'_>,
+    data: &mut Bytes,
+    is_last: bool,
+  ) -> Poll<io::Result<()>> {
+    if data.len() <= SMALL {
+      let sent = ready!(self.poll_data(cx, data, is_last))?;
+      data.advance(sent.min(data.len()));
+      return Poll::Ready(Ok(()));
+    }
+    ready!(self.poll_flush(cx))?;
+    if self.taken == 0 {
+      varint::put(&mut self.heads, DATA);
+      varint::put(&mut self.heads, data.len() as u64);
+      self.waiting = [std::mem::take(&mut self.heads).freeze(), data.clone()];
+      self.taken = data.len();
+      ready!(self.poll_flush(cx))?;
+    }
+    self.taken = 0;
+    data.clear();
+    if is_last {
+      self.finish()?;
+    }
+    Poll::Ready(Ok(()))
   }
 
   fn trailers(&mut self, trailers: &HeaderMap) -> io::Result<()> {

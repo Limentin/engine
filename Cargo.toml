@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["limentin", "crates/*"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -164,3 +165,7 @@ debug = 0
 codegen-units = 1
 lto = "fat"
 strip = true
+
+# Sends more packets in one call. See the README there.
+[patch.crates-io]
+quinn = { path = "vendor/quinn" }
