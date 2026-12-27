@@ -15,6 +15,8 @@ pub struct Head<'a> {
   pub status: StatusCode,
   /// Those of the server, without the ones in `left`.
   pub sent: &'a [Header<'a>],
+  /// What it sent, with those in it.
+  pub bytes: &'a [u8],
   pub left: Left,
   /// Those of the gateway.
   pub own: Vec<(HeaderName, HeaderValue)>,
@@ -46,6 +48,7 @@ impl Head<'_> {
     Self {
       status,
       sent: &[],
+      bytes: &[],
       left: Left::default(),
       own: Vec::new(),
     }
@@ -106,7 +109,7 @@ impl Head<'_> {
         .as_bytes(),
     );
     to.add(b"\r\n");
-    write_headers(self.sent, self.left, to);
+    write_headers(self.sent, self.left, self.bytes, to);
     for (name, value) in &self.own {
       write_header(name.as_str(), value.as_bytes(), to);
     }
@@ -149,12 +152,32 @@ pub fn write_header(name: &str, value: &[u8], to: &mut Buffer) {
   to.add(b"\r\n");
 }
 
-pub fn write_headers(headers: &[Header<'_>], left: Left, to: &mut Buffer) {
+/// Copies the headers from `bytes`, the message that they came in. Those that stay side by side are
+/// copied together, which is quicker than one name and one value after the other.
+pub fn write_headers(headers: &[Header<'_>], left: Left, bytes: &[u8], to: &mut Buffer) {
+  let base = bytes.as_ptr().addr();
+  // The lines that are still to be copied.
+  let mut lines = 0..0;
   for (number, header) in headers.iter().enumerate() {
-    if !left.has(number) {
+    if left.has(number) {
+      continue;
+    }
+    let start = header.name.as_ptr().addr().wrapping_sub(base);
+    let value = header.value.as_ptr().addr().wrapping_sub(base);
+    let end = value.wrapping_add(header.value.len());
+    let is_plain = value == start.wrapping_add(header.name.len() + 2)
+      && bytes.get(end..end.saturating_add(2)) == Some(b"\r\n");
+    if is_plain && start == lines.end {
+      lines.end = end + 2;
+      continue;
+    }
+    to.add(bytes.get(lines).unwrap_or_default());
+    lines = if is_plain { start..end + 2 } else { 0..0 };
+    if !is_plain {
       write_header(header.name, header.value, to);
     }
   }
+  to.add(bytes.get(lines).unwrap_or_default());
 }
 
 /// Does something with the time as the headers have it.
@@ -178,6 +201,40 @@ pub fn with_date<T>(work: impl FnOnce(&str) -> T) -> T {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn headers_are_copied_without_those_that_stay_behind() {
+    let sent =
+      b"HTTP/1.1 200 OK\r\nA: 1\r\nB:2\r\nC: 3 \r\nD: 4\nE: 5\r\nF:   6\r\nG: \r\nH: 8\r\n\r\n";
+    let mut headers = crate::head::room();
+    let read = crate::head::read_answer(sent, &mut headers, &http::Method::GET);
+    let answer = read.expect("an answer").expect("all of it");
+    let lines = |without: &[usize]| {
+      let mut left = Left::default();
+      without.iter().for_each(|number| left.leave(*number));
+      let mut to = Buffer::default();
+      write_headers(answer.headers, left, sent, &mut to);
+      String::from_utf8_lossy(to.bytes()).into_owned()
+    };
+    let all = [
+      "A: 1", "B: 2", "C: 3", "D: 4", "E: 5", "F: 6", "G: ", "H: 8",
+    ];
+    for without in [&[][..], &[0], &[7], &[3, 4], &[0, 1, 2, 3, 4, 5, 6, 7]] {
+      let stay = all.iter().enumerate();
+      let stay = stay.filter(|(number, _)| !without.contains(number));
+      let stay: String = stay.map(|(_, line)| format!("{line}\r\n")).collect();
+      assert_eq!(lines(without), stay);
+    }
+    // Nothing of another message gets in.
+    let mut to = Buffer::default();
+    write_headers(
+      answer.headers,
+      Left::default(),
+      b"HTTP/1.1 404\r\nX: y\r\n\r\n",
+      &mut to,
+    );
+    assert_eq!(to.bytes().len(), lines(&[]).len());
+  }
 
   fn sent<'a>(headers: &[(&'a str, &'a str)]) -> Vec<Header<'a>> {
     let all = headers.iter();

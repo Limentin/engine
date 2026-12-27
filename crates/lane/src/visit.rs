@@ -363,7 +363,7 @@ impl<'a> Trip<'a> {
       path: &goal.path,
       body: self.body,
       idle: goal.idle,
-      since: Instant::now(),
+      since: visit.known.started,
     };
     let mut out = Buffer::default();
     match question.ask(visit, client, &mut out).await {

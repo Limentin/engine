@@ -169,7 +169,8 @@ impl<'a> Question<'a, '_> {
     to.add(b" ");
     to.add(self.path.as_bytes());
     to.add(b" HTTP/1.1\r\n");
-    write_headers(visit.known.headers, visit.left, to);
+    let sent = visit.known.request.bytes;
+    write_headers(visit.known.headers, visit.left, sent, to);
     for (name, value) in &visit.own {
       write_header(name.as_str(), value.as_bytes(), to);
     }
@@ -288,6 +289,7 @@ impl<'a> Question<'a, '_> {
     let mut head = Head {
       status,
       sent: answer.headers,
+      bytes: buffer.bytes(),
       left: answer.left,
       own: Vec::new(),
     };

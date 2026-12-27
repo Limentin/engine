@@ -55,6 +55,8 @@ pub struct Request<'h, 'b> {
   pub headers: &'h [Header<'b>],
   /// How long the head is, in bytes.
   pub size: usize,
+  /// What the client sent, with the headers in it. Nothing if they came in another way.
+  pub bytes: &'b [u8],
 }
 
 pub enum Read<T> {
@@ -98,7 +100,7 @@ pub fn read_request<'h, 'b>(
   let Ok(method) = Method::from_bytes(method.as_bytes()) else {
     return Read::Unusual;
   };
-  match look(method, target, parsed.headers, size, false) {
+  match look(method, target, parsed.headers, bytes, size) {
     Some(request) => Read::Whole(request),
     None => Read::Unusual,
   }
@@ -121,7 +123,7 @@ pub fn take_apart<'h, 'b>(
       value,
     };
   }
-  look(head.method.clone(), &head.path, used, 0, true)
+  look(head.method.clone(), &head.path, used, &[], 0)
 }
 
 /// Finds out what the headers mean. `None`: something else than usual.
@@ -129,9 +131,10 @@ fn look<'h, 'b>(
   method: Method,
   target: &'b str,
   headers: &'h [Header<'b>],
+  bytes: &'b [u8],
   size: usize,
-  is_http2: bool,
 ) -> Option<Request<'h, 'b>> {
+  let is_http2 = bytes.is_empty();
   let (path, query) = match target.split_once('?') {
     Some((path, query)) => (path, Some(query)),
     None => (target, None),
@@ -159,6 +162,7 @@ fn look<'h, 'b>(
     left: Left::default(),
     has_claims: false,
     size,
+    bytes,
   };
   let mut has_cookie = false;
   for (number, header) in request.headers.iter().enumerate() {

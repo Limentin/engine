@@ -147,11 +147,7 @@ impl Reading {
     state.room = room.ok_or(Code::FlowControl)?;
     let Some(line) = state.lines.get_mut(&id).filter(|line| !line.is_reset) else {
       state.used(all);
-      return if state.has_ended(id) || state.lines.contains_key(&id) {
-        Ok(())
-      } else {
-        Err(Code::StreamClosed)
-      };
+      return ended_before(id, state);
     };
     if line.is_whole {
       state.used(all);
@@ -355,18 +351,20 @@ impl Reading {
   }
 }
 
+/// Something came for a request that is over. If we ended it, the client may not know yet.
+fn ended_before(id: u32, state: &State) -> Result<(), Code> {
+  if state.has_ended(id) {
+    Ok(())
+  } else {
+    Err(Code::StreamClosed)
+  }
+}
+
 /// A head for a request that we know: the trailers after its body.
 fn after_body(id: u32, fields: &Fields, is_last: bool, state: &mut State) -> Result<(), Code> {
-  let Some(line) = state.lines.get_mut(&id) else {
-    return if state.has_ended(id) {
-      Ok(())
-    } else {
-      Err(Code::StreamClosed)
-    };
+  let Some(line) = state.lines.get_mut(&id).filter(|line| !line.is_reset) else {
+    return ended_before(id, state);
   };
-  if line.is_reset {
-    return Ok(());
-  }
   if line.is_whole {
     return Err(Code::StreamClosed);
   }

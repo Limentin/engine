@@ -2,6 +2,7 @@
 //! different.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -114,8 +115,8 @@ where
 
   fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {
     if self.is_watched {
-      let mut bytes = [0; EARLY];
-      let mut bytes = ReadBuf::new(&mut bytes);
+      let mut bytes = [const { MaybeUninit::uninit() }; EARLY];
+      let mut bytes = ReadBuf::uninit(&mut bytes);
       if let Poll::Ready(result) = Pin::new(&mut *self.stream).poll_read(cx, &mut bytes) {
         if result.is_err() || bytes.filled().is_empty() {
           return Poll::Ready(());
