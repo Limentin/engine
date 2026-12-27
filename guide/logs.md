@@ -157,7 +157,7 @@ virtual_servers = "shop"
 [[error_logs]]
 file = "/var/log/limentin/debug.log"
 level = "debug"
-when = "client in '192.0.2.7'"
+when = "client in ['192.0.2.7']"
 json = true
 ```
 

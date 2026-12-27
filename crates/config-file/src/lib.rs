@@ -257,7 +257,7 @@ pub struct ErrorLog {
   /// Only requests for these virtual servers, streams, forward proxies and the like. Without it, all
   /// of them, and what the gateway says about itself.
   pub virtual_servers: Option<OneOrMany>,
-  /// Only requests for which this condition holds, such as `client in '10.0.0.0/8'`. It doesn't
+  /// Only requests for which this condition holds, such as `client in ['10.0.0.0/8']`. It doesn't
   /// count for what the gateway says about itself.
   pub when: Option<String>,
   /// How it is written. With `async`, a thread of its own does it and no request waits. With `sync`,
