@@ -19,6 +19,8 @@ routes = [
 - Files that begin with a dot are never sent, scripts neither, and no path or link leads out of the folder.
 - The user `limentin` has to be able to read the folder: `sudo -u limentin ls /srv/site`.
 
+The gateway remembers a file for one second, so a change is seen after a second at the latest.
+
 To put a new version in place at once, let `/srv/site` be a link and rename a new one over it.
 
 ## PHP
