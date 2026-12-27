@@ -86,7 +86,7 @@ How hard it tries is a level for each of the three. These are the ones without t
 <!-- in: virtual_servers -->
 ```toml
 compression = { levels = { zstd = 3, br = 5, gzip = 5 } }
-routes = [{ path = "/", pool = "web" }]
+routes = [{ path = "/", pool = "app" }]
 ```
 
 - **A higher level makes answers a little shorter and costs much more computing time.** From zstd 3 to 6, a page gets about 6 % shorter and takes three times as long. Go higher when your line is slow and your processor has nothing to do, and lower when it is the other way round.
