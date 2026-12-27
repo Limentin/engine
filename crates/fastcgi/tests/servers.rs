@@ -45,6 +45,7 @@ mod tests {
       script: None,
       index: "index.php".to_owned(),
       ending: ".php".to_owned(),
+      any_path: false,
       params: Vec::new(),
       keep,
       unknown_length: 0,

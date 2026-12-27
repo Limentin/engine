@@ -465,7 +465,8 @@ pub struct Quic {
   /// When new clients have to show that their address is their own, which costs one round trip.
   #[schemars(extend("enum" = ["under-load", "always"]))]
   pub address_check: String,
-  /// The most connections of one address before that address has to show that it is real.
+  /// The most connections of one address, or of one `/64` with IPv6, before that address has to
+  /// show that it is real.
   pub connections_per_client: u32,
   /// The number of this gateway in hexadecimal, for a load balancer for UDP in front of several
   /// gateways.
@@ -713,7 +714,7 @@ pub struct WebRtc {
   /// The most calls at the same time.
   #[serde(default = "calls")]
   pub calls: u32,
-  /// The most calls from one address.
+  /// The most calls from one address, or from one `/64` with IPv6.
   #[serde(default = "calls_per_client")]
   pub calls_per_client: u32,
   /// The most addresses that a client may use for one call.
@@ -982,6 +983,11 @@ pub struct FastCgi {
   /// How the names of scripts end.
   #[serde(default = "php")]
   pub ending: String,
+  /// Also sends paths that don't lead to a script, such as `/about` or `/photo.jpg/a.php`. Without
+  /// it, they get status 404, because PHP may run `photo.jpg` for the second one, which somebody
+  /// may have uploaded.
+  #[serde(default)]
+  pub any_path: bool,
   /// More values for the script. An empty text takes one away.
   #[serde(default)]
   pub params: BTreeMap<String, String>,

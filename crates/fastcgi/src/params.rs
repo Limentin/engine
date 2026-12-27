@@ -1,11 +1,16 @@
 //! What a script learns about its request, by the names of the Common Gateway Interface (RFC 3875).
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 use http::header;
 use http::request::Parts;
 use http::uri::PathAndQuery;
 use limentin_config::FastCgi;
+
+pub const NO_SCRIPT: &str = "the path doesn't lead to a script";
+/// Of the name of a file. What is longer is rather a part of the name.
+const LONGEST_ENDING: usize = 8;
 
 /// What the head of a request doesn't say.
 #[derive(Clone, Debug)]
@@ -26,24 +31,21 @@ pub struct About {
 
 /// Which script answers, as names below the folder.
 #[derive(Debug, Eq, PartialEq)]
-struct Script {
-  name: String,
+pub struct Script {
+  pub name: String,
   /// What comes behind it in the path.
-  info: String,
+  pub info: String,
 }
 
 /// `folder` is where the server finds its scripts.
-///
-/// # Errors
-/// When the path can't be the name of a script.
+#[must_use]
 pub fn pairs(
-  settings: &FastCgi,
+  script: &Script,
   folder: &str,
   head: &Parts,
   path: &PathAndQuery,
   about: &About,
-) -> Result<Vec<(String, String)>, &'static str> {
-  let script = find(settings, path.path())?;
+) -> Vec<(String, String)> {
   let target = about.target.as_deref().unwrap_or(path.as_str());
   let mut pairs = Vec::with_capacity(24 + head.headers.len());
   let mut add = |name: &str, value: &str| pairs.push((name.to_owned(), value.to_owned()));
@@ -103,7 +105,7 @@ pub fn pairs(
       pairs.push((name.clone(), value.clone()));
     }
   }
-  Ok(pairs)
+  pairs
 }
 
 /// Scripts expect bytes. Those that aren't UTF-8 are rare, and lose what can't be read.
@@ -127,7 +129,12 @@ fn name_of_header(name: &str) -> Option<String> {
   ))
 }
 
-fn find(settings: &FastCgi, path: &str) -> Result<Script, &'static str> {
+/// Which script a path means. PHP goes back along a path until it finds a file, and runs that one. So
+/// for `/photo.jpg/a.php` it could run what somebody uploaded as a photo.
+///
+/// # Errors
+/// When the path can't be the name of a script.
+pub fn find(settings: &FastCgi, path: &str) -> Result<Script, &'static str> {
   if let Some(script) = &settings.script {
     return Ok(Script {
       name: script.clone(),
@@ -141,17 +148,37 @@ fn find(settings: &FastCgi, path: &str) -> Result<Script, &'static str> {
     let end = at + ending.len();
     path.get(end..)?.starts_with('/').then_some(end)
   });
-  if let Some(end) = end {
-    let info = path.split_off(end);
-    return Ok(Script { name: path, info });
-  }
+  let info = end.map_or_else(String::new, |end| path.split_off(end));
   if path.ends_with('/') {
     path.push_str(&settings.index);
   }
-  Ok(Script {
-    name: path,
-    info: String::new(),
-  })
+  let is_index = || path.ends_with(&format!("/{}", settings.index));
+  let is_script = path.ends_with(ending.as_str()) || is_index();
+  let mut above = path.split('/').rev().skip(1);
+  if !settings.any_path && (!is_script || above.any(looks_like_file)) {
+    return Err(NO_SCRIPT);
+  }
+  Ok(Script { name: path, info })
+}
+
+/// `photo.jpg`, but not `v1.2` or `.well-known`.
+fn looks_like_file(step: &str) -> bool {
+  let Some((name, ending)) = step.rsplit_once('.') else {
+    return false;
+  };
+  !name.is_empty()
+    && ending.len() <= LONGEST_ENDING
+    && ending.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    && ending.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+/// Whether one of the folders on the way to a script is really a file, such as an upload without an
+/// ending. Nobody can say that when the server is on another computer.
+pub fn leads_through_file(folder: &str, script: &str) -> bool {
+  let whole = PathBuf::from(format!("{folder}{script}"));
+  let above = whole.ancestors().skip(1);
+  let mut above = above.take_while(|path| path.starts_with(folder) && *path != Path::new(folder));
+  above.any(Path::is_file)
 }
 
 /// Nothing if it would lead out of the folder, or isn't text.
@@ -187,6 +214,7 @@ mod tests {
       script: None,
       index: "index.php".to_owned(),
       ending: ".php".to_owned(),
+      any_path: false,
       params: Vec::new(),
       keep: 0,
       unknown_length: 0,
@@ -222,7 +250,8 @@ mod tests {
     }
     let (head, ()) = request.body(()).expect("a request").into_parts();
     let path = PathAndQuery::from_static(path);
-    pairs(settings, "/srv/shop", &head, &path, &about()).expect("a script")
+    let script = find(settings, path.path()).expect("a script");
+    pairs(&script, "/srv/shop", &head, &path, &about())
   }
 
   fn get<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -300,11 +329,51 @@ mod tests {
     assert_eq!(find("/"), is("/index.php", ""));
     assert_eq!(find("/blog/"), is("/blog/index.php", ""));
     assert_eq!(find("/a.php/b/c.php"), is("/a.php", "/b/c.php"));
-    assert_eq!(find("/a.phpx/b.php"), is("/a.phpx/b.php", ""));
+    assert_eq!(find("/a.php-x/b.php"), is("/a.php-x/b.php", ""));
     assert_eq!(find("/caf%C3%A9.php"), is("/café.php", ""));
     let one = settings(|settings| settings.script = Some("/index.php".to_owned()));
     let script = super::find(&one, "/basket/%ff").expect("always the same");
     assert_eq!(script.name, "/index.php");
+  }
+
+  #[test]
+  fn an_upload_is_never_a_script() {
+    let (normal, open) = (
+      settings(|_| {}),
+      settings(|settings| settings.any_path = true),
+    );
+    for path in [
+      "/uploads/x.jpg/a.php",
+      "/uploads/x.jpg/a.php/b",
+      "/uploads/x%2ejpg%2fa.php",
+      "/uploads/x.jpg/",
+      "/uploads/x.jpg",
+      "/x.jpg/b/a.php",
+      "/x.phar/a.php",
+      "/a.php.",
+      "/a.PHP",
+      "/about",
+    ] {
+      assert_eq!(find(&normal, path), Err(NO_SCRIPT), "{path}");
+      assert!(find(&open, path).is_ok(), "{path}");
+    }
+    for path in ["/v1.2/a.php", "/.well-known/a.php", "/a.php/x.jpg", "/a/"] {
+      assert_eq!(find(&normal, path), find(&open, path), "{path}");
+      assert!(find(&normal, path).is_ok(), "{path}");
+    }
+    let one = settings(|settings| settings.script = Some("/front".to_owned()));
+    assert!(find(&one, "/x.jpg/a.php").is_ok(), "always the same script");
+    let index = settings(|settings| settings.index = "main".to_owned());
+    assert!(find(&index, "/a/").is_ok(), "the config named it");
+  }
+
+  #[test]
+  fn a_file_is_no_folder() {
+    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    assert!(leads_through_file(here, "/params.rs/a.php"));
+    assert!(leads_through_file(here, "/params.rs/b/a.php"));
+    assert!(!leads_through_file(here, "/params.rs"));
+    assert!(!leads_through_file(here, "/nowhere/a.php"));
   }
 
   #[test]

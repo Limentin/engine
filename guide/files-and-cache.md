@@ -41,6 +41,8 @@ $ sudo usermod --append --groups www-data limentin
 $ sudo systemctl restart limentin
 ```
 
+Only paths that lead to a script reach PHP. `/photo.jpg/a.php` is a 404, because PHP could run the photo, which a visitor may have uploaded. If your site needs such paths, write `any_path = true` next to `folder` in `fastcgi`.
+
 On Debian and Ubuntu, only the group `www-data` may talk to `php-fpm`, so the user of the gateway joins it. Otherwise visitors get a 502, and `limentin status` says `Permission denied`. On Fedora and RHEL, add `limentin` to `listen.acl_users` in `/etc/php-fpm.d/www.conf` instead.
 
 <!-- do: a page, an address that index.php takes care of, and a file

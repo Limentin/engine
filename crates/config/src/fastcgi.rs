@@ -25,6 +25,8 @@ pub struct FastCgi {
   pub index: String,
   /// How the names of scripts end. What comes after it in a path is for the script to read.
   pub ending: String,
+  /// Whether the servers also get paths that don't lead to a script.
+  pub any_path: bool,
   /// What the scripts learn beyond the usual. An empty value takes something away.
   pub params: Vec<(String, Template)>,
   /// Connections for each server that stay open without a request.
@@ -88,6 +90,7 @@ pub fn check_fastcgi(what: &str, written: file::FastCgi) -> Result<FastCgi> {
     script: written.script,
     index: written.index,
     ending: written.ending,
+    any_path: written.any_path,
     params,
     keep: usize::try_from(written.keep).unwrap_or(0),
     unknown_length: usize::try_from(written.unknown_length_bytes).unwrap_or(usize::MAX),

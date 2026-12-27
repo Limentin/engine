@@ -325,6 +325,13 @@ impl<'a> Import<'a> {
       _ => return Err("scripts have one pool in a location".to_owned()),
     };
     let fastcgi = self.params(scope)?;
+    // A regular expression usually says itself that only scripts are meant.
+    let takes_all = scope.brackets.is_none();
+    if takes_all && !fastcgi.iter().any(|(key, _)| key == "script") {
+      let how = "a path that doesn't lead to a script is a 404 here. With any_path = true in \
+                 fastcgi, the scripts get those too";
+      self.notes.different(one, how);
+    }
     let wanted = Wanted {
       target,
       tls: false,
@@ -1147,6 +1154,19 @@ mod tests {
        fastcgi = { folder = \"/srv\", params = { HTTPS = \"on\", APP_ENV = \"prod\" } }",
     )
     .has("fastcgi = { folder = \"/srv\", script = \"/front.php\" }")
+    .is_all();
+  }
+
+  #[test]
+  fn says_that_only_scripts_get_requests() {
+    let params = "fastcgi_param SCRIPT_FILENAME /srv$fastcgi_script_name;";
+    server(&format!(
+      "location /app {{ fastcgi_pass 127.0.0.1:9000; {params} }}"
+    ))
+    .says("any_path = true");
+    server(&format!(
+      "location ~ [.]php$ {{ fastcgi_pass 127.0.0.1:9000; {params} }}"
+    ))
     .is_all();
   }
 

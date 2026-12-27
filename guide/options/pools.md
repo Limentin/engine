@@ -91,6 +91,7 @@ The servers behind the gateway. Those of one pool stand in for each other.
   - **`script`** (text): This script for every request.
   - **`index`** (text): The script for the address of a folder. Without it: `"index.php"`.
   - **`ending`** (text): How the names of scripts end. Without it: `".php"`.
+  - **`any_path`** (yes or no): Also sends paths that don't lead to a script, such as `/about` or `/photo.jpg/a.php`. Without it, they get status 404, because PHP may run `photo.jpg` for the second one, which somebody may have uploaded. Without it: `false`.
   - **`params`** (table): More values for the script. An empty text takes one away.
   - **`keep`** (whole number): How many connections to each server stay open. Without it: `0`.
   - **`unknown_length_bytes`** (whole number): The longest body of a request that doesn't say its length. Without it: `1048576`.

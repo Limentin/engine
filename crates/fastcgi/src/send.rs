@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 
 use crate::answer::Head;
-use crate::params::{About, pairs};
+use crate::params::{About, NO_SCRIPT, find, leads_through_file, pairs};
 use crate::record::{self, End, LONGEST, Record};
 
 /// Pieces of an answer that wait for a slow client.
@@ -130,9 +130,10 @@ impl Clients {
     B::Error: Send,
   {
     let (head, body) = request.into_parts();
+    let script = find(&self.settings, path.path()).map_err(CallError::Impossible)?;
     let folder = self.folder().await?;
-    let pairs =
-      pairs(&self.settings, &folder, &head, path, about).map_err(CallError::Impossible)?;
+    self.check_way(&folder, &script.name).await?;
+    let pairs = pairs(&script, &folder, &head, path, about);
     let mut first = BytesMut::new();
     record::begin(&mut first, self.settings.keep > 0);
     record::params(&mut first, &pairs);
@@ -182,6 +183,20 @@ impl Clients {
   }
 
   /// Where the scripts are.
+  /// Refuses a script below a file, as far as this computer knows the folder.
+  async fn check_way(&self, folder: &str, script: &str) -> Result<(), CallError> {
+    let is_deep = script.matches('/').count() > 1;
+    if self.settings.any_path || self.settings.script.is_some() || !is_deep {
+      return Ok(());
+    }
+    let (folder, script) = (folder.to_owned(), script.to_owned());
+    let found = spawn_blocking(move || leads_through_file(&folder, &script)).await;
+    if found.unwrap_or(false) {
+      return Err(CallError::Impossible(NO_SCRIPT));
+    }
+    Ok(())
+  }
+
   async fn folder(&self) -> Result<String, CallError> {
     let Some(real) = &self.settings.real else {
       return Ok(self.settings.folder.clone());

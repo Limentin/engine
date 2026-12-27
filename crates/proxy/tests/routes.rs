@@ -145,12 +145,19 @@ mod tests {
       folder = {folder:?}
       keep = 2
       [[pools]]
+      name = "open"
+      servers = ["unix:{}"]
+      [pools.fastcgi]
+      folder = {folder:?}
+      any_path = true
+      [[pools]]
       name = "dead"
       servers = ["127.0.0.1:1"]
       "#,
       routes.replace("SITE", &folder.display().to_string()),
       site.join("s").display(),
-      site.join("kept").display()
+      site.join("kept").display(),
+      site.join("s").display()
     );
     let config = Config::parse(&text).expect("a config");
     let gateway = Gateway::start(config).await.expect("a gateway");
@@ -253,6 +260,24 @@ mod tests {
       "{answer}"
     );
     assert!(ask(web, "GET /a.css", "").await.contains("x-from: files"));
+  }
+
+  #[tokio::test]
+  async fn an_upload_does_not_run_as_a_script() {
+    let site = site("uploads");
+    std::fs::write(site.0.join("site/upload"), "<?php evil").expect("a file");
+    std::fs::write(site.0.join("site/x.jpg"), "<?php evil").expect("a file");
+    let (_gateway, web) = start(&site.0, "", PHP_SITE).await;
+    let route = r#"{ path = "/", pool = "open" }"#;
+    let (_other, open) = start(&site.0, "", route).await;
+    for path in ["/x.jpg/a.php", "/upload/a.php"] {
+      let get = format!("GET {path}");
+      assert_eq!(short(web, &get, "").await.0, "404", "{path}");
+      let script = path.trim_start_matches('/');
+      let said = format!("{script} {path}");
+      assert_eq!(short(open, &get, "").await, ok(&said), "with any_path");
+    }
+    assert_eq!(short(web, "GET /info.php/a", "").await.0, "200");
   }
 
   #[tokio::test]
