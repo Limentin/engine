@@ -6,7 +6,7 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::Duration;
 
-use limentin_base::log;
+use limentin_base::Level;
 use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
@@ -34,14 +34,14 @@ pub async fn offer(admin: &Arc<Admin>) -> Result<String, String> {
     let came = timeout(PATIENCE, listener.accept()).await;
     let _ = fs::remove_file(&path);
     let Ok(Ok((stream, _))) = came else {
-      return log("nobody came to take over");
+      return Level::Warning.log("nobody came to take over");
     };
     let done = match stream.into_std() {
       Ok(stream) => admin.hand_over(stream).await,
       Err(error) => Err(error.to_string()),
     };
     if let Err(error) = done {
-      log(&format!("this process goes on: {error}"));
+      Level::Error.log(&format!("this process goes on: {error}"));
     }
   });
   Ok(place)

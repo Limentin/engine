@@ -128,7 +128,7 @@ impl OutputStream for Errors {
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim();
     if !text.is_empty() {
-      self.0.say(text);
+      self.0.say(limentin_base::Level::Notice, text);
     }
     Ok(())
   }
@@ -318,12 +318,13 @@ impl message::Host for State {
 
 impl gateway::Host for State {
   fn log(&mut self, level: Level, text: String) {
-    let text = match level {
-      Level::Info => text,
-      Level::Warning => format!("warning: {text}"),
-      Level::Error => format!("error: {text}"),
+    // The usual error output doesn't show the level.
+    let (level, text) = match level {
+      Level::Info => (limentin_base::Level::Notice, text),
+      Level::Warning => (limentin_base::Level::Warning, format!("warning: {text}")),
+      Level::Error => (limentin_base::Level::Error, format!("error: {text}")),
     };
-    self.shared.say(&text);
+    self.shared.say(level, &text);
   }
 
   fn fact(&mut self, name: String) -> Option<String> {

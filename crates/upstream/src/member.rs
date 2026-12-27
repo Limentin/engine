@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use http::uri::Authority;
-use limentin_base::{Name, Place, QuietLog, log};
+use limentin_base::{Level, Name, Place, QuietLog, log};
 use limentin_config::{Agent, Health, Passive, Server};
 use limentin_workers::Apart;
 use tokio::task::AbortHandle;
@@ -258,7 +258,7 @@ impl Member {
     let failed = |vitals: &mut Vitals| vitals.request_failed(passive, Instant::now());
     let change = self.state.change(failed);
     if change.is_some() {
-      log(&format!(
+      Level::Warning.log(&format!(
         "pool {pool}: {} failed {} requests in a row, it gets a pause of {} s",
         self.label,
         passive.failures,
@@ -284,7 +284,7 @@ async fn check_again_and_again(
     let change = state.change(|vitals| vitals.check_done(result, &health, Instant::now()));
     drop(state);
     match change {
-      Some(Change::Down(reason)) => log(&format!("{line} is down: {reason}")),
+      Some(Change::Down(reason)) => Level::Error.log(&format!("{line} is down: {reason}")),
       Some(Change::Up) => log(&format!("{line} is up")),
       Some(Change::Paused) | None => {}
     }

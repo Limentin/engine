@@ -87,7 +87,7 @@ async fn run(
         if let Err(error) = received {
           // Some systems say here that a client who got an answer is gone. That is no trouble.
           if error.kind() != io::ErrorKind::ConnectionRefused {
-            quiet.log(&format!("{address} (UDP): could not read: {error}"));
+            quiet.error(&format!("{address} (UDP): could not read: {error}"));
             sleep(PAUSE).await;
           }
           continue;

@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use aws_lc_rs::digest::{SHA256, digest};
 use bytes::Bytes;
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name};
 use limentin_config::{Plugin as Config, PluginFile, PluginKind, Template};
 use tokio::sync::Semaphore;
 
@@ -109,7 +109,7 @@ impl Lasting {
 }
 
 impl Shared {
-  pub fn say(&self, text: &str) {
+  pub fn say(&self, level: Level, text: &str) {
     let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
     if self
       .lasting
@@ -117,7 +117,7 @@ impl Shared {
     {
       // One line stays one line, whatever a client made the plugin write.
       let text = shorten(text).replace(|letter: char| letter.is_control(), " ");
-      log(&format!("plugin {}: {text}", self.name));
+      level.log(&format!("plugin {}: {text}", self.name));
     }
   }
 

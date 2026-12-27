@@ -111,7 +111,7 @@ fn unauthorized(text: impl Into<String>, way: &str) -> Failure {
 }
 
 fn unable(name: &Name, error: &str) -> Failure {
-  UNABLE.log(&format!("{name}: nobody can say who may pass: {error}"));
+  UNABLE.error(&format!("{name}: nobody can say who may pass: {error}"));
   let text = "nobody can say now whether you may pass";
   Failure::new(StatusCode::SERVICE_UNAVAILABLE, text)
 }
@@ -585,7 +585,7 @@ pub async fn add_credentials(
   let missing = || Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "no credentials");
   let part = snapshot.access.credentials.get(name).ok_or_else(missing)?;
   let value = part.it.value().await.map_err(|error| {
-    UNABLE.log(&format!("credentials {name}: {error}"));
+    UNABLE.error(&format!("credentials {name}: {error}"));
     let text = "the gateway can't get in at the backend now";
     Failure::new(StatusCode::BAD_GATEWAY, text)
   })?;

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use http::request::Parts;
 use http::uri::PathAndQuery;
 use http::{Request, StatusCode, header};
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name};
 use limentin_config::WebTransport;
 use limentin_http::{hold, limit_idle};
 use limentin_quic::{
@@ -104,7 +104,7 @@ pub async fn open_session(
       }
       Err(reason) => {
         taken.failed();
-        log(&format!(
+        Level::Error.log(&format!(
           "{}: no WebTransport session: {reason}",
           taken.label()
         ));

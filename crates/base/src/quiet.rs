@@ -1,6 +1,8 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::Level;
+
 const PAUSE: Duration = Duration::from_secs(10);
 
 /// For lines that strangers can cause: one now and then, however many of them come.
@@ -8,11 +10,26 @@ const PAUSE: Duration = Duration::from_secs(10);
 pub struct QuietLog(Mutex<(Option<Instant>, u64)>);
 
 impl QuietLog {
+  /// With the level `warn`.
   pub fn log(&self, line: &str) {
+    self.tell(line, |line| Level::Warning.log(line));
+  }
+
+  /// With the level `error`.
+  pub fn error(&self, line: &str) {
+    self.tell(line, |line| Level::Error.log(line));
+  }
+
+  /// For trouble with the logs themselves.
+  pub fn log_at_once(&self, line: &str) {
+    self.tell(line, crate::log_at_once);
+  }
+
+  fn tell(&self, line: &str, how: impl Fn(&str)) {
     if let Some(left_out) = self.next(Instant::now()) {
       match left_out {
-        0 => crate::log(line),
-        _ => crate::log(&format!("{line} (and {left_out} more like it)")),
+        0 => how(line),
+        _ => how(&format!("{line} (and {left_out} more like it)")),
       }
     }
   }

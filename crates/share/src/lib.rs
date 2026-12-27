@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name, log};
 pub use limentin_cluster::MemberStatus;
 use limentin_cluster::{Answering, Carried, Cluster, Host, Secrets};
 use limentin_config::Cluster as Config;
@@ -186,11 +186,13 @@ impl Share {
     let last = spawn_blocking(move || last.receive()).await;
     match last {
       Ok(Ok(news)) => self.hear_older(news),
-      _ => log("the gateway before this one ended early, so its last news are missing"),
+      _ => {
+        Level::Warning.log("the gateway before this one ended early, so its last news are missing")
+      }
     }
     if let Err(error) = self.follow_config(true).await {
       // It is tried again.
-      log(&format!("cluster: {error}"));
+      Level::Error.log(&format!("cluster: {error}"));
     }
     self.keep_telling();
     Ok(())
@@ -243,7 +245,7 @@ impl Share {
     self.pause().await;
     let news = self.news(&me, true);
     if let Ok(Err(error)) = spawn_blocking(move || line.say_goodbye(&news, came)).await {
-      log(&format!(
+      Level::Warning.log(&format!(
         "the new process has not heard everything: {error}"
       ));
     }
@@ -708,7 +710,7 @@ async fn tell_again_and_again(share: Weak<Share>) {
       Ok(()) => trouble.clear(),
       Err(error) if error == trouble => {}
       Err(error) => {
-        log(&format!("cluster: {error}"));
+        Level::Error.log(&format!("cluster: {error}"));
         trouble = error;
       }
     }

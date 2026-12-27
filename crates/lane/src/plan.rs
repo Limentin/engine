@@ -4,7 +4,7 @@ use http::{HeaderName, header};
 use limentin_base::Name;
 use limentin_config::{
   Action, AnswerBody, Balance, Condition, Config, Field, HeaderChange, Key, LogFormat, Moment,
-  Pool, PoolHttp3, Route, Rule, Template, VirtualServer,
+  Pool, PoolHttp3, REQUEST_ERROR, Route, Rule, Template, VirtualServer,
 };
 
 /// What the lane can do for one config.
@@ -94,15 +94,21 @@ fn is_usual(config: &Config) -> bool {
 }
 
 fn fields_of_logs(config: &Config) -> impl Iterator<Item = &Field> {
-  config.access_logs.iter().flat_map(|log| {
+  let errors = config.error_logs.iter().flat_map(|log| {
+    let when = log.when.iter().flat_map(Condition::fields);
+    when.chain(&REQUEST_ERROR)
+  });
+  let access = config.access_logs.iter().flat_map(|log| {
+    let file = log.file.iter().flat_map(Template::fields);
     let when = log.when.iter().flat_map(Condition::fields);
     let sessions = log.sessions.iter().flat_map(|one| one.by.fields());
     let format: Box<dyn Iterator<Item = &Field>> = match &log.format {
       LogFormat::Line(line) => Box::new(line.fields()),
       LogFormat::Json(values) => Box::new(values.iter().flat_map(|(_, value)| value.fields())),
     };
-    when.chain(sessions).chain(format)
-  })
+    file.chain(when).chain(sessions).chain(format)
+  });
+  access.chain(errors)
 }
 
 /// Everything else is either there or can't be, because what would bring it isn't in the lane.

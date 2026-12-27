@@ -12,7 +12,7 @@ const FILES: &str = "files are opened anew, and a change counts at once";
 const NAMES: &str =
   "names are asked again every pool.resolve_seconds with the resolver of the system";
 const CONNECTIONS: &str = "connections to servers stay open and are used again";
-const LOGS: &str = "errors go to the standard error output, which systemd and containers collect";
+const LOGS: &str = "[[error_logs]] decides with level, when and virtual_servers what is written";
 const MODULE: &str = "there are no modules to load";
 const VERSION: &str = "no answer says which version the gateway has";
 
@@ -42,7 +42,7 @@ pub fn not_needed(name: &str) -> Option<&'static str> {
     | "pcre_jit"
     | "ssl_engine"
     | "ssl_object_cache_inheritable" => PROCESS,
-    "error_log" | "log_not_found" | "log_subrequest" | "rewrite_log" | "debug_connection" => LOGS,
+    "log_not_found" | "log_subrequest" | "rewrite_log" | "debug_connection" => LOGS,
     "load_module" => MODULE,
     "server_tokens" => VERSION,
     "sendfile"
@@ -242,6 +242,7 @@ pub const HANDLED: &[&str] = &[
   "client_max_body_size",
   "default_type",
   "deny",
+  "error_log",
   "error_page",
   "expires",
   "fastcgi_cache",

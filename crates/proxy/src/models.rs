@@ -213,7 +213,7 @@ pub async fn choose(
     }
     Err(why) => why,
   };
-  NO_PICK.log(&format!("pool {name}: its picker: {why}"));
+  NO_PICK.error(&format!("pool {name}: its picker: {why}"));
   if picker.is_open {
     return Ok(Choosing::Free);
   }

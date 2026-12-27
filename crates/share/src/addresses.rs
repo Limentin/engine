@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use limentin_address::{Claim, Keeper, has_it};
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name};
 use limentin_config::Members;
 
 use crate::{Open, lock, now};
@@ -123,7 +123,7 @@ impl Addresses {
     if keeper.is_none() {
       match Keeper::new() {
         Ok(new) => *keeper = Some(new),
-        Err(error) => log(&format!("shared addresses: {error}")),
+        Err(error) => Level::Error.log(&format!("shared addresses: {error}")),
       }
     } else if *mine == before {
       return false;

@@ -360,6 +360,8 @@ pub enum LogTarget {
   /// The error output, like everything else that the gateway says.
   Console,
   File(PathBuf),
+  /// One for each request, whose name is this template.
+  Files(String),
   /// Over UDP.
   Syslog(SocketAddr),
   /// Such as `/dev/log`.

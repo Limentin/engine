@@ -53,6 +53,7 @@ pub fn import(folder: &dyn Folder, path: &Path, options: Options) -> Result<Impo
     match block.name.as_str() {
       "http" => {
         import.http(&main, block);
+        import.error_logs(&main);
         import.access_logs(block.inner());
       }
       "stream" => import.stream(&main, block),
