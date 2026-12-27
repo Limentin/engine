@@ -8,6 +8,11 @@ use limentin_message::{EXTRA, Fields, huffman};
 /// How much both sides remember, in bytes. It is what everybody starts with.
 pub const TABLE: usize = 4096;
 
+/// What a head may be with everything in it that came before, in bytes. A block of 64 KB can stand
+/// for 256 MB, which takes milliseconds to read. The limit for heads that somebody means is far below
+/// it, and those get an answer.
+const LARGEST_READ: usize = 1024 * 1024;
+
 /// What both sides know from the start.
 const KNOWN: [(&str, &str); 61] = [
   (":authority", ""),
@@ -175,11 +180,14 @@ impl Reader {
   pub fn read(&mut self, block: &[u8], to: &mut Fields) -> Result<(), Unreadable> {
     let mut rest = Rest(block);
     let mut has_begun = false;
+    let mut left = LARGEST_READ;
     while !rest.0.is_empty() {
       let first = rest.byte()?;
       if first & 0x80 != 0 {
         let number = rest.number(first, 7)?;
         let (name, value) = self.find(number)?;
+        let size = name.len() + value.len() + EXTRA;
+        left = left.checked_sub(size).ok_or(Unreadable)?;
         to.add(name, value);
       } else if first & 0xe0 == 0x20 {
         // The client remembers less from now on, or more again.
@@ -193,6 +201,11 @@ impl Reader {
       } else {
         let is_kept = first & 0x40 != 0;
         let number = rest.number(first, if is_kept { 6 } else { 4 })?;
+        let known = match number {
+          0 => 0,
+          _ => self.find(number)?.0.len(),
+        };
+        left = left.checked_sub(known + EXTRA).ok_or(Unreadable)?;
         self.read_new(number, &mut rest, is_kept, to)?;
       }
       has_begun = true;
