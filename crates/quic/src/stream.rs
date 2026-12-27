@@ -36,6 +36,8 @@ pub struct Stream {
   waiting: [Bytes; 2],
   taken: usize,
   stopped: Option<Stopped>,
+  /// The client doesn't want the answer any more, or did something wrong.
+  pub(crate) has_left: bool,
 }
 
 impl Drop for Stream {
@@ -43,6 +45,9 @@ impl Drop for Stream {
     // The QUIC library takes a stream that is dropped for one that is complete.
     if let Some(send) = self.send.take() {
       self.shared.break_off(send);
+    }
+    if self.has_left {
+      self.shared.gave_up();
     }
   }
 }
@@ -61,6 +66,7 @@ impl Stream {
       waiting: Default::default(),
       taken: 0,
       stopped: None,
+      has_left: false,
     }
   }
 
@@ -72,6 +78,7 @@ impl Stream {
 
   /// Ends the request in both directions.
   pub(crate) fn end(&mut self, code: Code) {
+    self.has_left = true;
     if let Some(incoming) = &mut self.incoming {
       incoming.stop(code);
     }
@@ -124,7 +131,10 @@ impl Stream {
     while self.waiting.iter().any(|piece| !piece.is_empty()) {
       // It takes what it has room for off the front, and keeps nothing between two calls.
       let written = ready!(pin!(send.write_chunks(&mut self.waiting)).poll(cx));
-      written.map_err(io::Error::other)?;
+      written.map_err(|error| {
+        self.has_left = true;
+        io::Error::other(error)
+      })?;
     }
     Poll::Ready(Ok(()))
   }
@@ -162,7 +172,9 @@ impl ToClient for Stream {
       return Poll::Ready(());
     };
     let stopped = self.stopped.get_or_insert_with(|| Box::pin(send.stopped()));
-    stopped.as_mut().poll(cx).map(drop)
+    let left = stopped.as_mut().poll(cx).map(drop);
+    self.has_left |= left.is_ready();
+    left
   }
 
   fn head<'a>(

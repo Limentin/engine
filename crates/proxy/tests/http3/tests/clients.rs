@@ -345,6 +345,33 @@ async fn a_client_that_loses_interest_frees_the_backend() {
   assert_eq!(open.get("/").await.expect("an answer").status, 200);
 }
 
+/// The same trick as with HTTP/2 (CVE-2023-44487): work for the backend that nobody waits for.
+#[tokio::test]
+async fn a_client_that_only_gives_up_has_to_go() {
+  let files = Files::new("gives-up");
+  let (_gateway, address) = files.gateway("", "", "").await;
+  let open = files.client().open(address).await.expect("a connection");
+  let mut ask = PLAIN;
+  ask[3].1 = "/never";
+  let give_up = async |number: usize| {
+    for _ in 0..number {
+      let Ok((mut send, mut receive)) = open.quic.open_bi().await else {
+        return;
+      };
+      let _ = send.write_all(&head(&ask)).await;
+      let _ = send.finish();
+      sleep(Duration::from_millis(1)).await;
+      let _ = receive.stop(quinn::VarInt::from_u32(0x10c));
+    }
+  };
+  give_up(100).await;
+  assert!(open.quic.close_reason().is_none(), "a few are normal");
+  give_up(400).await;
+  let closed = timeout(SOON, open.quic.closed()).await.expect("an end");
+  // Its name is H3_EXCESSIVE_LOAD.
+  assert!(closed.to_string().contains("263"), "{closed}");
+}
+
 #[tokio::test]
 async fn open_requests_finish_when_the_gateway_stops() {
   let files = Files::new("stop");
