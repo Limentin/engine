@@ -377,8 +377,13 @@ impl Snapshot {
   }
 
   /// A folder that a route serves.
-  pub fn folder(&self, path: &PathBuf) -> Option<Arc<Folder>> {
-    self.files.folders.get(path).cloned()
+  pub fn folder(&self, path: &Path) -> Option<&Arc<Folder>> {
+    self.files.folders.get(path)
+  }
+
+  /// Closes files that nobody wants any more.
+  pub fn tidy(&self) {
+    self.files.folders.values().for_each(|folder| folder.tidy());
   }
 
   /// The content of a file that a rule answers with.

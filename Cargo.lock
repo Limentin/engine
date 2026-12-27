@@ -2165,7 +2165,9 @@ dependencies = [
  "limentin-base",
  "limentin-config",
  "limentin-request",
+ "limentin-workers",
  "mime_guess",
+ "rustix",
  "serde_json",
  "tokio",
 ]
@@ -2232,6 +2234,7 @@ dependencies = [
  "limentin-client",
  "limentin-config",
  "limentin-expression",
+ "limentin-files",
  "limentin-http",
  "limentin-limits",
  "limentin-message",

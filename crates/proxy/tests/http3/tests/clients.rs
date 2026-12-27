@@ -46,6 +46,34 @@ async fn a_request_goes_the_same_way_as_over_tcp() {
 }
 
 #[tokio::test]
+async fn files_come_whole_whatever_their_size() {
+  let files = Files::new("disk");
+  let folder = files.0.join("site");
+  fs::create_dir_all(&folder).expect("a folder");
+  // In our memory, there once somebody wants it, and never.
+  for size in [0, 5, 20_000, 200_000, 3_000_000] {
+    let content: Vec<u8> = (0..size).map(|at| number(at)[1]).collect();
+    fs::write(folder.join(size.to_string()), content).expect("a file");
+  }
+  let pool = format!("servers = [\"{}\"]", backend().await);
+  let any = "127.0.0.1:0".parse().expect("an address");
+  let config = files.config(any, &pool, "", "", "");
+  let config = config.replacen("pool = ", &format!("files = {folder:?}, pool = "), 1);
+  let gateway = Gateway::start(Config::parse(&config).expect("a config"));
+  let gateway = gateway.await.expect("a gateway");
+  let address = gateway.addresses().await[0];
+  let mut open = files.client().open(address).await.expect("a connection");
+  for size in [0, 5, 20_000, 200_000, 3_000_000, 200_000] {
+    let answer = open.get(&format!("/{size}")).await.expect("an answer");
+    let content = fs::read(folder.join(size.to_string())).expect("a file");
+    assert!(answer.body == content, "{size}: {}", answer.body.len());
+    assert_eq!(answer.headers["content-length"], size.to_string());
+  }
+  let answer = open.get("/other").await.expect("an answer");
+  assert!(answer.text().starts_with("GET /other\n"));
+}
+
+#[tokio::test]
 async fn bodies_and_trailers_get_through_in_both_directions() {
   let files = Files::new("bodies");
   let (gateway, address) = files.gateway("", "", "").await;

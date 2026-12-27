@@ -194,9 +194,14 @@ fn is_ours(change: &HeaderChange) -> bool {
   OURS.contains(name)
 }
 
+/// Which file it is has to be known before the rules run, so none of them may change the path.
 fn is_open(config: &Config, server: &VirtualServer, route: &Route) -> bool {
   let is_special = route.internal
-    || route.files.is_some()
+    || (route.files.is_some()
+      && [&server.rules, &route.rules]
+        .into_iter()
+        .flatten()
+        .any(changes_path))
     || route.buffer.request > 0
     || route.buffer.answer > 0
     || route.webtransport.is_some()
@@ -206,11 +211,33 @@ fn is_open(config: &Config, server: &VirtualServer, route: &Route) -> bool {
     || route.mcp.is_some()
     || route.dns.is_some()
     || route.admin
-    || (server.compression.is_some() && route.compression);
+    || !stays_as_it_is(server, route);
   let pool = route.pool.as_ref();
   !is_special
     && pool.is_none_or(|pool| is_plain_pool(config, pool))
     && are_known(config, &route.rules)
+}
+
+/// Our own answers when something is wrong are shorter than this.
+const SHORT: u64 = 256;
+
+/// Nothing is packed in the lane. Many files needn't be, such as images. Which ones is seen once the
+/// file is found, so nothing else may answer, and no rule may change what the answer depends on.
+fn stays_as_it_is(server: &VirtualServer, route: &Route) -> bool {
+  let Some(compression) = server.compression.as_ref().filter(|_| route.compression) else {
+    return true;
+  };
+  let about_the_body = [header::CONTENT_TYPE, header::CONTENT_ENCODING, header::VARY];
+  let rules = [&server.rules, &route.rules];
+  let mut actions = rules.into_iter().flatten().flat_map(|rule| &rule.actions);
+  let matters = |action: &Action| match action {
+    Action::Pool(_) | Action::Answer(_) => true,
+    Action::AnswerHeader(
+      HeaderChange::Set(name, _) | HeaderChange::Add(name, _) | HeaderChange::Remove(name),
+    ) => about_the_body.contains(name),
+    _ => false,
+  };
+  route.files.is_some() && compression.min_bytes >= SHORT && !actions.any(matters)
 }
 
 fn is_plain_pool(config: &Config, name: &Name) -> bool {

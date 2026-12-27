@@ -1,19 +1,25 @@
 //! The way back to a client. Rules, servers and logs are the same for every protocol, and only this is
 //! different.
 
+use std::any::Any;
 use std::io;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Version, header};
+use limentin_files::OpenFile;
 use limentin_message::ToClient;
 use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 
 use crate::answer::{Framing, Head, with_date};
+use crate::disk;
 use crate::io::{Clock, send};
 
 /// What a client may send while it waits for an answer, before we stop to look.
@@ -22,7 +28,7 @@ const EARLY: usize = 256;
 /// them to the system one by one.
 const SMALL: usize = 4 * 1024;
 
-pub trait Way: Send {
+pub trait Way: Send + Sized {
   /// The version of the protocol, as the logs have it.
   const VERSION: &'static str;
 
@@ -64,6 +70,31 @@ pub trait Way: Send {
     }
   }
 
+  /// The same for bytes that somebody else has too.
+  fn send_bytes(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    bytes: Bytes,
+    is_last: bool,
+  ) -> impl Future<Output = io::Result<()>> + Send {
+    async move { self.send(clock, limit, out, &bytes, is_last).await }
+  }
+
+  /// The same for a part of a file.
+  fn send_file(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    file: &Arc<OpenFile>,
+    part: Range<u64>,
+    is_last: bool,
+  ) -> impl Future<Output = io::Result<()>> + Send {
+    disk::copy(self, clock, limit, out, file, part, is_last)
+  }
+
   /// Ready when nobody waits for the answer any more.
   fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()>;
 
@@ -85,7 +116,7 @@ pub struct Alone<'a, S> {
 
 impl<S> Way for Alone<'_, S>
 where
-  S: AsyncRead + AsyncWrite + Send + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
   const VERSION: &'static str = "1.1";
 
@@ -130,6 +161,28 @@ where
     }
     out.used(usize::MAX);
     Ok(())
+  }
+
+  async fn send_file(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    file: &Arc<OpenFile>,
+    mut part: Range<u64>,
+    is_last: bool,
+  ) -> io::Result<()> {
+    // With TLS, the bytes have to pass through here.
+    let stream: &dyn Any = &*self.stream;
+    if let Some(socket) = stream.downcast_ref::<TcpStream>()
+      && !file.is_small()
+    {
+      disk::hand_over(socket, clock, limit, out, file, &mut part).await?;
+      if part.is_empty() {
+        return Ok(());
+      }
+    }
+    disk::copy(self, clock, limit, out, file, part, is_last).await
   }
 
   fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -222,10 +275,24 @@ impl<T: ToClient> Way for Among<T> {
       buffer.used(usize::MAX);
       return Ok(());
     }
-    let mut left = Bytes::from_owner(buffer.split_off(length));
-    while !left.is_empty() {
+    let bytes = Bytes::from_owner(buffer.split_off(length));
+    self.send_bytes(clock, limit, out, bytes, is_last).await
+  }
+
+  async fn send_bytes(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    mut bytes: Bytes,
+    is_last: bool,
+  ) -> io::Result<()> {
+    if !T::KEEPS || bytes.len() <= SMALL {
+      return self.send(clock, limit, out, &bytes, is_last).await;
+    }
+    while !bytes.is_empty() {
       let stream = &mut self.stream;
-      let sent = clock.within(limit, |cx| stream.poll_bytes(cx, &mut left, is_last));
+      let sent = clock.within(limit, |cx| stream.poll_bytes(cx, &mut bytes, is_last));
       sent.await.ok_or(io::ErrorKind::TimedOut)??;
     }
     Ok(())

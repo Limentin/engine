@@ -2,15 +2,15 @@ use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 use cap_std::fs::{Dir, Metadata};
-use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
+use http::{HeaderMap, HeaderValue, Response, StatusCode, header};
 use limentin_config::{Coding, Files as Config};
-use limentin_request::fit_to_request;
 
 use crate::body::FileBody;
-use crate::{Found, Question, listing};
+use crate::page::{OpenFile, Page};
+use crate::{Question, listing};
 
 /// The place in the folder for a path of an address. `None` if it can't be any, or may not be seen.
 fn place(path: &str, hidden: bool) -> Option<PathBuf> {
@@ -55,7 +55,7 @@ fn is_missing(error: &io::Error) -> bool {
 }
 
 /// `None` if nothing is there, or something that is no file and no folder.
-fn look(dir: &Dir, place: &Path) -> io::Result<Option<Metadata>> {
+fn about(dir: &Dir, place: &Path) -> io::Result<Option<Metadata>> {
   match dir.metadata(place) {
     Ok(about) if about.is_file() || about.is_dir() => Ok(Some(about)),
     Ok(_) => Ok(None),
@@ -64,73 +64,95 @@ fn look(dir: &Dir, place: &Path) -> io::Result<Option<Metadata>> {
   }
 }
 
-pub fn answer(config: &Config, dir: &Dir, question: &Question) -> Found {
-  let found = try_answer(config, dir, question);
+/// What is at a path.
+pub enum At {
+  File(Arc<Page>),
+  Nothing,
+  /// A folder whose index is this script.
+  Script(String),
+  /// A folder that the client asked for without its slash. The links of its page would lead to other
+  /// places.
+  Folder,
+  /// A folder without an index, whose list may be seen.
+  List(PathBuf),
+  Trouble(String),
+}
+
+pub fn look(config: &Config, dir: &Dir, path: &str) -> At {
+  let found = try_look(config, dir, path);
   let found = found.and_then(|found| match (&config.fallback, found) {
-    (Some(fallback), Found::Nothing) => {
+    (Some(fallback), At::Nothing) => {
       let Some(place) = place(fallback, true) else {
-        return Ok(Found::Nothing);
+        return Ok(At::Nothing);
       };
-      let is_file = look(dir, &place)?.is_some_and(|about| about.is_file());
+      let is_file = about(dir, &place)?.is_some_and(|about| about.is_file());
       match is_file {
-        true => send(config, dir, &place, question),
-        false => Ok(Found::Nothing),
+        true => open(config, dir, &place),
+        false => Ok(At::Nothing),
       }
     }
     (_, found) => Ok(found),
   });
   found.unwrap_or_else(|error| {
     let folder = config.folder.display();
-    Found::Trouble(format!("{folder}{}: {error}", question.path))
+    At::Trouble(format!("{folder}{path}: {error}"))
   })
 }
 
-fn try_answer(config: &Config, dir: &Dir, question: &Question) -> io::Result<Found> {
-  let Some(place) = place(&question.path, config.hidden) else {
-    return Ok(Found::Nothing);
+fn try_look(config: &Config, dir: &Dir, path: &str) -> io::Result<At> {
+  let Some(place) = place(path, config.hidden) else {
+    return Ok(At::Nothing);
   };
-  let is_folder_wanted = question.path.ends_with('/');
-  let about = look(dir, &place)?;
-  let is_file = about.as_ref().is_some_and(Metadata::is_file);
+  let is_folder_wanted = path.ends_with('/');
+  let found = about(dir, &place)?;
+  let is_file = found.as_ref().is_some_and(Metadata::is_file);
   if is_file && !is_folder_wanted {
-    return send(config, dir, &place, question);
+    return open(config, dir, &place);
   }
   if !is_folder_wanted {
     for ending in &config.endings {
       let mut longer = place.as_os_str().to_owned();
       longer.push(ending);
       let longer = PathBuf::from(longer);
-      if look(dir, &longer)?.is_some_and(|about| about.is_file()) {
-        return send(config, dir, &longer, question);
+      if about(dir, &longer)?.is_some_and(|about| about.is_file()) {
+        return open(config, dir, &longer);
       }
     }
   }
-  if is_file || about.is_none() {
-    return Ok(Found::Nothing);
+  if is_file || found.is_none() {
+    return Ok(At::Nothing);
   }
   let mut index = None;
   for name in &config.index {
     let file = place.join(name);
-    if look(dir, &file)?.is_some_and(|about| about.is_file()) {
+    if about(dir, &file)?.is_some_and(|about| about.is_file()) {
       index = Some((file, name));
       break;
     }
   }
   if index.is_none() && !config.listing {
-    return Ok(Found::Nothing);
+    return Ok(At::Nothing);
   }
-  // A rule may have taken the slash away.
-  if !is_folder_wanted && !question.shown_path.ends_with('/') {
-    // Or the links of the page would lead to other places.
-    return Ok(Found::Answer(go_to_folder(question)));
+  if !is_folder_wanted {
+    return Ok(At::Folder);
   }
   if let Some((index, name)) = index {
     if Config::is_source(name) && !config.hidden {
-      return Ok(Found::Script(name.clone()));
+      return Ok(At::Script(name.clone()));
     }
-    return send(config, dir, &index, question);
+    return open(config, dir, &index);
   }
-  let entries = listing::read(dir, &place, config.hidden)?;
+  Ok(At::List(place))
+}
+
+/// The list of a folder.
+pub fn list(
+  dir: &Dir,
+  place: &Path,
+  hidden: bool,
+  question: &Question,
+) -> io::Result<Response<FileBody>> {
+  let entries = listing::read(dir, place, hidden)?;
   let accept = question.headers.get(header::ACCEPT);
   let accept = accept.and_then(|value| value.to_str().ok());
   let is_json = accept.is_some_and(|kinds| kinds.trim().starts_with("application/json"));
@@ -145,10 +167,10 @@ fn try_answer(config: &Config, dir: &Dir, question: &Question) -> io::Result<Fou
   let headers = answer.headers_mut();
   headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
   headers.insert(header::VARY, HeaderValue::from_static("Accept"));
-  Ok(Found::Answer(answer))
+  Ok(answer)
 }
 
-fn go_to_folder(question: &Question) -> Response<FileBody> {
+pub fn go_to_folder(question: &Question) -> Response<FileBody> {
   let mut answer = Response::new(FileBody::default());
   *answer.status_mut() = StatusCode::MOVED_PERMANENTLY;
   // Two slashes at the start would name another host.
@@ -173,7 +195,7 @@ fn packed_copies(config: &Config, dir: &Dir, file: &Path) -> io::Result<Vec<(Cod
     let mut packed = file.as_os_str().to_owned();
     packed.push(end);
     let packed = PathBuf::from(packed);
-    if look(dir, &packed)?.is_some_and(|about| about.is_file()) {
+    if about(dir, &packed)?.is_some_and(|about| about.is_file()) {
       copies.push((*coding, packed));
     }
   }
@@ -198,78 +220,32 @@ fn content_type(config: &Config, file: &Path) -> Option<HeaderValue> {
   }
 }
 
-fn send(config: &Config, dir: &Dir, file: &Path, question: &Question) -> io::Result<Found> {
+fn open(config: &Config, dir: &Dir, file: &Path) -> io::Result<At> {
   if !config.hidden && Config::is_source(&file.to_string_lossy()) {
-    return Ok(Found::Nothing);
+    return Ok(At::Nothing);
   }
   let mut headers = HeaderMap::new();
   let kind = content_type(config, file);
   let kind = kind.unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
   headers.insert(header::CONTENT_TYPE, kind);
-  let mut name = file.to_owned();
   let copies = packed_copies(config, dir, file)?;
   if !copies.is_empty() {
     headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    let offered: Vec<Coding> = copies.iter().map(|(coding, _)| *coding).collect();
-    let chosen = (question.choose)(&question.headers, &offered);
-    let mut copies = copies.into_iter();
-    if let Some((coding, packed)) = copies.find(|(coding, _)| Some(*coding) == chosen) {
-      name = packed;
-      let coding = HeaderValue::from_static(coding.name());
-      headers.insert(header::CONTENT_ENCODING, coding);
-    }
   }
-  let opened = dir.open(&name)?;
-  // Of the file that is open, whatever has its name now.
-  let about = opened.metadata()?;
-  let changed = about.modified()?.into_std();
-  let since = changed.duration_since(UNIX_EPOCH).unwrap_or_default();
-  if let Ok(tag) = HeaderValue::from_str(&mark(since, about.len())) {
-    headers.insert(header::ETAG, tag);
+  let mut packed = Vec::new();
+  for (coding, copy) in copies {
+    let mut headers = headers.clone();
+    let name = HeaderValue::from_static(coding.name());
+    headers.insert(header::CONTENT_ENCODING, name);
+    packed.push((coding, Arc::new(OpenFile::open(dir, &copy, headers)?)));
   }
-  let changed = whole_second(changed);
-  if let Ok(changed) = HeaderValue::from_str(&httpdate::fmt_http_date(changed)) {
-    headers.insert(header::LAST_MODIFIED, changed);
-  }
-  let asked = &question.headers;
-  let (status, pieces) = fit_to_request(asked, &mut headers, about.len(), question.mark);
-  let body = if question.method == Method::HEAD {
-    let length = headers.get(header::CONTENT_LENGTH);
-    let length = length.and_then(|length| length.to_str().ok()?.parse().ok());
-    FileBody::unread(length.unwrap_or(0))
-  } else {
-    FileBody::of_file(opened.into_std(), pieces)?
-  };
-  let mut answer = Response::new(body);
-  *answer.status_mut() = status;
-  *answer.headers_mut() = headers;
-  Ok(Found::Answer(answer))
-}
-
-/// The same as in NGINX for files with a whole second, as they come out of archives. Then clients
-/// needn't load them again after a move. The rest of the second tells quick changes apart.
-fn mark(since: Duration, length: u64) -> String {
-  match since.subsec_nanos() {
-    0 => format!("\"{:x}-{length:x}\"", since.as_secs()),
-    rest => format!("\"{:x}.{rest:x}-{length:x}\"", since.as_secs()),
-  }
-}
-
-/// Dates before 1970 can't be written, and a file from the future was changed now.
-fn whole_second(time: SystemTime) -> SystemTime {
-  let since = time.min(SystemTime::now()).duration_since(UNIX_EPOCH);
-  UNIX_EPOCH + Duration::from_secs(since.unwrap_or_default().as_secs())
+  let plain = Arc::new(OpenFile::open(dir, file, headers)?);
+  Ok(At::File(Arc::new(Page { plain, packed })))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
-
-  #[test]
-  fn a_mark_changes_with_time_and_length() {
-    assert_eq!(mark(Duration::from_secs(255), 16), "\"ff-10\"");
-    assert_eq!(mark(Duration::new(255, 10), 16), "\"ff.a-10\"");
-  }
 
   #[test]
   fn a_path_stays_in_the_folder() {

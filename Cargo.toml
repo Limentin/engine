@@ -56,7 +56,7 @@ quinn-proto = { version = "0.11", default-features = false, features = ["__rustl
 quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
 pnet_datalink = "0.35"
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["fs", "net", "process"] }
 schemars = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }

@@ -1,8 +1,6 @@
 use std::collections::VecDeque;
-use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::os::unix::fs::FileExt;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -12,13 +10,15 @@ use http_body::{Body, Frame, SizeHint};
 use limentin_request::Piece;
 use tokio::task::{JoinHandle, spawn_blocking};
 
-/// So much of a file is read at once. The thread that opens a file also reads one up to this.
+use crate::page::{Now, OpenFile};
+
+/// So much of a file is read at once.
 const CHUNK: u64 = 256 * 1024;
 
 /// The body of an answer: parts of a file, read as the client takes them, and what stands between.
 #[derive(Debug, Default)]
 pub struct FileBody {
-  file: Option<Arc<File>>,
+  file: Option<Arc<OpenFile>>,
   pieces: VecDeque<Ready>,
   reading: Option<JoinHandle<io::Result<Bytes>>>,
   left: u64,
@@ -34,12 +34,20 @@ fn length(bytes: &Bytes) -> u64 {
   u64::try_from(bytes.len()).unwrap_or(u64::MAX)
 }
 
-fn read(file: &File, part: &Range<u64>) -> io::Result<Bytes> {
+/// Reads a part if nobody has to wait for the disk.
+fn read_now(file: &OpenFile, part: &Range<u64>) -> io::Result<Option<Bytes>> {
+  if let Some(bytes) = file.in_memory(part) {
+    return Ok(Some(bytes));
+  }
   let length = usize::try_from(part.end - part.start).map_err(io::Error::other)?;
   let mut bytes = vec![0; length];
-  // An error too if the file has become shorter. The client then sees that something is missing.
-  file.read_exact_at(&mut bytes, part.start)?;
-  Ok(bytes.into())
+  Ok(match file.read_now(part.start, &mut bytes)? {
+    Now::Read(count) => {
+      bytes.truncate(count);
+      Some(bytes.into())
+    }
+    Now::HasToWait => None,
+  })
 }
 
 impl FileBody {
@@ -62,14 +70,13 @@ impl FileBody {
     }
   }
 
-  /// It may read at once, so a thread for that has to call it.
-  pub fn of_file(file: File, pieces: Vec<Piece>) -> io::Result<Self> {
+  #[must_use]
+  pub fn of_file(file: Arc<OpenFile>, pieces: Vec<Piece>) -> Self {
     let mut body = Self::default();
     for piece in pieces {
       let ready = match piece {
         Piece::Text(text) => Ready::Bytes(text.into()),
         Piece::Part(part) if part.is_empty() => continue,
-        Piece::Part(part) if part.end - part.start <= CHUNK => Ready::Bytes(read(&file, &part)?),
         Piece::Part(part) => Ready::Part(part),
       };
       body.left += match &ready {
@@ -78,8 +85,8 @@ impl FileBody {
       };
       body.pieces.push_back(ready);
     }
-    body.file = Some(Arc::new(file));
-    Ok(body)
+    body.file = Some(file);
+    body
   }
 
   fn next(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
@@ -94,13 +101,26 @@ impl FileBody {
         Some(Ready::Bytes(bytes)) => return Poll::Ready(Some(Ok(bytes))),
         Some(Ready::Part(part)) => part,
       };
+      let Some(file) = self.file.clone() else {
+        continue;
+      };
       let end = part.end.min(part.start + CHUNK);
-      if end < part.end {
-        self.pieces.push_front(Ready::Part(end..part.end));
+      let wanted = part.start..end;
+      let read = match read_now(&file, &wanted) {
+        Ok(Some(bytes)) => {
+          let next = wanted.start + length(&bytes);
+          (next, Some(Ok(bytes)))
+        }
+        Ok(None) => (end, None),
+        Err(error) => return Poll::Ready(Some(Err(error))),
+      };
+      if read.0 < part.end {
+        self.pieces.push_front(Ready::Part(read.0..part.end));
       }
-      if let Some(file) = self.file.clone() {
-        self.reading = Some(spawn_blocking(move || read(&file, &(part.start..end))));
+      if read.1.is_some() {
+        return Poll::Ready(read.1);
       }
+      self.reading = Some(spawn_blocking(move || file.read(&wanted)));
     }
   }
 }
