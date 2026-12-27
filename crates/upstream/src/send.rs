@@ -20,9 +20,6 @@ use tokio::time::sleep;
 use crate::dial::{Dial, Purpose, To, Wire};
 use crate::member::lock;
 
-/// How long an unused connection to a backend stays open, and how many of them per server.
-const KEEP_UNUSED: Duration = Duration::from_secs(30);
-const MOST_UNUSED: usize = 64;
 const LOOK_FOR_OLD: Duration = Duration::from_secs(10);
 /// Requests at the same time on one HTTP/2 connection, before another one is opened.
 const MOST_STREAMS: usize = 100;
@@ -108,7 +105,7 @@ where
   #[must_use]
   pub fn new(dial: Dial) -> Self {
     let open = Arc::new(Mutex::new(HashMap::new()));
-    tokio::spawn(close_old_ones(Arc::downgrade(&open)));
+    tokio::spawn(close_old_ones(Arc::downgrade(&open), dial.keep.idle));
     Self { dial, open }
   }
 
@@ -216,7 +213,7 @@ where
     }
     // The last one used is the least likely to be closed by the server.
     while let Some((sender, since)) = open.unused.pop() {
-      if sender.is_ready() && since.elapsed() < KEEP_UNUSED {
+      if sender.is_ready() && since.elapsed() < self.dial.keep.idle {
         return Some(Connection::Http1(sender));
       }
     }
@@ -260,7 +257,11 @@ where
     connection: Connection<B>,
     address: Place,
   ) -> Response<Answer<B>> {
+    // All threads share these.
+    let most = self.dial.keep.connections;
+    let most = most.saturating_mul(limentin_workers::count());
     let lease = Lease {
+      most,
       connection: Some(connection),
       address,
       open: Arc::downgrade(&self.open),
@@ -346,7 +347,7 @@ pub fn shape_http2<B>(
   Ok(())
 }
 
-async fn close_old_ones<B>(open: Weak<Mutex<HashMap<Place, Open<B>>>>) {
+async fn close_old_ones<B>(open: Weak<Mutex<HashMap<Place, Open<B>>>>, idle: Duration) {
   loop {
     sleep(LOOK_FOR_OLD).await;
     let Some(open) = open.upgrade() else {
@@ -355,7 +356,7 @@ async fn close_old_ones<B>(open: Weak<Mutex<HashMap<Place, Open<B>>>>) {
     lock(&open).retain(|_, open| {
       open
         .unused
-        .retain(|(sender, since)| !sender.is_closed() && since.elapsed() < KEEP_UNUSED);
+        .retain(|(sender, since)| !sender.is_closed() && since.elapsed() < idle);
       open.shared.retain(|shared| !shared.sender.is_closed());
       !(open.unused.is_empty() && open.shared.is_empty())
     });
@@ -369,6 +370,8 @@ pub struct Answer<B> {
 }
 
 struct Lease<B> {
+  /// How many unused connections its server may have.
+  most: usize,
   connection: Option<Connection<B>>,
   address: Place,
   open: Weak<Mutex<HashMap<Place, Open<B>>>>,
@@ -391,7 +394,7 @@ impl<B> Answer<B> {
     {
       let mut open = lock(&open);
       let unused = &mut open.entry(lease.address).or_default().unused;
-      if unused.len() < MOST_UNUSED {
+      if unused.len() < lease.most {
         unused.push((sender, Instant::now()));
       }
     }

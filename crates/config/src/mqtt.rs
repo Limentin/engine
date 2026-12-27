@@ -329,7 +329,7 @@ fn check_brokers(what: &str, pool: &Pool) -> Result<()> {
   let name = &pool.name;
   let asks_for_requests = match (&pool.balance, pool.sticky.as_ref().map(|sticky| &sticky.by)) {
     (Balance::Hash(key), _) | (_, Some(StickyBy::Table { key, .. })) => *key != Key::Client,
-    (_, Some(StickyBy::OwnCookie(_))) => true,
+    (Balance::HashText(_), _) | (_, Some(StickyBy::OwnCookie(_))) => true,
     _ => false,
   };
   if asks_for_requests {

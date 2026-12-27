@@ -12,7 +12,7 @@ The servers behind the gateway. Those of one pool stand in for each other.
   - **`connections`** (whole number): The most requests at the same time.
   - **`state`** (one of `enabled`, `drain`, `offline`): With `drain`, only clients that belong to it still come. With `offline`, nobody does. Without it: `"enabled"`.
 - **`balance`** (one of `round-robin`, `least-connections`, `least-time`, `random`, `hash`): Who gets the next request. Without it: `"round-robin"`.
-- **`hash`** (text): With `balance = "hash"`: what leads to a server. `client`, `path`, `header:<name>` or `cookie:<name>`.
+- **`hash`** (text): With `balance = "hash"`: what leads to a server. `client`, `path`, `header:<name>`, `cookie:<name>`, or a text with values such as `${host}${path}`.
 - **`sticky`** (table): Keeps each client on its server.
   - **`by`** (required, text): What tells clients apart: `own-cookie`, `client`, `path`, `header:<name>` or `cookie:<name>`.
   - **`cookie`** (text): The name of the cookie of the gateway, with `own-cookie`.
@@ -72,6 +72,10 @@ The servers behind the gateway. Those of one pool stand in for each other.
   - **`alpn`** (list of text): The protocols to offer in the handshake, for a pool of streams.
   - **`start_tls`** (one of `postgres`): How servers want to be asked for TLS, when they don't begin with it.
 - **`resolve_seconds`** (whole number): How often the names of servers are looked up again. Without it: `10`.
+- **`connect_timeout_seconds`** (whole number): How long connecting to a server may take. Without it, it is the one of `limits`.
+- **`keep`** (table): Connections to the servers that stay open for the next requests.
+  - **`connections`** (whole number): The most of them to each server, for each thread of the gateway. With 0, each request gets a new connection. Without it: `256`.
+  - **`idle_seconds`** (whole number): How long they stay open. It has to be shorter than the time after which the servers close them. Without it: `30`.
 - **`source`** (text or list of text): The addresses of this computer that servers see, or `client` for the one of the client.
 - **`agent`** (table): A program on each server that says how much work it can take.
   - **`port`** (required, whole number): Its port.

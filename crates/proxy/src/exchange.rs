@@ -10,7 +10,7 @@ use limentin_base::{Name, Place};
 use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
 use limentin_quic::CallError;
-use limentin_upstream::{Ask, Pool, Purpose, Scores, Server, Taken, shape_http2};
+use limentin_upstream::{Ask, Pool, Purpose, Scores, Server, Taken, noted_hash_key, shape_http2};
 use tokio::time::{sleep, timeout};
 
 use crate::backend::{Backend, NoReply, Quic};
@@ -181,6 +181,7 @@ impl<'a> Exchange<'a> {
       tried,
       only: self.way.only,
       key: None,
+      hash: noted_hash_key(&self.parts.extensions),
       scores: self.choice.scores,
     };
     self.pool.take(&ask).await.ok()

@@ -200,10 +200,11 @@ async fn connect(
     .send_proxy_protocol()
     .map(|version| write_header(version, client, local))
     .unwrap_or_default();
+  let hash = talk.hash_key(pool, rooms);
   let start = Instant::now();
   let mut tried: Vec<Place> = Vec::new();
   loop {
-    let taken = talk.take(pool, &tried).await?;
+    let taken = talk.take(pool, &tried, hash.as_deref()).await?;
     let server = taken.server();
     tried.push(server.address);
     let to = To {

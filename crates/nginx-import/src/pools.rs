@@ -53,7 +53,7 @@ impl<'a> Import<'a> {
     }
     let upstream = self.upstreams.get(wanted.target.as_str()).copied();
     let mut entries = match upstream {
-      Some(upstream) => self.upstream(upstream, &wanted),
+      Some(upstream) => self.upstream(upstream, &wanted, scope),
       None => {
         let port = if wanted.tls { 443 } else { 80 };
         vec![entry("servers", vec![address(&wanted.target, port)])]
@@ -74,7 +74,7 @@ impl<'a> Import<'a> {
       entries.push(entry("tls", table(tls)));
     }
     entries.extend(wanted.more);
-    self.connect_timeout(wanted.talk.prefix(), scope);
+    entries.extend(self.connect_timeout(wanted.talk.prefix(), scope));
     let key = format!("pool {entries:?}");
     if let Some(name) = self.made.get(&key) {
       return Ok(name.clone());
@@ -110,7 +110,7 @@ impl<'a> Import<'a> {
     Ok(name)
   }
 
-  fn upstream(&mut self, upstream: &Directive, wanted: &Wanted) -> Entries {
+  fn upstream(&mut self, upstream: &Directive, wanted: &Wanted, scope: &Scope<'a>) -> Entries {
     self.notes.done(upstream);
     let mut servers = Vec::new();
     let (mut entries, mut failures, mut pauses) = (Entries::new(), Vec::new(), Vec::new());
@@ -181,15 +181,27 @@ impl<'a> Import<'a> {
         "hash" => match hash_key(one.word(0)) {
           Some(key) => {
             entries.extend([entry("balance", "hash"), entry("hash", key.as_str())]);
-            match one.word(0) {
-              "$request_uri" => self.notes.different(one, "the query doesn't count here"),
-              _ => self.notes.done(one),
-            }
+            self.notes.done(one);
           }
-          None => self.notes.missing(
-            one,
-            "a server can be chosen by the client, the path, one header or one cookie",
-          ),
+          None if variables(one.word(0)).is_empty() => {
+            let why = "a hash without a variable always leads to the same server";
+            self.notes.missing(one, why);
+          }
+          None => match self.template(one.word(0), scope) {
+            Ok(text) => {
+              entries.extend([entry("balance", "hash"), entry("hash", text)]);
+              self.notes.done(one);
+            }
+            Err(why) => self.notes.missing(one, &why),
+          },
+        },
+        "keepalive_timeout" if wanted.talk != Talk::FastCgi => match time(one.word(0)) {
+          Ok(idle) if !idle.is_zero() => {
+            let keep = vec![entry("idle_seconds", seconds(idle))];
+            entries.push(entry("keep", table(keep)));
+            self.notes.done(one);
+          }
+          _ => {}
         },
         "sticky" => self.sticky(one, &mut entries),
         "queue" => {
@@ -350,25 +362,17 @@ impl<'a> Import<'a> {
     Ok(tls)
   }
 
-  /// There is one for all pools: the longest.
-  fn connect_timeout(&mut self, prefix: &str, scope: &Scope<'a>) {
-    let Some(one) = scope.last(&format!("{prefix}_connect_timeout")) else {
-      return;
-    };
+  fn connect_timeout(&mut self, prefix: &str, scope: &Scope<'a>) -> Option<(String, Value)> {
+    let one = scope.last(&format!("{prefix}_connect_timeout"))?;
     match time(one.word(0)) {
       Ok(time) => {
-        let new = seconds(time);
-        let limit = self.limits.entry("connect_timeout_seconds").or_insert(new);
-        if *limit != new {
-          self.notes.different(
-            one,
-            "all pools have the same limit here, which is the longest",
-          );
-        }
-        *limit = new.max(*limit);
         self.notes.done(one);
+        Some(entry("connect_timeout_seconds", seconds(time)))
       }
-      Err(why) => self.notes.missing(one, &why),
+      Err(why) => {
+        self.notes.missing(one, &why);
+        None
+      }
     }
   }
 }
@@ -410,7 +414,7 @@ fn hash_key(text: &str) -> Option<String> {
   }
   match name.as_str() {
     "remote_addr" | "binary_remote_addr" => Some("client".to_owned()),
-    "uri" | "request_uri" | "document_uri" => Some("path".to_owned()),
+    "uri" | "document_uri" => Some("path".to_owned()),
     _ => {
       let header = name.strip_prefix("http_");
       let header = header.map(|name| format!("header:{}", name.replace('_', "-")));
@@ -473,6 +477,16 @@ mod tests {
     )
     .has("connect_timeout_seconds = 3")
     .has_not("10.0.0.9")
+    .is_all();
+  }
+
+  #[test]
+  fn a_hash_can_be_made_of_several_variables() {
+    http(
+      "upstream a { hash $scheme$host$request_uri consistent; server 10.0.0.1; keepalive_timeout 50s; }
+       server { location / { proxy_pass http://a; } }",
+    )
+    .has("hash = \"${scheme}${host}${sent_target}\"\nkeep = { idle_seconds = 50 }")
     .is_all();
   }
 

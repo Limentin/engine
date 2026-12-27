@@ -226,6 +226,40 @@ pub fn check_interfaces(all: &[(SocketAddr, Option<&String>)]) -> Result<()> {
   Ok(())
 }
 
+/// Whether all that the texts for `hash` name is known when a server is chosen.
+pub fn check_hash_texts(pools: &[Pool], streams: &[Stream], known: &Names) -> Result<()> {
+  for pool in pools {
+    let Balance::HashText(text) = &pool.balance else {
+      continue;
+    };
+    let place = format!("pool {}: hash", pool.name);
+    known.fields(&place, text.fields())?;
+    if known.moment(text.fields()) != Moment::Request {
+      return wrong(format!("{place} must be known when the request comes"));
+    }
+    for stream in streams.iter().filter(|stream| uses(stream, &pool.name)) {
+      let what = format!("stream {}: pool {}", stream.name, pool.name);
+      let lacks = |what: &'static str, name: &Name| known.only_http.contains(&(what, name.clone()));
+      let is_missing = |field: &&Field| match field {
+        Field::Table(name) => lacks("table", name),
+        Field::Split(name) => lacks("split", name),
+        Field::Counter(name) => lacks("counter", name),
+        field => !field.is_for_streams(),
+      };
+      if let Some(field) = text.fields().find(is_missing) {
+        return wrong(format!("{what}: hash: a stream has no {}", field.name()));
+      }
+    }
+  }
+  Ok(())
+}
+
+fn uses(stream: &Stream, pool: &Name) -> bool {
+  let mut chosen = stream.rules.iter().flat_map(|rule| &rule.actions);
+  stream.pool.as_ref() == Some(pool)
+    || chosen.any(|action| matches!(action, Action::Pool(name) if name == pool))
+}
+
 /// Whether each pool can do what those who use it need.
 pub fn check_pools(
   streams: &[Stream],
@@ -269,8 +303,23 @@ pub fn check_pools(
     }
   }
   match traces.and_then(|traces| find(&traces.pool)) {
-    Some(pool) => check_http_pool("traces", pool),
+    Some(pool) => {
+      check_no_hash_text("traces", pool)?;
+      check_http_pool("traces", pool)
+    }
     None => Ok(()),
+  }
+}
+
+/// For those who ask a pool about something else than the request of a client.
+pub fn check_no_hash_text(user: &str, pool: &Pool) -> Result<()> {
+  match &pool.balance {
+    Balance::HashText(_) => wrong(format!(
+      "pool {}: hash with values such as ${{host}} is about requests of clients, and {user} sends \
+       its own",
+      pool.name
+    )),
+    _ => Ok(()),
   }
 }
 
@@ -293,7 +342,13 @@ fn check_stream_pool(stream: &Stream, pool: &Pool) -> Result<()> {
   match (&pool.balance, pool.sticky.as_ref().map(|sticky| &sticky.by)) {
     (Balance::Hash(key), _) | (_, Some(StickyBy::Table { key, .. })) if *key != Key::Client => {
       return wrong(format!(
-        "{what} looks at requests, for streams it can only go by client"
+        "{what} looks at requests, for streams it can only go by client, or by a text with values that a \
+         stream has"
+      ));
+    }
+    (Balance::HashText(_), _) if stream.dns => {
+      return wrong(format!(
+        "{what}: for questions of DNS, hash can only be client"
       ));
     }
     (_, Some(StickyBy::OwnCookie(_))) => {
@@ -508,6 +563,11 @@ mod tests {
         "source = [\"127.0.0.2\", \"127.0.0.3\"]",
         "balance = \"hash\"\nhash = \"path\"",
         "only go by client",
+      ),
+      (
+        "source = [\"127.0.0.2\", \"127.0.0.3\"]",
+        "balance = \"hash\"\nhash = \"${client}${path}\"",
+        "a stream has no path",
       ),
       (
         "servers = [\"127.0.0.1:3\"]",

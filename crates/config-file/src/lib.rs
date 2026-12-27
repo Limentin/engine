@@ -789,8 +789,8 @@ pub struct Pool {
   #[serde(default = "round_robin")]
   #[schemars(extend("enum" = ["round-robin", "least-connections", "least-time", "random", "hash"]))]
   pub balance: String,
-  /// With `balance = "hash"`: what leads to a server. `client`, `path`, `header:<name>` or
-  /// `cookie:<name>`.
+  /// With `balance = "hash"`: what leads to a server. `client`, `path`, `header:<name>`,
+  /// `cookie:<name>`, or a text with values such as `${host}${path}`.
   pub hash: Option<String>,
   /// Keeps each client on its server.
   pub sticky: Option<Sticky>,
@@ -827,6 +827,10 @@ pub struct Pool {
   /// How often the names of servers are looked up again.
   #[serde(default = "ten")]
   pub resolve_seconds: u32,
+  /// How long connecting to a server may take. Without it, it is the one of `limits`.
+  pub connect_timeout_seconds: Option<u32>,
+  /// Connections to the servers that stay open for the next requests.
+  pub keep: Option<Keep>,
   /// The addresses of this computer that servers see, or `client` for the one of the client.
   pub source: Option<OneOrMany>,
   /// A program on each server that says how much work it can take.
@@ -835,6 +839,27 @@ pub struct Pool {
   pub picker: Option<ai::Picker>,
   /// The servers run scripts and speak FastCGI, such as the one of PHP.
   pub fastcgi: Option<FastCgi>,
+}
+
+/// Connections of HTTP/1 that nobody uses at the moment. HTTP/2 and HTTP/3 need only a few, which
+/// stay open.
+#[derive(Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Keep {
+  /// The most of them to each server, for each thread of the gateway. With 0, each request gets a
+  /// new connection.
+  pub connections: u32,
+  /// How long they stay open. It has to be shorter than the time after which the servers close them.
+  pub idle_seconds: u32,
+}
+
+impl Default for Keep {
+  fn default() -> Self {
+    Self {
+      connections: 256,
+      idle_seconds: 30,
+    }
+  }
 }
 
 /// Servers that run scripts.
@@ -1109,6 +1134,8 @@ pub struct Queue {
 #[derive(Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
+  /// How many threads work on connections. Without it, one for each processor.
+  pub threads: Option<u32>,
   /// The most open connections of clients on each address.
   pub connections: u32,
   /// The most sessions of UDP streams, all together.
@@ -1133,6 +1160,7 @@ pub struct Limits {
 impl Default for Limits {
   fn default() -> Self {
     Self {
+      threads: None,
       connections: 10_000,
       udp_sessions: 10_000,
       header_timeout_seconds: 30,

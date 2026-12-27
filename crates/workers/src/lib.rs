@@ -36,6 +36,7 @@ impl Drop for Load {
   }
 }
 
+static COUNT: OnceLock<usize> = OnceLock::new();
 static WORKERS: OnceLock<Vec<Worker>> = OnceLock::new();
 
 thread_local! {
@@ -51,7 +52,17 @@ fn all() -> &'static [Worker] {
 /// How many there should be.
 #[must_use]
 pub fn count() -> usize {
+  *COUNT.get_or_init(processors)
+}
+
+fn processors() -> usize {
   thread::available_parallelism().map_or(1, usize::from)
+}
+
+/// Says how many there should be, or one for each processor. It only counts before anybody has
+/// asked: afterwards there is memory for each thread, and the number stays as it is.
+pub fn decide(count: Option<usize>) {
+  COUNT.get_or_init(|| count.unwrap_or_else(processors).max(1));
 }
 
 fn start(number: usize) -> Option<Worker> {

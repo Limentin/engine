@@ -129,7 +129,7 @@ allowed_external_dependencies = [
 name = "limentin-upstream"
 path = "crates/upstream"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-tls", "limentin-workers"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-tls", "limentin-workers"]
 allowed_external_dependencies = [
   "bytes",
   "fastrand",

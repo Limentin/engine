@@ -4,6 +4,7 @@
 
 Limits for the whole gateway.
 
+- **`threads`** (whole number): How many threads work on connections. Without it, one for each processor.
 - **`connections`** (whole number): The most open connections of clients on each address. Without it: `10000`.
 - **`udp_sessions`** (whole number): The most sessions of UDP streams, all together. Without it: `10000`.
 - **`header_timeout_seconds`** (whole number): How long a client may take for the header of a request. Without it: `30`.

@@ -273,6 +273,7 @@ async fn meet(
       tried: &tried,
       only: None,
       key: key.as_deref(),
+      hash: None,
       scores: None,
     };
     let taken = pool.take(&ask).await.map_err(|why| {

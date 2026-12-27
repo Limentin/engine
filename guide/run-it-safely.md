@@ -32,6 +32,8 @@ The copy has the keys of your certificates in it, so keep it like a password.
 
 Memory is mostly open connections, and caches, as large as you allow. A client that has asked and now waits takes about 32 KB, or 48 KB with TLS, so 10,000 of them need half a gigabyte. For the rest, try it with your own requests. `limentin status` and the numbers show what happens, and `limits.connections` keeps it from taking more than there is.
 
+The gateway has one thread for each processor, or as many as a container may use. When other programs on the same computer need processors too, `limits.threads` makes them fewer. It counts from the next start on.
+
 Each connection needs open files. The service allows a million of them. Without the service, look at `ulimit -n`.
 
 ## When you find a hole

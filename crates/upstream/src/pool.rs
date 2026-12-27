@@ -56,6 +56,8 @@ pub struct Ask<'a> {
   pub only: Option<Place>,
   /// What always leads to the same server, whatever the balancing of the pool is.
   pub key: Option<&'a str>,
+  /// What [`Pool::hash_key`] says about it.
+  pub hash: Option<&'a str>,
   /// Instead of the balancing of the pool, for those who know more about the servers.
   pub scores: Option<&'a Scores<'a>>,
 }
@@ -164,6 +166,14 @@ impl Shared {
   }
 }
 
+/// Requests without the key would all end up on one server, so they go to the better of two.
+fn by_hash(candidates: &[Candidate], key: Option<&str>) -> Option<usize> {
+  match key {
+    Some(key) => balance::hash(candidates, key.as_bytes()),
+    None => balance::random_two(candidates, |most| fastrand::u64(..most)),
+  }
+}
+
 impl Pool {
   pub(crate) fn new(
     config: config::Pool,
@@ -217,6 +227,10 @@ impl Pool {
   #[must_use]
   pub fn retry(&self) -> &config::Retry {
     &self.config.retry
+  }
+
+  pub(crate) fn balance(&self) -> &Balance {
+    &self.config.balance
   }
 
   #[must_use]
@@ -494,11 +508,11 @@ impl Pool {
       Balance::LeastConnections => balance::least(&candidates, turn, balance::connections),
       Balance::LeastTime => balance::least(&candidates, turn, balance::time),
       Balance::Random => balance::random_two(&candidates, |most| fastrand::u64(..most)),
-      Balance::Hash(by) => match sticky::key(by, ask.client, ask.path, ask.headers) {
-        Some(key) => balance::hash(&candidates, key.as_bytes()),
-        // Requests without the key would all end up on one server.
-        None => balance::random_two(&candidates, |most| fastrand::u64(..most)),
-      },
+      Balance::Hash(by) => {
+        let key = sticky::key(by, ask.client, ask.path, ask.headers);
+        by_hash(&candidates, key.as_deref())
+      }
+      Balance::HashText(_) => by_hash(&candidates, ask.hash),
     }
   }
 
@@ -856,6 +870,7 @@ mod tests {
       tried,
       only: None,
       key: None,
+      hash: None,
       scores: None,
     };
     pool(pools).take(&ask).await
@@ -1017,6 +1032,7 @@ mod tests {
         tried: &[],
         only: Some(Place::Ip(only.parse().expect("an address"))),
         key: None,
+        hash: None,
         scores: None,
       };
       pool(all).take(&ask).await

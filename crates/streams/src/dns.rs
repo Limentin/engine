@@ -423,7 +423,7 @@ async fn ask_servers(here: Here, between: Between, pool: Name, asked: Asked, ask
   let mut talk = Talk::new(None, stream, between);
   let (start, mut tried) = (Instant::now(), Vec::new());
   let mut last = None;
-  while let Some(taken) = talk.take(servers, &tried).await {
+  while let Some(taken) = talk.take(servers, &tried, None).await {
     let to = To {
       address: taken.server().address,
       host: taken.server().host,

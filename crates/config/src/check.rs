@@ -26,7 +26,7 @@ use crate::check_quic::{
 };
 use crate::check_rule::{Names, check_counter, check_split, check_table};
 use crate::check_stream::{
-  check_interfaces, check_neighbours, check_pools, check_start, check_stream,
+  check_hash_texts, check_interfaces, check_neighbours, check_pools, check_start, check_stream,
 };
 use crate::check_webrtc::check_webrtc;
 use crate::cluster::check_cluster;
@@ -42,16 +42,18 @@ use crate::route::{check_fits, check_jumps, check_route_name};
 use crate::{
   Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
   Coding, Compression, Config, Counter, Credentials, Failing, Filter, Fits, HostPattern, Http3,
-  Key, Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
-  PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerName, ServerState,
-  SignIn, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, Transparent,
-  UdpListener, Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
+  Keep, Key, Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3,
+  PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerName,
+  ServerState, SignIn, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens,
+  Transparent, UdpListener, Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
 const MOST_SERVERS: usize = 1000;
 const MOST_ATTEMPTS: u32 = 100;
 const LARGEST_WEIGHT: u32 = 1000;
+const MOST_THREADS: u32 = 1024;
+const MOST_KEPT: u32 = 10_000;
 /// Connections that wait for the gateway to take them.
 const BACKLOG: u32 = 1024;
 /// Each address needs a socket of its own.
@@ -72,10 +74,11 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     );
   }
 
+  let limits = check_limits(&file.limits)?;
   let mut pool_names = HashSet::new();
   let mut pools = Vec::new();
   for pool in file.pools {
-    let pool = check_pool(pool)?;
+    let pool = check_pool(pool, limits.connect_timeout)?;
     if !pool_names.insert(pool.name.clone()) {
       return wrong(format!("two pools are named {}", pool.name));
     }
@@ -239,6 +242,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   check_pickers(&pools)?;
   check_uses(&pools, &virtual_servers, &streams)?;
   check_params(&pools, &known)?;
+  check_hash_texts(&pools, &streams, &known)?;
   for server in &virtual_servers {
     for route in &server.routes {
       let ways = [
@@ -395,7 +399,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     virtual_servers,
     pools,
     trusted_proxies,
-    limits: check_limits(&file.limits)?,
+    limits,
     tables,
     splits,
     counters,
@@ -1028,7 +1032,7 @@ pub fn check_source(what: &str, source: Option<file::OneOrMany>) -> Result<Sourc
   }
 }
 
-fn check_pool(pool: file::Pool) -> Result<Pool> {
+fn check_pool(pool: file::Pool, connect_timeout: Duration) -> Result<Pool> {
   let name = check_name("pool", &pool.name)?;
   let what = format!("pool {name}");
   if pool.servers.is_empty() {
@@ -1100,6 +1104,21 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       "{what}: a health check with grpc needs http2 = true"
     ));
   }
+  let keep = match &pool.keep {
+    None => Keep::default(),
+    Some(_) if pool.fastcgi.is_some() => {
+      return wrong(format!(
+        "{what}: with fastcgi, connections stay open with its own keep"
+      ));
+    }
+    Some(keep) if keep.connections > MOST_KEPT => {
+      return wrong(format!("{what}: keep connections is at most {MOST_KEPT}"));
+    }
+    Some(keep) => Keep {
+      connections: keep.connections as usize,
+      idle: seconds(&format!("{what}: keep idle_seconds"), keep.idle_seconds)?,
+    },
+  };
   let pool = Pool {
     fastcgi: pool
       .fastcgi
@@ -1184,6 +1203,11 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       }
     },
     resolve_every: seconds(&format!("{what}: resolve_seconds"), pool.resolve_seconds)?,
+    connect_timeout: match pool.connect_timeout_seconds {
+      None => connect_timeout,
+      Some(value) => seconds(&format!("{what}: connect_timeout_seconds"), value)?,
+    },
+    keep,
     name,
   };
   check_kind(&what, &pool)?;
@@ -1272,11 +1296,25 @@ fn check_server(what: &str, server: file::TextOr<file::Server>) -> Result<Server
 
 fn check_balance(what: &str, balance: &str, hash: Option<&str>) -> Result<Balance> {
   let balance = match (balance, hash) {
-    ("hash", Some(key)) => Balance::Hash(check_key(what, key)?),
+    ("hash", Some(text)) if text.contains('$') => {
+      let text = Template::parse(text).or_else(|error| wrong(format!("{what}: hash: {error}")))?;
+      if text.uses_found() || text.fields().next().is_none() {
+        return wrong(format!(
+          "{what}: hash needs a value of the request in it, such as ${{host}}"
+        ));
+      }
+      Balance::HashText(text)
+    }
+    ("hash", Some(key)) => Balance::Hash(check_key(what, key).or_else(|_| {
+      wrong(format!(
+        "{what}: {key:?} is no hash, write client, path, header:name, cookie:name or a text with \
+         values such as ${{host}}${{path}}"
+      ))
+    })?),
     ("hash", None) => {
       return wrong(format!(
-        "{what}: balance = \"hash\" needs hash = \"client\", \"path\", \"header:name\" or \
-         \"cookie:name\""
+        "{what}: balance = \"hash\" needs hash = \"client\", \"path\", \"header:name\", \
+         \"cookie:name\" or a text with values such as \"${{host}}${{path}}\""
       ));
     }
     (_, Some(_)) => return wrong(format!("{what}: hash needs balance = \"hash\"")),
@@ -1619,6 +1657,11 @@ pub fn check_path(server: &Name, text: &str) -> Result<String> {
 fn check_limits(limits: &file::Limits) -> Result<Limits> {
   let seconds = |name: &str, value: u32| seconds(&format!("limits: {name}"), value);
   Ok(Limits {
+    threads: match limits.threads {
+      None => None,
+      Some(threads @ 1..=MOST_THREADS) => Some(threads as usize),
+      Some(_) => return wrong(format!("limits: threads is from 1 to {MOST_THREADS}")),
+    },
     connections: count("limits: connections", limits.connections)?,
     udp_sessions: count("limits: udp_sessions", limits.udp_sessions)?,
     buffer_folder: limits.buffer_folder.clone().into(),
@@ -1798,6 +1841,73 @@ mod tests {
   }
 
   #[test]
+  fn a_pool_says_how_it_connects_or_does_it_as_all_others() {
+    let servers = "servers = [\"127.0.0.1:9000\", \"app.internal:9000\"]";
+    let own = "connect_timeout_seconds = 2\nkeep = { connections = 0, idle_seconds = 5 }\n";
+    let with = GOOD.replace(servers, &format!("{own}{servers}"));
+    let limits = "[limits]\nconnect_timeout_seconds = 9\nthreads = 3\n";
+    let pool = |text: &str| Config::parse(text).expect("a good config").pools.remove(0);
+    let (plain, set) = (
+      pool(&format!("{GOOD}\n{limits}")),
+      pool(&format!("{with}\n{limits}")),
+    );
+    assert_eq!(plain.connect_timeout.as_secs(), 9);
+    assert_eq!(
+      (plain.keep.connections, plain.keep.idle.as_secs()),
+      (256, 30)
+    );
+    assert_eq!(set.connect_timeout.as_secs(), 2);
+    assert_eq!((set.keep.connections, set.keep.idle.as_secs()), (0, 5));
+    let threads = |text: &str| Config::parse(text).expect("a good config").limits.threads;
+    assert_eq!(threads(GOOD), None);
+    assert_eq!(threads(&format!("{GOOD}\n{limits}")), Some(3));
+    let some = "name = \"app\"\n";
+    for (more, words) in [
+      ("connect_timeout_seconds = 0", "must be above 0"),
+      ("keep = { connections = 10001 }", "at most 10000"),
+      ("keep = { idle_seconds = 0 }", "must be above 0"),
+      (
+        "fastcgi = { folder = \"/srv\" }\nkeep = {}",
+        "with its own keep",
+      ),
+    ] {
+      refused(some, &format!("{some}{more}\n"), words);
+    }
+    for threads in [0, 1025] {
+      let text = format!("{GOOD}\n[limits]\nthreads = {threads}");
+      let error = Config::parse(&text).expect_err("a refusal").to_string();
+      assert_eq!(error, "limits: threads is from 1 to 1024");
+    }
+  }
+
+  #[test]
+  fn a_hash_can_be_made_of_what_a_request_says() {
+    let some = "name = \"app\"\n";
+    let with = |hash: &str| format!("{some}balance = \"hash\"\nhash = \"{hash}\"\n");
+    let config = Config::parse(&GOOD.replace(some, &with("${host}${query.id}")));
+    let config = config.expect("a good config");
+    let text = Template::parse("${host}${query.id}").expect("a text");
+    assert_eq!(config.pools[0].balance, Balance::HashText(text));
+    for (hash, words) in [
+      ("$host", "after $ comes a value"),
+      ("${nothing}", "there is no"),
+      ("${1}", "needs a value of the request"),
+      ("$$", "needs a value of the request"),
+      ("${status}", "must be known when the request comes"),
+      ("${json.id}", "must be known when the request comes"),
+      ("${table.none}", "there is no table named none"),
+      ("host", "is no hash"),
+    ] {
+      refused(some, &with(hash), words);
+    }
+    let traces = "[traces]\npool = \"app\"\n\n[[virtual_servers]]";
+    let text = GOOD.replace(some, &with("${host}"));
+    let text = text.replacen("[[virtual_servers]]", traces, 1);
+    let error = Config::parse(&text).expect_err("a refusal").to_string();
+    assert!(error.contains("traces sends its own"), "{error}");
+  }
+
+  #[test]
   fn refuses_options_that_make_no_sense() {
     for (from, to, words) in [
       ("[\"10.0.0.0/8\"]", "[]", "needs trusted_proxies"),
@@ -1812,7 +1922,7 @@ mod tests {
         "address = \"127.0.0.1:81\"",
         "nothing listens there",
       ),
-      ("header:X-User", "header:", "is not a key"),
+      ("header:X-User", "header:", "is no hash"),
       ("hash = \"header:X-User\"", "", "needs hash ="),
       ("balance = \"hash\"", "", "hash needs balance"),
       (

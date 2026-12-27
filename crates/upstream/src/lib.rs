@@ -6,6 +6,7 @@ mod balance;
 mod check;
 mod dial;
 mod dns;
+mod hash;
 mod member;
 mod pool;
 mod pools;
@@ -17,6 +18,7 @@ mod vitals;
 mod wires;
 
 pub use dial::{AskOtherwise, Asked, Asking, Dial, NoAnswer, OtherWay, Purpose, Stream, To, Wire};
+pub use hash::noted_hash_key;
 pub use pool::{
   Ask, LastTrouble, NoServer, Pool, PoolStatus, Scores, ServerStatus, Taken, TlsStatus,
 };

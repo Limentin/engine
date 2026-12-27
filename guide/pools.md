@@ -20,9 +20,23 @@ health = { path = "/health", interval_seconds = 2 }
 | `least-connections` | The one with the least to do |
 | `least-time` | The one that answers fastest |
 | `random` | The better of two that were picked at random |
-| `hash` | Always the same one for the same `hash`, such as `"client"` |
+| `hash` | Always the same one for the same `hash`, such as `"client"` or `"${host}${path}"` |
 
 An address can also be a name, which is looked up again now and then, or a socket such as `"unix:/run/app.sock"`.
+
+## The same server for the same thing
+
+```toml
+[[pools]]
+name = "app"
+balance = "hash"
+hash = "${host}${query.id}"
+servers = ["10.0.0.1:8080", "10.0.0.2:8080", "10.0.0.3:8080"]
+```
+
+This suits servers that keep something in memory. `hash` is `client`, `path`, `header:<name>`, `cookie:<name>`, or a text with any [values](values.md) that are known when a request comes. Values of a body in JSON and of the answer aren't.
+
+When a server is added or goes, only its part of the requests moves. Requests for which the text is empty go to the less busy one of two servers.
 
 ## Which servers work
 
@@ -75,6 +89,20 @@ failing = { percent = 50, seconds = 10, requests = 20 }
 ```
 
 `connections` is the most that a server gets at the same time. Others wait in the `queue`. With `adaptive = { min = 2, max = 500 }` instead, the gateway finds out by itself how much is good. `failing` stops asking a pool that only gives errors, and lets a few requests through to see when it is over.
+
+## Connections to the servers
+
+Connections stay open for the next requests, so that few of them have to wait for a new one.
+
+```toml
+[[pools]]
+name = "app"
+servers = ["10.0.0.1:8080"]
+connect_timeout_seconds = 2
+keep = { connections = 32, idle_seconds = 50 }
+```
+
+`connections` is how many unused ones stay open to each server, for each thread of the gateway. `idle_seconds` is how long. Choose less than the time after which your servers close them, or a request may arrive just when that happens. With `connections = 0`, every request gets a new one.
 
 ## TLS to the servers
 

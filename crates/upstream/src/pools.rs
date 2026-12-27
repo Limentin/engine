@@ -51,7 +51,8 @@ impl Pools {
         tls: tls.backend(&pool.name).cloned(),
         http2: pool.http2,
         source: pool.source.clone(),
-        timeout: config.limits.connect_timeout,
+        timeout: pool.connect_timeout,
+        keep: pool.keep,
         other: other(&pool.name),
       };
       let config = pool;

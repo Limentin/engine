@@ -405,6 +405,7 @@ mod tests {
       tls: None,
       http2: false,
       timeout: Duration::from_secs(1),
+      keep: limentin_config::Keep::default(),
       source: Source::System,
     };
     check(

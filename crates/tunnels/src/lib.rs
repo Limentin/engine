@@ -118,6 +118,7 @@ impl ForwardProxies {
         tls: None,
         http2: false,
         timeout: config.limits.connect_timeout,
+        keep: limentin_config::Keep::default(),
         source: one.source.clone(),
         other: None,
       };
