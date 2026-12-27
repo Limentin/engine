@@ -53,7 +53,8 @@ pub struct Ports {
   process: u8,
   /// The next process reads from all sockets now.
   given_away: AtomicBool,
-  open: RwLock<HashMap<u16, Weak<SharedSocket>>>,
+  /// By the port and the number of the socket.
+  open: RwLock<HashMap<(u16, u8), Weak<SharedSocket>>>,
   elsewhere: OnceLock<Arc<dyn Elsewhere>>,
 }
 
@@ -82,7 +83,7 @@ impl Ports {
 
   /// The next process got a datagram for one of our connections.
   pub fn came_back(&self, moved: Moved<'_>) {
-    if let Some(socket) = self.get(moved.port) {
+    if let Some(socket) = self.find(moved) {
       socket.visitors.wait(moved);
     }
   }
@@ -99,32 +100,56 @@ impl Ports {
     let _ = self.elsewhere.set(elsewhere);
   }
 
-  pub(crate) fn add(&self, port: u16, socket: &Arc<SharedSocket>) {
+  pub(crate) fn add(&self, port: u16, number: u8, socket: &Arc<SharedSocket>) {
     let mut open = self.open.write().unwrap_or_else(PoisonError::into_inner);
-    open.insert(port, Arc::downgrade(socket));
+    open.insert((port, number), Arc::downgrade(socket));
   }
 
-  /// Every gateway has the same ports, unless the config gives each its own. Then it only works
-  /// with a single one.
-  fn get(&self, port: u16) -> Option<Arc<SharedSocket>> {
+  /// The sockets with this port and their numbers. Every gateway has the same ports, unless the config
+  /// gives each its own. Then it only works with a single one.
+  fn all(&self, port: u16) -> Vec<(u8, Arc<SharedSocket>)> {
     let open = self.open.read().unwrap_or_else(PoisonError::into_inner);
-    if let Some(same) = open.get(&port).and_then(Weak::upgrade) {
-      return Some(same);
+    let there = open.iter();
+    let there = there.filter_map(|((port, number), it)| Some((*port, *number, it.upgrade()?)));
+    let mut there: Vec<_> = there.collect();
+    if there.iter().any(|(its, ..)| *its == port) {
+      there.retain(|(its, ..)| *its == port);
+    } else if there
+      .iter()
+      .any(|(its, ..)| Some(*its) != there.first().map(|(its, ..)| *its))
+    {
+      there.clear();
     }
-    let mut all = open.values().filter_map(Weak::upgrade);
-    all.next().filter(|_| all.next().is_none())
+    let there = there.into_iter();
+    there.map(|(_, number, socket)| (number, socket)).collect()
+  }
+
+  fn get(&self, port: u16, number: u8) -> Option<Arc<SharedSocket>> {
+    let mut all = self.all(port).into_iter();
+    all
+      .find(|(its, _)| *its == number)
+      .map(|(_, socket)| socket)
+  }
+
+  /// The socket that has the connection. Any of them can say it.
+  fn find(&self, moved: Moved<'_>) -> Option<Arc<SharedSocket>> {
+    let (_, any) = self.all(moved.port).into_iter().next()?;
+    match any.visitors.whose(moved.bytes) {
+      Whose::Neighbour(number) => self.get(moved.port, number),
+      _ => Some(any),
+    }
   }
 
   /// A datagram of a client arrived at the gateway `by`, and its connection is one of ours.
   pub fn came(&self, by: &Name, moved: Moved<'_>) {
-    if let Some(socket) = self.get(moved.port) {
+    if let Some(socket) = self.find(moved) {
       socket.visitors.came(by, moved);
     }
   }
 
   /// Another gateway has an answer for a client who arrives here.
   pub fn answer(&self, moved: Moved<'_>) {
-    if let Some(socket) = self.get(moved.port) {
+    if let Some((_, socket)) = self.all(moved.port).first() {
       // Without room, it is lost like in a full network.
       let _ = socket.socket.try_send(&Transmit {
         destination: moved.client,
@@ -181,18 +206,19 @@ impl Visitors {
     }
   }
 
+  fn whose(&self, packet: &[u8]) -> Whose {
+    let whose = |ids: &Ids| Some(ids.whose(id_in(packet, ids.length())?));
+    self.ids.as_ref().and_then(whose).unwrap_or(Whose::Ours)
+  }
+
   /// Datagrams that came with one call, each with this length. `true` when they were for another
-  /// gateway.
+  /// gateway or for another socket.
   pub fn pass_on(&self, client: SocketAddr, to: Option<IpAddr>, bytes: &[u8], each: usize) -> bool {
     if self.has_ways.load(Ordering::Relaxed) {
       // It comes to us now.
       lock(&self.ways).remove(&client);
     }
-    let (Some(ids), Some(elsewhere)) = (&self.ids, self.ports.elsewhere.get()) else {
-      return false;
-    };
-    let id = id_in(bytes, ids.length());
-    let whose = id.map_or(Whose::Ours, |id| ids.whose(id));
+    let whose = self.whose(bytes);
     if whose == Whose::Ours {
       return false;
     }
@@ -203,11 +229,22 @@ impl Visitors {
       to,
       bytes,
     };
+    let mut all = bytes.chunks(each.max(1));
+    if let Whose::Neighbour(number) = whose {
+      // The client has another address than before, and so the system chose another socket.
+      let neighbour = self.ports.get(port, number);
+      if let Some(neighbour) = &neighbour {
+        all.for_each(|one| neighbour.visitors.wait(moved(one)));
+      }
+      return neighbour.is_some();
+    }
+    let Some(elsewhere) = self.ports.elsewhere.get() else {
+      return false;
+    };
     let pass_one = |one| match &whose {
       Whose::Other(server) if elsewhere.pass_on(server, moved(one)) => true,
       _ => elsewhere.pass_to_older(false, moved(one)),
     };
-    let mut all = bytes.chunks(each.max(1));
     let is_there = all.next().is_some_and(pass_one);
     if is_there {
       for one in all {

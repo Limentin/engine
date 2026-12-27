@@ -18,11 +18,15 @@ const BLOCK: usize = 16;
 
 /// With fewer random bytes, two ids could be the same if the process had one of them.
 const ENOUGH: usize = 6;
+/// The process and the socket stand in front of them.
+const WITH_SOCKET: usize = ENOUGH + 2;
 
 /// Who made an id.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Whose {
   Ours,
+  /// Ours too, but of another socket with the same address.
+  Neighbour(u8),
   /// Of another process with the same `server_id`.
   OtherProcess,
   /// For ids that a client made up, it is nonsense.
@@ -37,6 +41,8 @@ pub struct Ids {
   server: Vec<u8>,
   /// Tells the processes of one gateway apart when a new one replaces the old one.
   process: u8,
+  /// Tells the sockets of one address apart.
+  socket: u8,
   nonce: usize,
   key: Option<Arc<(EncryptingKey, DecryptingKey)>>,
 }
@@ -65,9 +71,20 @@ impl Ids {
       first: (id.rotation << 5) | (length & 0b1_1111),
       server: id.id.clone(),
       process,
+      socket: 0,
       nonce,
       key,
     })
+  }
+
+  /// For one of the sockets.
+  pub fn of_socket(self, socket: u8) -> Self {
+    Self { socket, ..self }
+  }
+
+  /// Whether an id has room for the number of a socket.
+  pub fn have_sockets(&self) -> bool {
+    self.nonce >= WITH_SOCKET
   }
 
   /// Of a whole id.
@@ -94,6 +111,10 @@ impl Ids {
     }
     match nonce.first() {
       Some(process) if self.nonce >= ENOUGH && *process != self.process => Whose::OtherProcess,
+      Some(_) if self.have_sockets() => match nonce.get(1) {
+        Some(socket) if *socket != self.socket => Whose::Neighbour(*socket),
+        _ => Whose::Ours,
+      },
       _ => Whose::Ours,
     }
   }
@@ -119,6 +140,11 @@ impl ConnectionIdGenerator for Ids {
       && let Some(first) = nonce.first_mut()
     {
       *first = self.process;
+    }
+    if self.have_sockets()
+      && let Some(second) = nonce.get_mut(1)
+    {
+      *second = self.socket;
     }
     ConnectionId::new(&self.make(&nonce))
   }
@@ -157,6 +183,21 @@ mod tests {
       rotation,
     };
     Ids::new(&id, process).expect("a good key")
+  }
+
+  #[test]
+  fn an_id_says_which_socket_has_the_connection() {
+    let mut second = ids("0a0b0c", None, 1).of_socket(1);
+    let id = second.generate_cid();
+    assert_eq!(second.whose(&id), Whose::Ours);
+    let first = ids("0a0b0c", None, 1);
+    assert_eq!(first.whose(&id), Whose::Neighbour(1));
+    // A long id of the gateway leaves too little room.
+    let key = Some("8f95f09245765f80256934e50c66207f");
+    let mut full = ids("0a0b0c0d0e0f0a0b0c", key, 1).of_socket(1);
+    assert!(!full.have_sockets() && first.have_sockets());
+    let id = full.generate_cid();
+    assert_eq!(full.of_socket(0).whose(&id), Whose::Ours);
   }
 
   /// From appendix B of the draft.

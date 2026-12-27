@@ -277,7 +277,7 @@ impl Gateway {
       }
       let port = port_of(&addresses.open, &opened, address);
       match self.open_quic(&options, port, &new).await {
-        Ok((endpoint, beside)) => opened_quic.push((address, endpoint, beside)),
+        Ok((endpoints, beside)) => opened_quic.push((address, endpoints, beside)),
         Err(error) if options.http3 == Http3::On => return Err(error),
         Err(error) => {
           let note = format!("{error}, so its clients get no HTTP/3");
@@ -352,8 +352,8 @@ impl Gateway {
         Err(error) => notes.push(format!("{address} (UDP): {error}")),
       }
     }
-    for (address, endpoint, beside) in opened_quic {
-      match quic::Running::start(address, endpoint, beside, Arc::clone(self)) {
+    for (address, endpoints, beside) in opened_quic {
+      match quic::Running::start(address, endpoints, beside, Arc::clone(self)) {
         Ok(running) => {
           log(&format!("listening on {} (HTTP/3)", running.local));
           addresses.open_quic.insert(address, running);
@@ -417,7 +417,7 @@ impl Gateway {
     options: &Listener,
     port: u16,
     new: &Snapshot,
-  ) -> Result<(Endpoint, quic::Beside), String> {
+  ) -> Result<(Vec<Endpoint>, quic::Beside), String> {
     let listener = new.tls.get(options.address);
     let tls = listener.and_then(|listener| listener.http3.clone());
     let tls = tls.ok_or("no TLS for HTTP/3")?;
@@ -429,35 +429,38 @@ impl Gateway {
       }
     };
     let id = self.server_id(new);
-    let traces = self.quic_traces.clone();
-    let socket = self
-      .sockets
-      .quic(options, port)
-      .map_err(|error| error.to_string())?;
+    let most = limentin_workers::count().min(limentin_quic::most_sockets(&id));
+    let sockets = self.sockets.quic(options, port, most);
+    let sockets = sockets.map_err(|error| error.to_string())?;
     let gate = Arc::new(Gate::default());
     let strangers = gate.as_strangers();
     let wrong = |error| format!("{} (HTTP/3): {error}", options.address);
+    let first = sockets.first().ok_or("no socket")?;
     let beside = quic::Beside {
       gate,
-      socket: socket.try_clone().map_err(wrong)?,
+      socket: first.try_clone().map_err(wrong)?,
     };
-    let open = || {
-      Endpoint::open(
-        socket,
-        tls,
-        Some(&id),
-        secret.as_deref(),
-        traces,
-        strangers,
-        &self.quic_ports,
-      )
+    let open = |(number, socket)| {
+      let number = u8::try_from(number).unwrap_or(u8::MAX);
+      let open = || {
+        Endpoint::open(
+          (socket, number),
+          Arc::clone(&tls),
+          Some(&id),
+          secret.as_deref(),
+          self.quic_traces.clone(),
+          Arc::clone(&strangers),
+          &self.quic_ports,
+        )
+      };
+      // Each thread reads its own socket.
+      match limentin_workers::at(number.into()) {
+        Some(worker) => worker.furnish(open),
+        None => open(),
+      }
     };
-    // One thread reads all packets of an address.
-    let endpoint = match limentin_workers::least_busy() {
-      Some(worker) => worker.furnish(open),
-      None => open(),
-    };
-    Ok((endpoint.map_err(wrong)?, beside))
+    let endpoints: Result<_, _> = sockets.into_iter().enumerate().map(open).collect();
+    Ok((endpoints.map_err(wrong)?, beside))
   }
 
   /// Opens and closes addresses for calls, and tells the others what is new.

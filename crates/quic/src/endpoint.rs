@@ -21,6 +21,8 @@ use crate::shared::{SharedSocket, Strangers};
 use crate::trace::Traces;
 use crate::transport::var_int;
 
+/// Of one address.
+const MOST_SOCKETS: usize = 128;
 /// For each connection.
 const MOST_REQUESTS: u32 = 128;
 /// HTTP/3 needs three streams for itself, and browsers open a few more only to test us.
@@ -50,6 +52,14 @@ pub struct Endpoint {
   traces: Traces,
 }
 
+/// How many sockets an address can have. With more than one, the id of a connection has to say which
+/// one it belongs to, and with a long `server_id` there is no room for that.
+#[must_use]
+pub fn most_sockets(id: &ServerId) -> usize {
+  let has_room = Ids::new(id, 0).is_some_and(|ids| ids.have_sockets());
+  if has_room { MOST_SOCKETS } else { 1 }
+}
+
 /// What a client may use datagrams for, beside its requests.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DatagramsFor {
@@ -74,12 +84,13 @@ pub struct Terms {
 impl Endpoint {
   /// With the same `secret`, a restarted gateway can tell clients of the old one that their
   /// connection is gone. Otherwise they find out by waiting. `strangers` gets what isn't QUIC, and
-  /// `ports` knows about other gateways.
+  /// `ports` knows about other gateways. Several sockets can have the same address, and `number` is
+  /// the one of this one, from 0.
   ///
   /// # Errors
   /// When the socket or the TLS settings can't be used.
   pub fn open(
-    socket: UdpSocket,
+    (socket, number): (UdpSocket, u8),
     tls: Arc<rustls::ServerConfig>,
     server_id: Option<&ServerId>,
     secret: Option<&[u8]>,
@@ -101,6 +112,7 @@ impl Endpoint {
     if let Some(id) = server_id {
       let wrong = || io::Error::other("the server_id of QUIC can't be used");
       let ids = Ids::new(id, ports.process()).ok_or_else(wrong)?;
+      let ids = ids.of_socket(number);
       own_ids = Some(ids.clone());
       config.cid_generator(move || Box::new(ids.clone()));
     }
@@ -121,7 +133,7 @@ impl Endpoint {
       strangers,
       visitors: Visitors::new(port, own_ids, Arc::clone(ports)),
     });
-    ports.add(port, &socket);
+    ports.add(port, number, &socket);
     let quic = quinn::Endpoint::new_with_abstract_socket(
       config,
       Some(template.clone()),

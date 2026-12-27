@@ -43,22 +43,48 @@ pub struct Running {
   pub server_id: ServerId,
   /// For calls on the same port.
   pub beside: Beside,
-  stop: oneshot::Sender<()>,
+  stop: Vec<oneshot::Sender<()>>,
   task: JoinHandle<()>,
 }
 
 impl Running {
   pub fn start(
     address: SocketAddr,
-    endpoint: Endpoint,
+    endpoints: Vec<Endpoint>,
     beside: Beside,
     gateway: Arc<Gateway>,
   ) -> io::Result<Self> {
-    let local = endpoint.local_addr()?;
+    let first = endpoints.first().ok_or(io::ErrorKind::NotFound)?;
+    let local = first.local_addr()?;
     let server_id = gateway.server_id(&gateway.snapshot());
-    let (stop, stopped) = oneshot::channel();
-    let endpoint = Arc::new(endpoint);
-    let task = tokio::spawn(run(endpoint, address, local.port(), gateway, stopped));
+    let (mut stop, mut tasks) = (Vec::new(), Vec::new());
+    let (clients, handshakes) = (Arc::default(), Arc::default());
+    for (number, endpoint) in endpoints.into_iter().enumerate() {
+      let (sender, stopped) = oneshot::channel();
+      let (refused, checked) = (Recent::default(), Recent::default());
+      let door = Door {
+        address,
+        port: local.port(),
+        gateway: Arc::clone(&gateway),
+        stopping: watch::channel(false).1,
+        clients: Arc::clone(&clients),
+        handshakes: Arc::clone(&handshakes),
+        quiet: Arc::default(),
+        checked,
+        refused,
+      };
+      let run = run(Arc::new(endpoint), door, stopped);
+      tasks.push(match limentin_workers::at(number) {
+        Some(worker) => worker.spawn(run),
+        None => tokio::spawn(run),
+      });
+      stop.push(sender);
+    }
+    let task = tokio::spawn(async move {
+      for task in tasks {
+        let _ = task.await;
+      }
+    });
     Ok(Self {
       local,
       server_id,
@@ -70,7 +96,9 @@ impl Running {
 
   /// Turns new clients away, and lets every open request finish. The task ends after the last one.
   pub fn stop(self) -> JoinHandle<()> {
-    let _ = self.stop.send(());
+    self.stop.into_iter().for_each(|stop| {
+      let _ = stop.send(());
+    });
     self.task
   }
 }
@@ -111,25 +139,9 @@ fn count(number: &AtomicU64) {
   number.fetch_add(1, Ordering::Relaxed);
 }
 
-async fn run(
-  endpoint: Arc<Endpoint>,
-  address: SocketAddr,
-  port: u16,
-  gateway: Arc<Gateway>,
-  mut stopped: oneshot::Receiver<()>,
-) {
+async fn run(endpoint: Arc<Endpoint>, mut door: Door, mut stopped: oneshot::Receiver<()>) {
   let (stop, stopping) = watch::channel(false);
-  let mut door = Door {
-    address,
-    port,
-    gateway,
-    stopping,
-    clients: Arc::default(),
-    handshakes: Arc::default(),
-    quiet: Arc::default(),
-    checked: Recent::default(),
-    refused: Recent::default(),
-  };
+  door.stopping = stopping;
   loop {
     tokio::select! {
       _ = &mut stopped => break,
@@ -212,7 +224,7 @@ impl Door {
     let (address, client) = (self.address, knock.client());
     let (gateway, clients) = (Arc::clone(&self.gateway), Arc::clone(&self.clients));
     let quiet = Arc::clone(&self.quiet);
-    let worker = limentin_workers::least_busy();
+    let worker = limentin_workers::near();
     let load = worker.map(|worker| worker.load());
     let task = async move {
       let _load = load;

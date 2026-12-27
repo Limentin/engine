@@ -127,6 +127,14 @@ async fn a_download_survives_a_change_of_network() {
   assert_ne!(client.endpoint.local_addr().expect("an address"), first);
   open.get("/").await.expect("an answer");
   wait_for(&gateway, "http3_moves_total 1").await;
+  // Each thread of the gateway has a socket of its own, and the address of the client decides which
+  // one gets its packets.
+  for _ in 0..12 {
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("a socket");
+    client.endpoint.rebind(socket).expect("a new network");
+    open.get("/").await.expect("an answer");
+  }
+  wait_for(&gateway, "http3_moves_total 13").await;
   wait_for(&gateway, "http3_connections_total 1").await;
 }
 

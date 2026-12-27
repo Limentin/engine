@@ -766,7 +766,7 @@ mod tests {
     client.reaches(&hello).await.expect("a way");
 
     let old = Arc::clone(&case.gateway);
-    let sockets = old.sockets().all().expect("sockets").into_iter().collect();
+    let sockets = old.sockets().all().expect("sockets");
     let before = Before {
       sockets: Sockets::given(sockets),
       run: Some(old.run()),

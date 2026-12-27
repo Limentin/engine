@@ -54,9 +54,9 @@ pub type Place = (Purpose, SocketAddr);
 #[derive(Default)]
 pub struct Sockets {
   /// From the process before, until somebody needs them.
-  given: Mutex<HashMap<Place, OwnedFd>>,
+  given: Mutex<HashMap<Place, Vec<OwnedFd>>>,
   /// Second handles. The address stays open as long as one of them is here.
-  open: Mutex<HashMap<Place, OwnedFd>>,
+  open: Mutex<HashMap<Place, Vec<OwnedFd>>>,
   /// Addresses that another gateway may have now.
   moving: Mutex<HashSet<IpAddr>>,
 }
@@ -67,9 +67,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Sockets {
   #[must_use]
-  pub fn given(all: HashMap<Place, OwnedFd>) -> Self {
+  pub fn given(all: impl IntoIterator<Item = (Place, OwnedFd)>) -> Self {
+    let mut given: HashMap<Place, Vec<OwnedFd>> = HashMap::new();
+    for (place, socket) in all {
+      given.entry(place).or_default().push(socket);
+    }
     Self {
-      given: Mutex::new(all),
+      given: Mutex::new(given),
       ..Self::default()
     }
   }
@@ -84,12 +88,22 @@ impl Sockets {
   }
 
   fn take(&self, place: Place) -> Option<OwnedFd> {
-    lock(&self.given).remove(&place)
+    self.take_all(place).into_iter().next()
+  }
+
+  fn take_all(&self, place: Place) -> Vec<OwnedFd> {
+    lock(&self.given).remove(&place).unwrap_or_default()
   }
 
   fn keep(&self, place: Place, socket: &impl AsFd) -> io::Result<()> {
-    let second = socket.as_fd().try_clone_to_owned()?;
-    lock(&self.open).insert(place, second);
+    self.keep_all(place, std::slice::from_ref(socket))
+  }
+
+  fn keep_all(&self, place: Place, sockets: &[impl AsFd]) -> io::Result<()> {
+    let seconds = sockets.iter();
+    let seconds = seconds.map(|socket| socket.as_fd().try_clone_to_owned());
+    let seconds = seconds.collect::<io::Result<_>>()?;
+    lock(&self.open).insert(place, seconds);
     Ok(())
   }
 
@@ -119,16 +133,26 @@ impl Sockets {
     Ok(socket)
   }
 
+  /// At least one, and up to `most` new ones.
+  ///
   /// # Errors
   /// Like [`open_quic`].
-  pub fn quic(&self, options: &Listener, port: u16) -> io::Result<std::net::UdpSocket> {
+  pub fn quic(
+    &self,
+    options: &Listener,
+    port: u16,
+    most: usize,
+  ) -> io::Result<Vec<std::net::UdpSocket>> {
     let place = (Purpose::Quic, options.address);
-    let socket = match self.take(place) {
-      Some(given) => given.into(),
-      None => open_quic(options, port, self.is_moving(options.address))?,
+    // The system goes on to share the clients out between all that were there before.
+    let given = self.take_all(place);
+    let sockets = if given.is_empty() {
+      open_quic(options, port, self.is_moving(options.address), most)?
+    } else {
+      given.into_iter().map(Into::into).collect()
     };
-    self.keep(place, &socket)?;
-    Ok(socket)
+    self.keep_all(place, &sockets)?;
+    Ok(sockets)
   }
 
   /// # Errors
@@ -156,6 +180,7 @@ impl Sockets {
   pub fn all(&self) -> io::Result<Vec<(Place, OwnedFd)>> {
     let open = lock(&self.open);
     let all = open.iter();
+    let all = all.flat_map(|(place, sockets)| sockets.iter().map(move |socket| (place, socket)));
     all
       .map(|(place, socket)| Ok((*place, socket.try_clone()?)))
       .collect()
@@ -207,8 +232,7 @@ mod tests {
     let (first, place) = (Sockets::default(), (Purpose::Metrics, address));
     let listener = first.metrics(address).await.expect("an address");
     let local = listener.local_addr().expect("an address");
-    let given = first.all().expect("handles").into_iter().collect();
-    let next = Sockets::given(given);
+    let next = Sockets::given(first.all().expect("handles"));
     drop(listener);
     first.keep_only(|_| false);
     // A client who comes now waits for the next one.

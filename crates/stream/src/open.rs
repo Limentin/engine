@@ -76,7 +76,9 @@ pub fn open_udp(options: &UdpListener, may_be_elsewhere: bool) -> io::Result<cra
   open().map_err(|error| at(address, " (UDP)", &error))
 }
 
-/// For HTTP/3 on the address of a TCP listener. `port` is the one that TCP has.
+/// For HTTP/3 on the address of a TCP listener. `port` is the one that TCP has. Where the system can
+/// share the clients of an address out between several sockets, there are up to `most`, so that each
+/// thread has its own.
 ///
 /// # Errors
 /// When the system doesn't let us have it, with the address in the text.
@@ -84,9 +86,10 @@ pub fn open_quic(
   options: &Listener,
   port: u16,
   may_be_elsewhere: bool,
-) -> io::Result<std::net::UdpSocket> {
+  most: usize,
+) -> io::Result<Vec<std::net::UdpSocket>> {
   let address = SocketAddr::new(options.address.ip(), port);
-  let open = || {
+  let open = |address: SocketAddr, is_shared: bool| {
     let socket = socket(
       address,
       Type::DGRAM,
@@ -96,10 +99,33 @@ pub fn open_quic(
     // Some systems don't allow so much, and then their usual size has to do.
     let _ = socket.set_recv_buffer_size(UDP_BUFFER);
     let _ = socket.set_send_buffer_size(UDP_BUFFER);
+    if is_shared {
+      share(&socket)?;
+    }
     socket.bind(&address.into())?;
-    Ok(socket.into())
+    Ok(socket)
   };
-  open().map_err(|error| at(address, " (UDP, for HTTP/3)", &error))
+  // The first one has to be alone at first. Otherwise a second gateway could open the address too.
+  let first = open(address, false).map_err(|error| at(address, " (UDP, for HTTP/3)", &error))?;
+  let mut all = Vec::new();
+  if most > 1 && share(&first).is_ok() {
+    let address = first.local_addr()?.as_socket().unwrap_or(address);
+    // Fewer do as well.
+    all.extend((1..most).map_while(|_| open(address, true).ok()));
+  }
+  all.insert(0, first);
+  Ok(all.into_iter().map(Into::into).collect())
+}
+
+/// Lets other sockets of this user have the same address. Only Linux shares the clients out then.
+#[cfg(target_os = "linux")]
+fn share(socket: &Socket) -> io::Result<()> {
+  socket.set_reuse_port(true)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn share(_: &Socket) -> io::Result<()> {
+  Err(io::ErrorKind::Unsupported.into())
 }
 
 fn at(address: SocketAddr, what: &str, error: &io::Error) -> io::Error {

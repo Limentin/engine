@@ -212,7 +212,7 @@ async fn a_connection_finishes_while_a_new_process_has_its_address() {
     let mut open = client.open(address).await.expect("a connection");
     open.get("/").await.expect("an answer");
 
-    let sockets = old.sockets().all().expect("sockets").into_iter().collect();
+    let sockets = old.sockets().all().expect("sockets");
     let before = Before {
       sockets: Sockets::given(sockets),
       run: Some(old.run()),

@@ -3,7 +3,6 @@
 //! everything that a gateway tells others. Then the old one only finishes what it has. Until it
 //! ends, it gets the datagrams that belong to its connections from the new one.
 
-use std::collections::HashMap;
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -222,11 +221,11 @@ impl Inheritance {
     let mut line = Line::new(UnixStream::connect(socket)?)?;
     let (_, will) = line.receive()?;
     let will: Will = serde_json::from_slice(&will)?;
-    let mut sockets = HashMap::new();
+    let mut sockets = Vec::new();
     for (purpose, address) in will.places {
       let socket = line.receive_socket()?;
       if let Some(purpose) = Purpose::of(&purpose) {
-        sockets.insert((purpose, address), socket);
+        sockets.push(((purpose, address), socket));
       }
     }
     Ok(Self {

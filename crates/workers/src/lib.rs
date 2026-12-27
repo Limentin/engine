@@ -86,6 +86,26 @@ pub fn least_busy() -> Option<&'static Worker> {
   all().iter().min_by_key(load)
 }
 
+/// This worker, unless it has much more to do than another one. To move work to another thread also
+/// costs something.
+#[must_use]
+pub fn near() -> Option<&'static Worker> {
+  let other = least_busy()?;
+  let here = number().and_then(|number| all().get(number));
+  let load = |worker: &Worker| worker.connections.load(Ordering::Relaxed);
+  Some(
+    here
+      .filter(|here| load(here) <= 2 * load(other) + 8)
+      .unwrap_or(other),
+  )
+}
+
+/// The worker with this number, counted in a circle.
+#[must_use]
+pub fn at(number: usize) -> Option<&'static Worker> {
+  all().get(number.checked_rem(all().len())?)
+}
+
 impl Worker {
   #[must_use]
   pub fn is_this_thread(&self) -> bool {
@@ -137,6 +157,20 @@ mod tests {
       });
       assert_eq!(there.await.expect("a number"), Some(worker.number));
     }
+  }
+
+  #[tokio::test]
+  async fn a_worker_keeps_its_connections_unless_it_has_far_too_many() {
+    if count() < 2 {
+      return;
+    }
+    let first = at(0).expect("a worker");
+    assert!(std::ptr::eq(at(count()).expect("a worker"), first));
+    let near_first = || async { near().is_some_and(Worker::is_this_thread) };
+    let mut loads: Vec<Load> = (0..8).map(|_| first.load()).collect();
+    assert!(first.spawn(near_first()).await.expect("an answer"));
+    loads.extend((0..100).map(|_| first.load()));
+    assert!(!first.spawn(near_first()).await.expect("an answer"));
   }
 
   #[tokio::test]
