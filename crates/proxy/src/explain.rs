@@ -423,17 +423,15 @@ impl Story {
 
   fn rewrite(&mut self, to: &Template, found: &Found) -> bool {
     let filled = to.fill(&self.known, found).into_owned();
-    let (path, query) = match filled.split_once('?') {
-      Some((path, query)) => (path, Some(query)),
-      None => (filled.as_str(), None),
-    };
-    let Ok(path) = clean_path(path) else {
+    let parts = to.fill_target(&self.known, found);
+    let parts = parts.and_then(|(path, query)| Some((clean_path(&path).ok()?, query)));
+    let Some((path, query)) = parts else {
       self.say(format!("    {filled:?} is not a valid path: status 400"));
       return false;
     };
     self.known.path = merge_slashes(&path);
     if let Some(query) = query {
-      self.known.query = Some(query.to_owned()).filter(|query| !query.is_empty());
+      self.known.query = Some(query).filter(|query| !query.is_empty());
     }
     self.is_rewritten = true;
     self.say(format!("    the path is now {}", self.known.path));

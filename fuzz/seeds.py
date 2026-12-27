@@ -245,6 +245,7 @@ SEEDS = {
   "ai": ai, "calls": calls, "conditions": conditions, "config": configs, "descriptions": descriptions, "dns": dns,
   "dns-answers": dns_answers, "filter": requests, "import": imports, "mcp": mcp, "mqtt": mqtt, "names": names,
   "picker": picker, "requests": requests, "socks": socks, "turn": turn,
+  "rewrites": lambda: [b"/a%2fb?c=1&d", b"# HTTP/1.1\r\nHost: a\r\n\r\nGET /admin", "\u00e9 %zz%4".encode()],
   "capsules": lambda: [CUT + b"\x00\x06\x00hello", CUT + b"\x40\x40\x02ab\x00\x03\x00hi"],
 }
 
