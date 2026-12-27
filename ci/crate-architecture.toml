@@ -108,7 +108,7 @@ allowed_external_dependencies = ["base64", "http", "tokio", "tokio-rustls"]
 name = "limentin-http"
 path = "crates/http"
 layer = "part"
-allowed_internal_dependencies = ["limentin-config"]
+allowed_internal_dependencies = ["limentin-config", "limentin-message"]
 allowed_external_dependencies = [
   "aws-lc-rs",
   "base64",
@@ -204,7 +204,7 @@ allowed_external_dependencies = ["bytes", "nix", "quinn-udp", "rustix", "socket2
 name = "limentin-webrtc"
 path = "crates/webrtc"
 layer = "part"
-allowed_internal_dependencies = []
+allowed_internal_dependencies = ["limentin-base"]
 allowed_external_dependencies = ["aws-lc-rs", "base64", "bytes", "md-5", "serde", "serde_json", "tokio"]
 
 [[packages]]

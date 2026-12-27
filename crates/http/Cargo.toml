@@ -17,6 +17,7 @@ http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 limentin-config.workspace = true
+limentin-message.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 zstd.workspace = true

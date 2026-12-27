@@ -8,4 +8,4 @@ pub mod huffman;
 
 pub use answer::{BoxError, ToClient, answer};
 pub use fields::{EXTRA, Fields};
-pub use head::{Head, Malformed, WantsWebSocket, trailers};
+pub use head::{Head, Malformed, WantsWebSocket, clean_trailers, trailers};

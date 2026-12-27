@@ -232,13 +232,51 @@ fn collect(fields: &Fields) -> Result<HeaderMap, Malformed> {
   Ok(headers)
 }
 
-/// What may come after a body.
+/// Whether a header is useless or dangerous after a body, as RFC 9110 6.5.1 has it: it says how to
+/// read the message, where it goes, who sent it or what to do with it. By then the rules have
+/// decided, and a server that adds it to the others would see something that nobody checked.
+#[must_use]
+pub fn belongs_before_body(name: &[u8]) -> bool {
+  let is_plain = matches!(
+    name,
+    b"host"
+      | b"te"
+      | b"trailer"
+      | b"expect"
+      | b"range"
+      | b"max-forwards"
+      | b"cache-control"
+      | b"pragma"
+      | b"authorization"
+      | b"proxy-authorization"
+      | b"cookie"
+      | b"set-cookie"
+      | b"origin"
+      | b"forwarded"
+      | b"x-real-ip"
+      | b"x-request-id"
+  );
+  let starts = [&b"content-"[..], b"if-", b"x-forwarded-"];
+  is_plain || is_for_http1(name) || starts.iter().any(|start| name.starts_with(start))
+}
+
+/// Takes away what may not come after a body.
+pub fn clean_trailers(trailers: &mut HeaderMap) {
+  let names: Vec<_> = trailers.keys().cloned().collect();
+  for name in names {
+    if belongs_before_body(name.as_str().as_bytes()) {
+      trailers.remove(name);
+    }
+  }
+}
+
+/// What may come after the body of a request.
 ///
 /// # Errors
 /// When it may not.
 pub fn trailers(fields: &Fields) -> Result<HeaderMap, Malformed> {
   let is_good =
-    |(name, value): (&[u8], &[u8])| is_name(name) && !is_for_http1(name) && is_value(value);
+    |(name, value): (&[u8], &[u8])| is_name(name) && !belongs_before_body(name) && is_value(value);
   if !fields.iter().all(is_good) {
     return Err(Malformed);
   }
@@ -371,5 +409,41 @@ mod tests {
     assert_eq!(trailers(&fields).expect("some").len(), 1);
     fields.add(b":path", b"/");
     assert_eq!(trailers(&fields), Err(Malformed));
+  }
+
+  #[test]
+  fn trailers_change_nothing_that_was_checked() {
+    let is_good = |name: &str| {
+      let mut fields = Fields::new(1000);
+      fields.add(name.as_bytes(), b"1");
+      let mut map = HeaderMap::new();
+      let name = HeaderName::from_bytes(name.as_bytes()).expect("a name");
+      map.insert(name, HeaderValue::from_static("1"));
+      clean_trailers(&mut map);
+      assert_eq!(map.len(), usize::from(trailers(&fields).is_ok()));
+      trailers(&fields).is_ok()
+    };
+    for name in [
+      "grpc-status",
+      "grpc-message",
+      "digest",
+      "x-checksum",
+      "etag",
+    ] {
+      assert!(is_good(name), "{name}");
+    }
+    for name in [
+      "host",
+      "content-length",
+      "content-type",
+      "transfer-encoding",
+      "authorization",
+      "cookie",
+      "if-match",
+      "x-forwarded-for",
+      "forwarded",
+    ] {
+      assert!(!is_good(name), "{name}");
+    }
   }
 }

@@ -11,6 +11,7 @@ use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, LengthLimitError};
+use limentin_message::clean_trailers;
 use tokio::time::{Instant, Sleep, sleep};
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -37,7 +38,8 @@ impl Progress {
   }
 }
 
-/// The same body, which reports each piece that passes.
+/// The same body on its way to a server, which reports each piece that passes. Headers after it
+/// are only those that may be there.
 pub fn track<B>(body: B) -> (Body, Progress)
 where
   B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
@@ -71,7 +73,12 @@ where
     mut self: Pin<&mut Self>,
     cx: &mut Context<'_>,
   ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-    let frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+    let mut frame = ready!(Pin::new(&mut self.body).poll_frame(cx));
+    if let Some(Ok(frame)) = &mut frame
+      && let Some(trailers) = frame.trailers_mut()
+    {
+      clean_trailers(trailers);
+    }
     self.progress.0.store(true, Ordering::Relaxed);
     Poll::Ready(frame.map(|frame| frame.map_err(Into::into)))
   }
@@ -345,6 +352,19 @@ mod tests {
 
   fn body(text: &'static str) -> Body {
     Full::from(text).map_err(|e| match e {}).boxed_unsync()
+  }
+
+  #[tokio::test]
+  async fn nothing_after_a_body_changes_who_or_what_it_is_for() {
+    let mut trailers = http::HeaderMap::new();
+    for name in ["host", "authorization", "x-checksum"] {
+      trailers.insert(name, http::HeaderValue::from_static("1"));
+    }
+    let body = full("x").with_trailers(async { Some(Ok(trailers)) });
+    let (body, _) = track(body.boxed_unsync());
+    let whole = body.collect().await.expect("a body");
+    let left: Vec<_> = whole.trailers().expect("one").keys().collect();
+    assert_eq!(left, ["x-checksum"]);
   }
 
   #[tokio::test]
