@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
@@ -5,10 +6,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
+
 /// Threads rarely want the same part at the same time.
 const PARTS: usize = 32;
+/// A longer key is kept as its hash.
+const LONGEST: usize = 256;
 /// How many keys are looked at to find one that can go.
 const LOOK_AT: usize = 16;
+
+/// Clients choose some keys, and many long ones would fill the memory. All gateways of a cluster
+/// make the same of a key.
+fn short(key: &str) -> Cow<'_, str> {
+  if key.len() <= LONGEST {
+    return Cow::Borrowed(key);
+  }
+  let hash = Sha256::digest(key.as_bytes());
+  Cow::Owned(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+}
 
 /// Something for each key, for a limited number of keys. Anyone can come with a new key, so when it
 /// is full, one that wasn't used for a while makes room.
@@ -42,7 +57,7 @@ impl Unsaid {
     }
     if *count == 0 {
       let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-      keys.push(key.to_owned());
+      keys.push(short(key).into_owned());
     }
     *count = count.saturating_add(1);
   }
@@ -72,6 +87,7 @@ impl<V> Keys<V> {
     may_go: impl Fn(&V, Duration) -> bool,
     work: impl FnOnce(&mut V) -> R,
   ) -> Option<R> {
+    let key = &*short(key);
     let mut part = self.part(key)?;
     if let Some(entry) = part.get_mut(key) {
       entry.used = now;
@@ -97,11 +113,13 @@ impl<V> Keys<V> {
   }
 
   pub fn look<R>(&self, key: &str, work: impl FnOnce(&V) -> R) -> Option<R> {
+    let key = &*short(key);
     self.part(key)?.get(key).map(|entry| work(&entry.value))
   }
 
   /// Changes the value of a key that is there, without counting that as a use.
   pub fn change<R>(&self, key: &str, work: impl FnOnce(&mut V) -> R) -> Option<R> {
+    let key = &*short(key);
     self
       .part(key)?
       .get_mut(key)
@@ -147,5 +165,32 @@ mod tests {
       .sum();
     assert!(all <= 320, "{all}");
     assert_eq!(keys.look("regular", |count| *count), Some(10_000));
+  }
+
+  /// Many keys come from a header, which can be nearly as long as a whole head.
+  #[test]
+  fn a_client_cant_fill_the_memory_with_long_keys() {
+    let keys: Keys<u32> = Keys::new(320);
+    let now = Instant::now();
+    let add = |key: &str| keys.with(key, now, || 0, |_, _| false, |count| *count += 1);
+    let long = "x".repeat(50_000);
+    let other = format!("{long}y");
+    add(&long);
+    add(&long);
+    add(&other);
+    assert_eq!(keys.look(&long, |count| *count), Some(2));
+    assert_eq!(keys.look(&other, |count| *count), Some(1));
+    assert_eq!(keys.change(&other, |count| *count), Some(1));
+    keys.each(|key, _| assert!(key.len() <= LONGEST, "{} bytes", key.len()));
+
+    // What the other gateways hear leads to the same.
+    let unsaid = Unsaid::default();
+    unsaid.start();
+    unsaid.count(&long, &mut 0);
+    let [said] = &unsaid.take()[..] else {
+      panic!("one key");
+    };
+    assert!(said.len() <= LONGEST);
+    assert_eq!(keys.look(said, |count| *count), Some(2));
   }
 }

@@ -2252,6 +2252,7 @@ dependencies = [
  "limentin-config",
  "limentin-expression",
  "limentin-workers",
+ "sha2 0.11.3",
  "tokio",
 ]
 
