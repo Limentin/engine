@@ -43,7 +43,7 @@ mod tests {
 
   #[test]
   fn finds_each_name_again() {
-    let name = |number: u32| Name::new(format!("server-{number}")).expect("a name");
+    let name = |number: u32| Name::try_from(format!("server-{number}").as_str()).expect("a name");
     let names: Names<u32> = (0..1000).map(|number| (name(number), number)).collect();
     assert_eq!(names.len(), 1000);
     assert!((0..1000).all(|number| names.get(&name(number)) == Some(&number)));

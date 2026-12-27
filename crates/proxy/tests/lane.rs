@@ -378,7 +378,7 @@ mod tests {
       let statuses: Vec<&str> = got
         .split("HTTP/1.1 ")
         .skip(1)
-        .map(|answer| &answer[..3])
+        .map(|answer| answer.get(..3).unwrap_or_default())
         .collect();
       assert_eq!(
         statuses,

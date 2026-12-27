@@ -133,7 +133,7 @@ impl Reading {
 
   /// Whether nobody ever heard of this request.
   fn is_new(&self, id: u32) -> bool {
-    id > self.last || id % 2 == 0
+    id > self.last || id.is_multiple_of(2)
   }
 
   fn data(&mut self, frame: &Frame<'_>, state: &mut State) -> Result<(), Code> {
@@ -190,7 +190,7 @@ impl Reading {
 
   fn headers(&mut self, frame: &Frame<'_>, state: &mut State) -> Result<Option<(u32, Head)>, Code> {
     let id = frame.stream;
-    if id % 2 == 0 {
+    if id.is_multiple_of(2) {
       return Err(Code::Protocol);
     }
     let mut block = frame.content()?;

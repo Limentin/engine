@@ -318,7 +318,7 @@ fn is_worth_it(name: &[u8]) -> bool {
 
 /// The number of a name among those that both sides know.
 fn number_of(name: &[u8]) -> usize {
-  let number = match name {
+  match name {
     b"accept-ranges" => 18,
     b"access-control-allow-origin" => 20,
     b"age" => 21,
@@ -344,9 +344,8 @@ fn number_of(name: &[u8]) -> usize {
     b"vary" => 59,
     b"via" => 60,
     b"www-authenticate" => 61,
-    _ => return 0,
-  };
-  number
+    _ => 0,
+  }
 }
 
 fn mark(name: &[u8], value: &[u8]) -> u32 {
