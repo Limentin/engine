@@ -9,6 +9,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use limentin_base::Place;
+use limentin_workers::Apart;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::sleep;
@@ -28,7 +29,7 @@ type Unused = HashMap<Place, Vec<(Stream, Instant)>>;
 pub struct Wires {
   dial: Dial,
   /// One for each thread, and at least one.
-  threads: Vec<Mutex<Unused>>,
+  threads: Vec<Apart<Mutex<Unused>>>,
 }
 
 impl Wires {
@@ -37,7 +38,7 @@ impl Wires {
     let count = limentin_workers::count().max(1);
     let wires = Arc::new(Self {
       dial,
-      threads: (0..count).map(|_| Mutex::default()).collect(),
+      threads: (0..count).map(|_| Apart::default()).collect(),
     });
     tokio::spawn(close_old_ones(Arc::downgrade(&wires)));
     wires

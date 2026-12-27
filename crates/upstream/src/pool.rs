@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderValue, StatusCode};
 use limentin_base::{Name, Place};
 use limentin_config::{self as config, Balance, ServerState, StickyBy};
+use limentin_workers::Each;
 use serde::Serialize;
 use tokio::sync::Notify;
 use tokio::time::timeout_at;
@@ -24,7 +25,7 @@ pub struct Pool {
   pub(crate) config: config::Pool,
   pub(crate) dial: Dial,
   /// Changes when a name gets other addresses.
-  members: RwLock<Arc<Vec<Arc<Member>>>>,
+  members: Each<RwLock<Arc<Vec<Arc<Member>>>>>,
   shared: Arc<Shared>,
 }
 
@@ -36,7 +37,7 @@ pub(crate) struct Shared {
   freed: Notify,
   table: Mutex<Table>,
   failures: Mutex<Failures>,
-  budget: Mutex<Budget>,
+  budget: Budget,
 }
 
 /// How much speaks against a server, by its address and the requests that it is working on. The one
@@ -158,7 +159,7 @@ impl Shared {
       freed: Notify::new(),
       table: Mutex::new(Table::new(0, std::time::Duration::ZERO)),
       failures: Mutex::new(Failures::new(Instant::now())),
-      budget: Mutex::new(Budget::new()),
+      budget: Budget::new(),
     }
   }
 }
@@ -178,10 +179,11 @@ impl Pool {
     {
       lock(&shared.table).resize(*entries, *lifetime);
     }
+    let members = Arc::new(members);
     Self {
       config,
       dial,
-      members: RwLock::new(Arc::new(members)),
+      members: Each::new(|| RwLock::new(Arc::clone(&members))),
       shared,
     }
   }
@@ -191,11 +193,19 @@ impl Pool {
   }
 
   pub(crate) fn members(&self) -> Arc<Vec<Arc<Member>>> {
-    Arc::clone(&self.members.read().unwrap_or_else(PoisonError::into_inner))
+    Arc::clone(&self.members_now())
+  }
+
+  fn members_now(&self) -> RwLockReadGuard<'_, Arc<Vec<Arc<Member>>>> {
+    let mine = self.members.mine().read();
+    mine.unwrap_or_else(PoisonError::into_inner)
   }
 
   pub(crate) fn replace(&self, members: Vec<Arc<Member>>) {
-    *self.members.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(members);
+    let members = Arc::new(members);
+    for each in self.members.all() {
+      *each.write().unwrap_or_else(PoisonError::into_inner) = Arc::clone(&members);
+    }
     self.shared.freed.notify_waiters();
   }
 
@@ -223,7 +233,7 @@ impl Pool {
   /// of its requests twice.
   #[must_use]
   pub fn may_try_again(&self) -> bool {
-    lock(&self.shared.budget).try_again()
+    self.shared.budget.try_again()
   }
 
   /// The most requests at the same time for one server.
@@ -232,7 +242,7 @@ impl Pool {
       .config
       .adaptive
       .map(|bounds| lock(&member.state.limit).now(bounds));
-    let said = member.state.report().connections;
+    let said = member.state.report().and_then(|report| report.connections);
     let limits = [member.server.connections, found, said];
     limits.into_iter().flatten().min()
   }
@@ -243,7 +253,7 @@ impl Pool {
   /// When there is no server for this request.
   pub async fn take(&self, ask: &Ask<'_>) -> Result<Taken, NoServer> {
     if ask.tried.is_empty() {
-      lock(&self.shared.budget).request(self.config.retry.percent);
+      self.shared.budget.request(self.config.retry.percent);
       if let Some(failing) = self.config.failing {
         let part = lock(&self.shared.failures).refuse(Instant::now(), failing);
         if part > 0.0 && fastrand::f64() < part {
@@ -276,7 +286,7 @@ impl Pool {
   }
 
   fn try_take(&self, ask: &Ask<'_>) -> Result<Taken, NoServer> {
-    let members = self.members();
+    let members = self.members_now();
     let now = Instant::now();
     if let Some(only) = ask.only {
       return self.take_only(&members, only, ask, now);
@@ -357,6 +367,11 @@ impl Pool {
     ask: &Ask<'_>,
     now: Instant,
   ) -> Result<Arc<Member>, NoServer> {
+    if let [only] = members
+      && let Some(member) = self.only_one(only, ask, now)
+    {
+      return member;
+    }
     let mut turn = lock(&self.shared.turn);
     let mut usable = self.usable(members, ask.tried, now);
     if usable.is_empty() {
@@ -364,7 +379,7 @@ impl Pool {
     }
     loop {
       usable.retain(|member| {
-        let active = member.state.active.load(Ordering::Acquire);
+        let active = member.state.active.load(Ordering::SeqCst);
         self.most(member).is_none_or(|most| active < most)
       });
       let index = self.pick(&usable, ask, now, *turn).ok_or(NoServer::Busy)?;
@@ -377,6 +392,27 @@ impl Pool {
     }
   }
 
+  /// With a single server that is as it should be, there is nothing to choose, and no request has to
+  /// wait for another one's choice.
+  fn only_one(
+    &self,
+    member: &Arc<Member>,
+    ask: &Ask<'_>,
+    now: Instant,
+  ) -> Option<Result<Arc<Member>, NoServer>> {
+    let is_ordinary = member.server.state == ServerState::Enabled
+      && member.server.weight > 0
+      && ask.scores.is_none()
+      && self.config.slow_start.is_zero()
+      && member.state.report().is_none()
+      && !ask.tried.contains(&member.address)
+      && self.readiness(member, now) == Readiness::Ready;
+    is_ordinary.then(|| match member.state.enter(self.most(member)) {
+      true => Ok(Arc::clone(member)),
+      false => Err(NoServer::Busy),
+    })
+  }
+
   /// The servers in use: the healthiest ones, from as few groups as the config allows.
   fn usable<'a>(
     &self,
@@ -387,7 +423,7 @@ impl Pool {
     let able: Vec<_> = members
       .iter()
       .filter(|member| member.server.state == ServerState::Enabled)
-      .filter(|member| !member.state.report().is_leaving())
+      .filter(|member| !member.state.is_leaving())
       .filter(|member| !tried.contains(&member.address))
       .map(|member| (self.readiness(member, now), member))
       .filter(|(readiness, _)| *readiness < Readiness::Down)
@@ -421,8 +457,8 @@ impl Pool {
       .iter()
       .map(|member| Candidate {
         weight: u64::from(member.server.weight)
-          * member.state.vitals().share(self.config.slow_start, now)
-          * u64::from(member.state.report().percent)
+          * member.state.share(self.config.slow_start, now)
+          * u64::from(member.state.percent())
           / 100,
         active: member.state.active.load(Ordering::Acquire),
         latency: member.state.latency.load(Ordering::Relaxed),
@@ -467,11 +503,8 @@ impl Pool {
   }
 
   fn readiness(&self, member: &Member, now: Instant) -> Readiness {
-    if member.state.report().is_down() {
-      return Readiness::Down;
-    }
     let has_checks = self.config.health.is_some();
-    member.state.vitals().readiness(has_checks, now)
+    member.state.readiness(has_checks, now)
   }
 
   fn taken(&self, member: &Arc<Member>, since: Instant, set_cookie: Option<HeaderValue>) -> Taken {
@@ -557,7 +590,7 @@ impl Pool {
     let (members, now) = (self.members(), Instant::now());
     members.iter().any(|member| {
       member.server.state == ServerState::Enabled
-        && !member.state.report().is_leaving()
+        && !member.state.is_leaving()
         && self.readiness(member, now) < Readiness::Down
     })
   }
@@ -567,9 +600,8 @@ impl Pool {
   pub fn is_leaving(&self, server: Place) -> bool {
     let members = self.members();
     let member = members.iter().find(|member| member.address == server);
-    member.is_none_or(|member| {
-      member.server.state != ServerState::Enabled || member.state.report().is_leaving()
-    })
+    member
+      .is_none_or(|member| member.server.state != ServerState::Enabled || member.state.is_leaving())
   }
 
   #[must_use]
@@ -580,9 +612,9 @@ impl Pool {
       .iter()
       .map(|member| {
         let state = &member.state;
-        let reason = state.report().why_down();
+        let reason = state.report().and_then(|report| report.why_down());
         let reason = reason.or_else(|| state.vitals().why_down().map(str::to_owned));
-        let is_leaving = state.report().is_leaving();
+        let is_leaving = state.is_leaving();
         ServerStatus {
           address: member.label.clone(),
           state: match (member.server.state, self.readiness(member, now)) {
@@ -666,7 +698,7 @@ impl Taken {
   /// Whether a check or the server itself found out in the meantime that it is down.
   #[must_use]
   pub fn is_down(&self) -> bool {
-    self.member.state.report().is_down() || self.member.state.vitals().why_down().is_some()
+    self.member.state.says_down() || self.member.state.vitals().why_down().is_some()
   }
 
   /// Stands for the server in what a client gets, also on the next gateway with the same secret.
@@ -691,10 +723,11 @@ impl Taken {
       lock(&self.member.state.limit).answered(time, active, bounds);
     }
     self.count(status.is_server_error());
-    let mut vitals = self.member.state.vitals();
-    vitals.request_worked();
+    self.member.state.request_worked();
     if status.is_server_error() {
-      vitals.went_wrong(&format!("it answered {}", status.as_u16()), Instant::now());
+      let what = format!("it answered {}", status.as_u16());
+      let mut vitals = self.member.state.vitals();
+      vitals.went_wrong(&what, Instant::now());
     }
   }
 
@@ -727,8 +760,12 @@ impl Taken {
 
 impl Drop for Taken {
   fn drop(&mut self) {
-    self.member.state.active.fetch_sub(1, Ordering::AcqRel);
-    self.shared.freed.notify_one();
+    self.member.state.active.fetch_sub(1, Ordering::SeqCst);
+    // Whoever waits says so first and looks for a free place then. So either we see it here, or it
+    // sees our place.
+    if self.shared.waiting.load(Ordering::SeqCst) > 0 {
+      self.shared.freed.notify_one();
+    }
   }
 }
 
@@ -738,7 +775,7 @@ struct Waiting<'a>(&'a AtomicUsize);
 impl<'a> Waiting<'a> {
   fn enter(waiting: &'a AtomicUsize, most: usize) -> Option<Self> {
     waiting
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+      .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
         (count < most).then_some(count + 1)
       })
       .ok()

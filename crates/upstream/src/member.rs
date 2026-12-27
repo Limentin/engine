@@ -1,11 +1,12 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use http::uri::Authority;
 use limentin_base::{Name, Place, QuietLog, log};
 use limentin_config::{Agent, Health, Passive, Server};
+use limentin_workers::Apart;
 use tokio::task::AbortHandle;
 
 use crate::agent::{self, Report};
@@ -14,7 +15,7 @@ use crate::check;
 use crate::dial::Dial;
 use crate::protect::Limit;
 use crate::sticky::Secret;
-use crate::vitals::{Change, Vitals};
+use crate::vitals::{Change, Mood, Readiness, Vitals};
 
 /// One address of a pool, as one config describes it.
 pub struct Member {
@@ -38,12 +39,20 @@ pub struct State {
   /// Found out by itself, for pools that ask for it.
   pub limit: Mutex<Limit>,
   vitals: Mutex<Vitals>,
+  signs: Apart<Signs>,
   checks: Mutex<Option<(Health, Dial, Task)>>,
   /// What the server says about itself.
   report: Mutex<Report>,
   /// Every request can fail, so what goes wrong may not fill the log.
   pub(crate) troubles: QuietLog,
   agent: Mutex<Option<(Agent, Task)>>,
+}
+
+/// Says whether there is anything to look at behind the locks. Mostly there isn't, and then a request
+/// only reads this.
+struct Signs {
+  mood: AtomicU8,
+  has_report: AtomicBool,
 }
 
 /// Ends its task when dropped.
@@ -70,6 +79,10 @@ impl State {
       failures: AtomicU64::new(0),
       limit: Mutex::new(Limit::new()),
       vitals: Mutex::new(Vitals::new(Instant::now())),
+      signs: Apart(Signs {
+        mood: AtomicU8::new(Mood::Unproven as u8),
+        has_report: AtomicBool::new(false),
+      }),
       checks: Mutex::new(None),
       report: Mutex::default(),
       troubles: QuietLog::default(),
@@ -77,19 +90,78 @@ impl State {
     }
   }
 
-  pub fn report(&self) -> MutexGuard<'_, Report> {
-    lock(&self.report)
+  /// `None`: it said nothing special, or doesn't say anything.
+  pub fn report(&self) -> Option<MutexGuard<'_, Report>> {
+    let has_report = self.signs.has_report.load(Ordering::Acquire);
+    has_report.then(|| lock(&self.report))
   }
 
+  pub fn says_down(&self) -> bool {
+    self.report().is_some_and(|report| report.is_down())
+  }
+
+  pub fn is_leaving(&self) -> bool {
+    self.report().is_some_and(|report| report.is_leaving())
+  }
+
+  /// Of its weight.
+  pub fn percent(&self) -> u32 {
+    self.report().map_or(100, |report| report.percent)
+  }
+
+  pub fn set_report(&self, report: Report) {
+    let mut now = lock(&self.report);
+    let has_report = report != Report::default();
+    self.signs.has_report.store(has_report, Ordering::Release);
+    *now = report;
+  }
+
+  /// To look at. What changes something goes through [`State::change`].
   pub fn vitals(&self) -> MutexGuard<'_, Vitals> {
     lock(&self.vitals)
+  }
+
+  pub fn change<T>(&self, change: impl FnOnce(&mut Vitals) -> T) -> T {
+    let mut vitals = self.vitals();
+    let result = change(&mut vitals);
+    let mood = vitals.mood() as u8;
+    self.signs.mood.store(mood, Ordering::Release);
+    result
+  }
+
+  fn is(&self, mood: Mood) -> bool {
+    self.signs.mood.load(Ordering::Acquire) == mood as u8
+  }
+
+  pub fn readiness(&self, has_checks: bool, now: Instant) -> Readiness {
+    if self.says_down() {
+      return Readiness::Down;
+    }
+    if self.is(Mood::Good) || (!has_checks && self.is(Mood::Unproven)) {
+      return Readiness::Ready;
+    }
+    self.vitals().readiness(has_checks, now)
+  }
+
+  pub fn request_worked(&self) {
+    if self.is(Mood::Troubled) {
+      self.change(Vitals::request_worked);
+    }
+  }
+
+  /// How much of its weight it gets now, in thousandths.
+  pub fn share(&self, slow_start: Duration, now: Instant) -> u64 {
+    if slow_start.is_zero() {
+      return 1000;
+    }
+    self.vitals().share(slow_start, now)
   }
 
   /// Takes a place, unless all of them are taken.
   pub fn enter(&self, most: Option<usize>) -> bool {
     self
       .active
-      .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+      .try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
         most.is_none_or(|most| active < most).then_some(active + 1)
       })
       .is_ok()
@@ -142,7 +214,7 @@ impl Member {
     if same {
       return;
     }
-    self.state.vitals().forget_checks();
+    self.state.change(Vitals::forget_checks);
     *checks = health.map(|health| {
       // The task must not keep a server alive that no config names any more.
       let state = Arc::downgrade(&self.state);
@@ -167,7 +239,7 @@ impl Member {
     if running.as_ref().map(|(agent, _)| *agent) == agent {
       return;
     }
-    *self.state.report() = Report::default();
+    self.state.set_report(Report::default());
     *running = agent.zip(place).map(|(agent, place)| {
       let state = Arc::downgrade(&self.state);
       let line = format!("pool {pool}: {}", self.label);
@@ -183,7 +255,8 @@ impl Member {
 
   pub(crate) fn request_failed(&self, pool: &Name, passive: Passive) {
     self.state.failures.fetch_add(1, Ordering::Relaxed);
-    let change = self.state.vitals().request_failed(passive, Instant::now());
+    let failed = |vitals: &mut Vitals| vitals.request_failed(passive, Instant::now());
+    let change = self.state.change(failed);
     if change.is_some() {
       log(&format!(
         "pool {pool}: {} failed {} requests in a row, it gets a pause of {} s",
@@ -208,7 +281,7 @@ async fn check_again_and_again(
     let Some(state) = state.upgrade() else {
       return;
     };
-    let change = state.vitals().check_done(result, &health, Instant::now());
+    let change = state.change(|vitals| vitals.check_done(result, &health, Instant::now()));
     drop(state);
     match change {
       Some(Change::Down(reason)) => log(&format!("{line} is down: {reason}")),

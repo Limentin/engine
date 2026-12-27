@@ -9,7 +9,9 @@ use std::time::Duration;
 use http_body_util::BodyExt;
 use limentin_base::Name;
 use limentin_config::{Config, Field};
-use limentin_lane::{Again, Between, House, Known, Limits, Outcome, Plan, Rooms, pass_one, serve};
+use limentin_lane::{
+  Again, Between, House, Known, Limits, Now, Outcome, Plan, Rooms, pass_one, serve,
+};
 use limentin_limits::{Limiters, caps};
 use limentin_message::{Head, ToClient, WantsWebSocket, answer};
 use limentin_observe::{Logs, Requests};
@@ -24,8 +26,8 @@ use crate::reply::{Failure, Silence};
 use crate::snapshot::Snapshot;
 
 impl House for Gateway {
-  fn rooms(&self) -> Arc<dyn Rooms> {
-    self.snapshot()
+  fn rooms(&self) -> Arc<Now> {
+    self.rooms.get()
   }
 
   fn is_leaving(&self) -> bool {

@@ -24,7 +24,7 @@ mod way;
 use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -35,7 +35,7 @@ use limentin_config::{Config, Field};
 use limentin_limits::{Limiters, caps};
 use limentin_observe::{Logs, Requests};
 use limentin_upstream::{Pool, Wires};
-use limentin_workers::Buffer;
+use limentin_workers::{Apart, Buffer, Each};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use again::Again;
@@ -56,9 +56,38 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// The gateway, as far as the lane needs it.
 pub trait House: Send + Sync {
   /// What counts now. A request keeps it until it is over.
-  fn rooms(&self) -> Arc<dyn Rooms>;
+  fn rooms(&self) -> Arc<Now>;
   /// Whether the whole gateway is about to stop.
   fn is_leaving(&self) -> bool;
+}
+
+/// Each thread has its own one, because every request counts itself in and out here.
+pub type Now = Apart<Arc<dyn Rooms>>;
+
+/// Where a gateway keeps [`Now`].
+pub struct Latest(Each<RwLock<Arc<Now>>>);
+
+impl Latest {
+  pub fn new(rooms: &Arc<impl Rooms + 'static>) -> Self {
+    Self(Each::new(|| RwLock::new(now(rooms))))
+  }
+
+  pub fn set(&self, rooms: &Arc<impl Rooms + 'static>) {
+    for one in self.0.all() {
+      *one.write().unwrap_or_else(PoisonError::into_inner) = now(rooms);
+    }
+  }
+
+  #[must_use]
+  pub fn get(&self) -> Arc<Now> {
+    let mine = self.0.mine().read();
+    Arc::clone(&mine.unwrap_or_else(PoisonError::into_inner))
+  }
+}
+
+fn now(rooms: &Arc<impl Rooms + 'static>) -> Arc<Now> {
+  let rooms = Arc::clone(rooms);
+  Arc::new(Apart(rooms))
 }
 
 /// A config and what was made from it.

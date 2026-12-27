@@ -36,6 +36,15 @@ pub enum Readiness {
   Down,
 }
 
+/// Whether a request has to look closer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mood {
+  Troubled,
+  /// Nothing went wrong, but no check has said that it works.
+  Unproven,
+  Good,
+}
+
 /// Something worth a line in the log.
 #[derive(Debug, Eq, PartialEq)]
 pub enum Change {
@@ -60,6 +69,15 @@ impl Vitals {
   pub fn forget_checks(&mut self) {
     self.checked = Checked::Unknown;
     self.against = 0;
+  }
+
+  pub fn mood(&self) -> Mood {
+    let is_calm = self.failed == 0 && self.paused_until.is_none();
+    match &self.checked {
+      Checked::Unknown if is_calm => Mood::Unproven,
+      Checked::Up if is_calm => Mood::Good,
+      _ => Mood::Troubled,
+    }
   }
 
   pub fn readiness(&self, has_checks: bool, now: Instant) -> Readiness {
@@ -274,5 +292,26 @@ mod tests {
     assert_eq!(vitals.share(slow, start + SECOND * 5), 500);
     assert_eq!(vitals.share(slow, start + SECOND * 10), 1000);
     assert_eq!(vitals.share(Duration::ZERO, start), 1000);
+  }
+
+  #[test]
+  fn a_request_looks_closer_only_at_a_server_with_trouble() {
+    let now = Instant::now();
+    let mut vitals = Vitals::new(now);
+    assert_eq!(vitals.mood(), Mood::Unproven);
+    vitals.check_done(Ok(()), &health(), now);
+    assert_eq!(vitals.mood(), Mood::Good);
+    let passive = Passive {
+      failures: 3,
+      pause: SECOND,
+    };
+    vitals.request_failed(passive, now);
+    assert_eq!(vitals.mood(), Mood::Troubled);
+    vitals.request_worked();
+    assert_eq!(vitals.mood(), Mood::Good);
+    for _ in 0..3 {
+      vitals.check_done(bad(), &health(), now);
+    }
+    assert_eq!(vitals.mood(), Mood::Troubled);
   }
 }

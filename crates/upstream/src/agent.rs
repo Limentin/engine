@@ -111,7 +111,9 @@ pub async fn ask_again_and_again(
       return;
     };
     if let Ok(Ok(text)) = answer {
-      let mut report = state.report().clone();
+      let mut report = state
+        .report()
+        .map_or_else(Report::default, |now| now.clone());
       let before = report.mood.clone();
       report.read(text.lines().next().unwrap_or_default());
       if report.mood != before {
@@ -122,7 +124,7 @@ pub async fn ask_again_and_again(
         };
         log(&format!("{line}: {now}"));
       }
-      *state.report() = report;
+      state.set_report(report);
     }
     drop(state);
     sleep(agent.interval).await;

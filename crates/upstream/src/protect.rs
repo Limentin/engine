@@ -1,5 +1,6 @@
 //! What keeps a pool from being asked for more than it can do.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use limentin_config::{Adaptive, Failing};
@@ -122,26 +123,31 @@ impl Failures {
 }
 
 /// Second tries cost work when there is least of it to spare, so there are only so many of them.
-#[derive(Clone, Copy, Debug)]
-pub struct Budget(f64);
+/// In hundredths of a try. Without trouble it is full, and then nobody changes it.
+#[derive(Debug)]
+pub struct Budget(AtomicU32);
 
-const MOST_SAVED: f64 = 100.0;
+const ONE_TRY: u32 = 100;
+const MOST_SAVED: u32 = 100 * ONE_TRY;
 
 impl Budget {
   pub fn new() -> Self {
-    Self(MOST_SAVED)
+    Self(AtomicU32::new(MOST_SAVED))
   }
 
-  pub fn request(&mut self, percent: u32) {
-    self.0 = (self.0 + f64::from(percent) / 100.0).min(MOST_SAVED);
-  }
-
-  pub fn try_again(&mut self) -> bool {
-    let may = self.0 >= 1.0;
-    if may {
-      self.0 -= 1.0;
+  pub fn request(&self, percent: u32) {
+    if self.0.load(Ordering::Relaxed) < MOST_SAVED {
+      let add = |saved: u32| Some(saved.saturating_add(percent).min(MOST_SAVED));
+      let _ = self.0.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
     }
-    may
+  }
+
+  pub fn try_again(&self) -> bool {
+    let take = |saved: u32| saved.checked_sub(ONE_TRY);
+    let taken = self
+      .0
+      .try_update(Ordering::Relaxed, Ordering::Relaxed, take);
+    taken.is_ok()
   }
 }
 
@@ -196,10 +202,10 @@ mod tests {
 
   #[test]
   fn second_tries_run_out() {
-    let mut budget = Budget::new();
-    let tries = |budget: &mut Budget| (0..1000).filter(|_| budget.try_again()).count();
-    assert_eq!(tries(&mut budget), 100);
+    let budget = Budget::new();
+    let tries = |budget: &Budget| (0..1000).filter(|_| budget.try_again()).count();
+    assert_eq!(tries(&budget), 100);
     (0..100).for_each(|_| budget.request(20));
-    assert!((19..=20).contains(&tries(&mut budget)));
+    assert!((19..=20).contains(&tries(&budget)));
   }
 }

@@ -3,13 +3,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use http::StatusCode;
+use limentin_workers::Each;
 
 /// In milliseconds.
 const BUCKETS: [u32; 13] = [1, 3, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000];
 
 /// The numbers of one virtual server since the start of the gateway.
 #[derive(Default)]
-pub struct Requests {
+pub struct Requests(Each<Numbers>);
+
+#[derive(Default)]
+struct Numbers {
   /// 1xx to 5xx.
   statuses: [AtomicU64; 5],
   buckets: [AtomicU64; BUCKETS.len()],
@@ -22,24 +26,34 @@ pub struct Requests {
 
 impl Requests {
   pub fn add(&self, status: StatusCode, time: Duration, bytes: u64, finished: bool) {
+    let numbers = self.0.mine();
     let add = |number: &AtomicU64, more: u64| number.fetch_add(more, Ordering::Relaxed);
     let class = usize::from(status.as_u16() / 100).saturating_sub(1);
-    if let Some(number) = self.statuses.get(class) {
+    if let Some(number) = numbers.statuses.get(class) {
       add(number, 1);
     }
     let bucket = BUCKETS
       .iter()
       .position(|most| time <= Duration::from_millis(u64::from(*most)));
-    if let Some(number) = bucket.and_then(|bucket| self.buckets.get(bucket)) {
+    if let Some(number) = bucket.and_then(|bucket| numbers.buckets.get(bucket)) {
       add(number, 1);
     }
-    add(&self.all, 1);
+    add(&numbers.all, 1);
     add(
-      &self.microseconds,
+      &numbers.microseconds,
       u64::try_from(time.as_micros()).unwrap_or(u64::MAX),
     );
-    add(&self.bytes, bytes);
-    add(&self.unfinished, u64::from(!finished));
+    add(&numbers.bytes, bytes);
+    if !finished {
+      add(&numbers.unfinished, 1);
+    }
+  }
+
+  /// Of all threads together.
+  #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
+  fn read(&self, number: impl Fn(&Numbers) -> Option<&AtomicU64>) -> f64 {
+    let all = self.0.all().filter_map(number);
+    all.map(|one| one.load(Ordering::Relaxed)).sum::<u64>() as f64
   }
 }
 
@@ -165,18 +179,16 @@ impl Page {
   }
 
   /// The numbers of all virtual servers.
-  #[expect(clippy::cast_precision_loss, reason = "nobody counts that far")]
   pub fn requests(&mut self, servers: &[(&str, &Requests)]) {
-    let read = |number: &AtomicU64| number.load(Ordering::Relaxed) as f64;
     for (name, numbers) in servers {
-      for (class, number) in (1..).zip(&numbers.statuses) {
+      for class in 1..=5 {
         let labels = [("virtual_server", *name), ("status", &format!("{class}xx"))];
         self.add(
           "answers_total",
           "counter",
           "Answers by status.",
           &labels,
-          read(number),
+          numbers.read(|one| one.statuses.get(class - 1)),
         );
       }
     }
@@ -188,7 +200,7 @@ impl Page {
         "counter",
         help,
         &labels,
-        read(&numbers.bytes),
+        numbers.read(|one| Some(&one.bytes)),
       );
     }
     for (name, numbers) in servers {
@@ -199,7 +211,7 @@ impl Page {
         "counter",
         help,
         &labels,
-        read(&numbers.unfinished),
+        numbers.read(|one| Some(&one.unfinished)),
       );
     }
     let seconds = "request_seconds";
@@ -210,17 +222,17 @@ impl Page {
         "Time until the client had its whole answer.",
       );
       let mut sum = 0.0;
-      for (most, number) in BUCKETS.iter().zip(&numbers.buckets) {
-        sum += read(number);
+      for (place, most) in BUCKETS.iter().enumerate() {
+        sum += numbers.read(|one| one.buckets.get(place));
         let most = (f64::from(*most) / 1000.0).to_string();
         let labels = [("virtual_server", *name), ("le", &most)];
         self.line("request_seconds_bucket", &labels, sum);
       }
-      let all = read(&numbers.all);
+      let all = numbers.read(|one| Some(&one.all));
       let labels = [("virtual_server", *name), ("le", "+Inf")];
       self.line("request_seconds_bucket", &labels, all);
       let labels = [("virtual_server", *name)];
-      let time = read(&numbers.microseconds) / 1_000_000.0;
+      let time = numbers.read(|one| Some(&one.microseconds)) / 1_000_000.0;
       self.line("request_seconds_sum", &labels, time);
       self.line("request_seconds_count", &labels, all);
     }

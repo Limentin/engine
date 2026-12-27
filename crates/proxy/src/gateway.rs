@@ -35,6 +35,8 @@ const WARN_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// The running gateway: its config, and the addresses it has open.
 pub struct Gateway {
   snapshot: RwLock<Arc<Snapshot>>,
+  /// The same for the lane.
+  pub(crate) rooms: limentin_lane::Latest,
   /// Held while a config is applied, so that two never mix.
   addresses: Mutex<Addresses>,
   pub(crate) places: Places,
@@ -105,13 +107,14 @@ impl Gateway {
   pub async fn prepare(config: Config, before: Before) -> Result<Arc<Self>, String> {
     let places = Places::new(config.limits.connections);
     let udp_places = Places::new(config.limits.udp_sessions);
-    let snapshot = Snapshot::new(config, None).await?;
+    let snapshot = Arc::new(Snapshot::new(config, None).await?);
     let mut run = fastrand::u64(..).to_be_bytes();
     if let (Some(first), Some(older)) = (run.first_mut(), before.run) {
       *first = older.first().map_or(0, |older| older.wrapping_add(1));
     }
     let gateway = Arc::new(Self {
-      snapshot: RwLock::new(Arc::new(snapshot)),
+      rooms: limentin_lane::Latest::new(&snapshot),
+      snapshot: RwLock::new(snapshot),
       addresses: Mutex::new(Addresses::default()),
       places,
       udp_places,
@@ -323,6 +326,7 @@ impl Gateway {
       .snapshot
       .write()
       .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
+    self.rooms.set(&new);
     old.make_way_for(&new);
     if let Some(metrics) = metrics {
       if let Some(open) = &metrics {

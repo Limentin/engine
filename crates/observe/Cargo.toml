@@ -11,6 +11,7 @@ http.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-expression.workspace = true
+limentin-workers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

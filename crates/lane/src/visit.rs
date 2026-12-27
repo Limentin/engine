@@ -96,7 +96,7 @@ where
     Read::Whole(request) => request,
   };
   let rooms = house.rooms();
-  let Some(ready) = prepare(&request, &*rooms, between) else {
+  let Some(ready) = prepare(&request, &*rooms.0, between) else {
     return Step::Unusual;
   };
   let length = usize::try_from(request.length).ok();
@@ -132,7 +132,7 @@ pub async fn pass_one<T: ToClient>(
     let request = take_apart(&head, &mut headers);
     let rooms = house.rooms();
     let ready = request.as_ref();
-    let ready = ready.and_then(|request| prepare(request, &*rooms, between));
+    let ready = ready.and_then(|request| prepare(request, &*rooms.0, between));
     let mut clock = Clock::default();
     if let (Some(request), Some(ready)) = (&request, ready)
       && request.length <= LONGEST as u64

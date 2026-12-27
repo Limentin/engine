@@ -238,7 +238,7 @@ allowed_external_dependencies = ["regex"]
 name = "limentin-limits"
 path = "crates/limits"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-workers"]
 allowed_external_dependencies = ["http", "tokio"]
 
 [[packages]]
@@ -318,7 +318,7 @@ allowed_external_dependencies = [
 name = "limentin-observe"
 path = "crates/observe"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-workers"]
 allowed_external_dependencies = ["fastrand", "http", "serde", "serde_json", "tokio"]
 
 [[packages]]

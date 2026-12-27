@@ -6,6 +6,7 @@
 //! more than it brings for work as short as passing on a request (`bench/README.md`).
 
 mod buffer;
+mod each;
 
 use std::cell::Cell;
 use std::future::pending;
@@ -17,6 +18,7 @@ use tokio::runtime::{Builder, Handle};
 use tokio::task::JoinHandle;
 
 pub use buffer::Buffer;
+pub use each::{Apart, Each};
 
 /// One of the threads.
 pub struct Worker {
