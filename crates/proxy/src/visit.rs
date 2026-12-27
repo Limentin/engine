@@ -68,7 +68,11 @@ pub struct Visit<'a> {
   pub checked: Option<Box<Checked<'a>>>,
   copies: Vec<&'a Name>,
   /// What to do with the answer, and what the condition had found.
-  for_answer: Vec<(&'a Action, Found)>,
+  pub for_answer: Vec<(&'a Action, Found)>,
+  /// The name of the next route. Without one, the path decides.
+  pub goes_to: Option<&'a Name>,
+  /// Whether an answer has sent the request to another route.
+  pub has_gone_on: bool,
   /// They last until the answer is through.
   pub guards: Vec<Guard>,
   pub speeds: Vec<Speed>,
@@ -85,6 +89,8 @@ pub enum Next {
   MoreRules,
   /// To the backend, without any other rule.
   Backend,
+  /// To the route that `goes_to` says.
+  Jump,
   Answer(Reply),
 }
 
@@ -116,6 +122,8 @@ impl<'a> Visit<'a> {
       answer_until: None,
       copies: Vec::new(),
       for_answer: Vec::new(),
+      goes_to: None,
+      has_gone_on: false,
       guards: Vec::new(),
       speeds: Vec::new(),
       plugins: Vec::new(),
@@ -141,6 +149,9 @@ impl<'a> Visit<'a> {
         if let Some(reply) = self.act(action, &found).await? {
           return Ok(Next::Answer(reply));
         }
+      }
+      if rule.jump().is_some() {
+        return Ok(Next::Jump);
       }
       if rule.last {
         return Ok(Next::Backend);
@@ -234,23 +245,15 @@ impl<'a> Visit<'a> {
       Action::Password(password) => Box::pin(self.ask_password(password)).await?,
       Action::Ask(ask) => return Box::pin(self.ask_service(ask, found)).await,
       Action::Count(name) => self.count(name),
-      // The config allows it only for streams.
-      Action::Refuse => return Err(Failure::new(StatusCode::FORBIDDEN, "refused")),
+      Action::Refuse => return Ok(Some(Reply::silence())),
+      Action::GoTo(to) => self.go_to(to, found)?,
       Action::Header(change) => {
         let value = change.value().map(|value| value.fill(&self.known, found));
         if !change_header(&mut self.parts.headers, change, value.as_deref()) {
           return Err(Failure::bad_request("a header would not be valid"));
         }
       }
-      Action::Rewrite(to) => {
-        let (path, query) = self.path(to, found)?;
-        self.known.path = path;
-        // The one of the client stays, unless the rule has its own.
-        if to.text().contains('?') {
-          self.known.query = query;
-        }
-        self.is_rewritten = true;
-      }
+      Action::Rewrite(to) => self.rewrite(to, found)?,
       Action::Pool(pool) => self.pool = Some(pool),
       Action::Cache(caching) => self.caching = Some(caching),
       Action::Timeouts(timeouts) => {
@@ -285,6 +288,17 @@ impl<'a> Visit<'a> {
       }
     }
     Ok(None)
+  }
+
+  pub fn rewrite(&mut self, to: &Template, found: &Found) -> Result<(), Failure> {
+    let (path, query) = self.path(to, found)?;
+    self.known.path = path;
+    // The one of the client stays, unless the rule has its own.
+    if to.has_query() {
+      self.known.query = query;
+    }
+    self.is_rewritten = true;
+    Ok(())
   }
 
   fn limit(&mut self, name: &Name) -> Result<(), Failure> {
@@ -444,13 +458,10 @@ impl<'a> Visit<'a> {
     let bad = || Failure::bad_request("the path is not valid");
     let filled = to.fill(&self.known, found);
     // Only a `?` of the config starts a query. One from the client has to be encoded.
-    let (path, query) = if to.text().contains('?') {
-      let (path, query) = filled.split_once('?').ok_or_else(bad)?;
-      (path, Some(query.to_owned()))
-    } else if filled.contains('?') {
-      return Err(bad());
-    } else {
-      (&*filled, None)
+    let (path, query) = match filled.split_once('?') {
+      Some((path, query)) if to.has_query() => (path, Some(query.to_owned())),
+      Some(_) => return Err(bad()),
+      None => (&*filled, None),
     };
     let path = clean_path(path).map_err(|_| bad())?;
     let query = query.filter(|query| !query.is_empty());
@@ -479,9 +490,11 @@ impl<'a> Visit<'a> {
       AnswerBody::File(file) => full(self.snapshot.answer_file(file).unwrap_or_default()),
     };
     let mut response = Response::new(body);
-    *response.status_mut() = answer.status;
-    let kind = answer.content_type.clone();
-    response.headers_mut().insert(header::CONTENT_TYPE, kind);
+    *response.status_mut() = answer.status.unwrap_or_default();
+    if response.status() != StatusCode::NO_CONTENT {
+      let kind = answer.content_type.clone();
+      response.headers_mut().insert(header::CONTENT_TYPE, kind);
+    }
     response
   }
 
@@ -563,7 +576,7 @@ impl<'a> Visit<'a> {
       _ => reply,
     };
     let headers = reply.response.headers_mut();
-    std::mem::take(&mut self.extra).add_to(headers);
+    std::mem::take(&mut self.extra).add_to(reply.status, headers);
     let mut is_fixed = false;
     for (action, found) in &changes {
       match action {
@@ -612,7 +625,11 @@ impl<'a> Visit<'a> {
   async fn replace(&mut self, action: &Action, found: &Found, before: Reply) -> Reply {
     let new = match action {
       Action::Redirect(to, status) => self.redirect(to, *status, found).map(Reply::own),
-      Action::Answer(answer) => Ok(Reply::own(self.own_answer(answer, found))),
+      Action::Answer(answer) => {
+        let mut response = self.own_answer(answer, found);
+        *response.status_mut() = answer.status.unwrap_or(before.status);
+        Ok(Reply::own(response))
+      }
       Action::Fetch(fetch) => {
         let reply = self.fetch(&fetch.pool, &fetch.path, found).await;
         reply.map(|mut reply| {
@@ -645,7 +662,7 @@ impl<'a> Visit<'a> {
 }
 
 /// Reads what is left of an answer that nobody needs, unless it is long.
-async fn drain(mut body: Body, limit: Duration) {
+pub async fn drain(mut body: Body, limit: Duration) {
   let read = async {
     let mut length = 0;
     while let Some(Ok(frame)) = body.frame().await {

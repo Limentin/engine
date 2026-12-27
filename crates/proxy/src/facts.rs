@@ -40,6 +40,8 @@ pub struct Known {
   pub query: Option<String>,
   pub sent_path: String,
   pub sent_query: Option<String>,
+  /// As it came.
+  uri: http::Uri,
   pub virtual_server: Option<Name>,
   pub route: Option<String>,
   pub client: IpAddr,
@@ -106,6 +108,19 @@ pub struct Answered {
 }
 
 impl Known {
+  /// Path and query as they came, without the secrets that were for the gateway.
+  pub fn sent_target(&self) -> Cow<'_, str> {
+    let path = self.uri.path();
+    match &self.sent_query {
+      None => Cow::Borrowed(path),
+      Some(query) => Cow::Owned(format!("{path}?{query}")),
+    }
+  }
+
+  fn some_query(&self) -> Option<&str> {
+    self.query.as_deref().filter(|query| !query.is_empty())
+  }
+
   /// Before anybody has looked at the host and the path.
   pub fn new(snapshot: Arc<Snapshot>, ends: Arc<Ends>, parts: &Parts, client: &Client) -> Self {
     let path = parts.uri.path().to_owned();
@@ -118,6 +133,7 @@ impl Known {
       host: String::new(),
       sent_path: path.clone(),
       sent_query: query.clone(),
+      uri: parts.uri.clone(),
       path,
       query,
       virtual_server: None,
@@ -246,6 +262,9 @@ impl Facts for Known {
       Field::BytesSent => Cow::Owned(self.end.as_ref()?.bytes.to_string()),
       Field::Finished => yes(self.end.as_ref().is_some_and(|end| end.finished)),
       Field::Query => Cow::Borrowed(self.query.as_deref()?),
+      Field::WithQuery => Cow::Owned(format!("?{}", self.some_query()?)),
+      Field::AndQuery => Cow::Owned(format!("&{}", self.some_query()?)),
+      Field::SentTarget => self.sent_target(),
       Field::Scheme => Cow::Borrowed(self.scheme),
       Field::Protocol => Cow::Borrowed("http"),
       // Nobody counts the body of a request.
@@ -344,6 +363,7 @@ pub fn look_up<'a>(
         TimePart::Weekday => Cow::Borrowed(now.weekday()),
         TimePart::Date => Cow::Owned(now.date()),
         TimePart::Stamp => Cow::Owned(now.stamp()),
+        TimePart::Unix => Cow::Owned(now.unix()),
       }
     }
     Field::Table(name) => {

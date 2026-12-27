@@ -1,13 +1,12 @@
 //! The way of one device, from its first message to its goodbye.
 
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use http::{HeaderMap, StatusCode};
-use limentin_base::{Name, QuietLog};
+use limentin_base::{Name, Place, QuietLog};
 use limentin_client::write_header;
 use limentin_config::{Action, Mqtt, SameBrokerBy};
 use limentin_expression::Found;
@@ -265,7 +264,7 @@ async fn meet(
   let key = key.filter(|key| !key.is_empty());
   let retry = pool.retry();
   let start = Instant::now();
-  let mut tried: Vec<SocketAddr> = Vec::new();
+  let mut tried: Vec<Place> = Vec::new();
   loop {
     let ask = Ask {
       client: client.ip(),
@@ -322,7 +321,7 @@ async fn meet(
 
 /// Waits until the broker of a device has to go, and then for the turn of this device. All at once,
 /// the devices would run over the other brokers.
-async fn broker_leaves(house: &dyn House, config: &Mqtt, pool: &Name, server: SocketAddr) {
+async fn broker_leaves(house: &dyn House, config: &Mqtt, pool: &Name, server: Place) {
   let has_to_go = || {
     // When the gateway itself stops, others say so.
     let rooms = house.rooms()?;

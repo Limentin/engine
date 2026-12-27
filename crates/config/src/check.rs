@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::uri::Authority;
 use http::{HeaderName, StatusCode};
-use limentin_base::Name;
-use limentin_expression::{Field, Template};
+use limentin_base::{Name, UnixSocket};
+use limentin_expression::{Field, Moment, Template};
 
 pub use limentin_config_rules::basics::{
   ConfigError, Result, above_zero, check_name, count, seconds, wrong,
@@ -32,17 +33,19 @@ use crate::cluster::check_cluster;
 use crate::dns::{
   check_dns, check_dns_pools, check_gateways, check_sites, check_zones, streams_of,
 };
+use crate::fastcgi::{check_fastcgi, check_kind, check_params, check_uses};
 use crate::files::check_files;
 use crate::filter::{check_bots, check_filter};
 use crate::forward::{check_forward_proxy, check_places};
 use crate::mqtt::{check_mqtt, check_mqtt_places};
+use crate::route::{check_fits, check_jumps, check_route_name};
 use crate::{
   Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
-  Coding, Compression, Config, Counter, Credentials, Failing, Filter, HostPattern, Http3, Key,
-  Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
-  PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerState, SignIn,
-  Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, Transparent, UdpListener,
-  Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
+  Coding, Compression, Config, Counter, Credentials, Failing, Filter, Fits, HostPattern, Http3,
+  Key, Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
+  PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerName, ServerState,
+  SignIn, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, Transparent,
+  UdpListener, Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -110,6 +113,13 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     filters,
     bots,
   } = names;
+  for pool in &pools {
+    let params = pool.fastcgi.iter().flat_map(|fastcgi| &fastcgi.params);
+    for (name, value) in params {
+      let place = format!("pool {}: fastcgi: {name}", pool.name);
+      known.fields(&place, value.fields())?;
+    }
+  }
 
   let mut names = HashSet::new();
   let mut taken = HashSet::new();
@@ -120,6 +130,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
       route.max_request_bytes.get_or_insert(general);
     }
     let server = check_virtual_server(server, &known)?;
+    check_jumps(&server)?;
     if !names.insert(server.name.clone()) {
       return wrong(format!("two virtual servers are named {}", server.name));
     }
@@ -130,7 +141,8 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
       server.hosts.iter().cloned().map(Some).collect()
     };
     for listen in &server.listen {
-      for host in &hosts {
+      let default = server.default_on.contains(listen).then_some(None);
+      for host in hosts.iter().chain(&default) {
         if server.enabled && !taken.insert((*listen, host.clone())) {
           return wrong(format!(
             "virtual server {}: another one, or itself, already has one of its hosts on {listen}",
@@ -222,6 +234,8 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   let mcp = check_mcp(file.mcp, &known)?;
   check_ai_pools(&ai_providers, &mcp, &pools)?;
   check_pickers(&pools)?;
+  check_uses(&pools, &virtual_servers, &streams)?;
+  check_params(&pools, &known)?;
   for server in &virtual_servers {
     for route in &server.routes {
       let ways = [
@@ -463,6 +477,9 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
   };
   let tables: Vec<Table> = tables.into_iter().map(check_table).collect::<Result<_>>()?;
   for table in &tables {
+    if table.by.moment() == Moment::Answer {
+      names.about_answers.insert(table.name.clone());
+    }
     once(
       "tables",
       names.tables.insert(table.name.clone()),
@@ -1080,7 +1097,11 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
       "{what}: a health check with grpc needs http2 = true"
     ));
   }
-  Ok(Pool {
+  let pool = Pool {
+    fastcgi: pool
+      .fastcgi
+      .map(|fastcgi| check_fastcgi(&what, fastcgi).map(Arc::new))
+      .transpose()?,
     source: check_source(&what, pool.source)?,
     agent: pool
       .agent
@@ -1161,7 +1182,9 @@ fn check_pool(pool: file::Pool) -> Result<Pool> {
     },
     resolve_every: seconds(&format!("{what}: resolve_seconds"), pool.resolve_seconds)?,
     name,
-  })
+  };
+  check_kind(&what, &pool)?;
+  Ok(pool)
 }
 
 fn check_compression(server: &Name, compression: file::Compression) -> Result<Compression> {
@@ -1203,11 +1226,21 @@ fn check_server(what: &str, server: file::TextOr<file::Server>) -> Result<Server
     },
   };
   let text = &server.address;
-  let address = match text.to_ascii_lowercase().parse::<Authority>() {
-    Ok(address) if address.port_u16().is_some_and(|port| port > 0) && !text.contains('@') => {
-      address
-    }
-    _ => return wrong(format!("{what}: {text:?} is not a server, write host:port")),
+  let address = match text.strip_prefix("unix:") {
+    Some(path) => match UnixSocket::new(path) {
+      Some(socket) => ServerName::Unix(socket),
+      None => {
+        return wrong(format!(
+          "{what}: {text:?} needs a whole path of at most 103 characters, such as unix:/run/app.sock"
+        ));
+      }
+    },
+    None => match text.to_ascii_lowercase().parse::<Authority>() {
+      Ok(address) if address.port_u16().is_some_and(|port| port > 0) && !text.contains('@') => {
+        ServerName::Host(address)
+      }
+      _ => return wrong(format!("{what}: {text:?} is not a server, write host:port")),
+    },
   };
   let what = format!("{what}: {address}");
   if !(1..=LARGEST_WEIGHT).contains(&server.weight) {
@@ -1325,7 +1358,7 @@ fn check_virtual_server(server: file::VirtualServer, known: &Names) -> Result<Vi
   }
   Ok(VirtualServer {
     routes: check_routes(&name, server.routes, known)?,
-    rules: known.http_rules(
+    rules: known.rules(
       &format!("virtual server {name}"),
       &server.policies,
       server.rules,
@@ -1342,6 +1375,7 @@ fn check_virtual_server(server: file::VirtualServer, known: &Names) -> Result<Vi
       }
       cookie => cookie,
     },
+    default_on: check_default(&what, &server.default_on.0, &listen, &hosts)?,
     listen,
     enabled: server.enabled,
     hosts,
@@ -1367,7 +1401,7 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       "virtual server {server}: it needs at least one route"
     ));
   }
-  let mut paths = HashSet::new();
+  let (mut paths, mut names) = (HashSet::new(), HashSet::new());
   let mut routes = Vec::new();
   for route in written {
     let pool = match &route.pool {
@@ -1379,34 +1413,54 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
         "virtual server {server}: there is no pool named {pool}"
       ));
     }
-    let mut path = check_path(server, &route.path)?;
-    if route.exact {
-      if route.strip_prefix {
-        return wrong(format!(
-          "virtual server {server}: route {path}: strip_prefix makes no sense for an exact path"
-        ));
-      }
-      path.clone_from(&route.path);
-    }
-    if !paths.insert((route.exact, path.clone())) {
+    let fits = check_fits(server, &route)?;
+    let name = check_route_name(&route)?;
+    let path = match (&fits, &name) {
+      (Fits::Nothing, Some(name)) => name.to_string(),
+      _ => fits.to_string(),
+    };
+    if !matches!(fits, Fits::Nothing)
+      && !paths.insert((matches!(fits, Fits::Exact(_)), path.clone()))
+    {
       return wrong(format!(
         "virtual server {server}: two routes have the path {path}"
       ));
     }
+    if let Some(name) = &name
+      && !names.insert(name.clone())
+    {
+      return wrong(format!(
+        "virtual server {server}: two routes have the name {name}"
+      ));
+    }
     let place = format!("virtual server {server}: route {path}");
-    let rules = known.http_rules(&place, &route.policies, route.rules)?;
+    let rules = known.rules(&place, &route.policies, route.rules)?;
     let answers = |rule: &Rule| {
       let mut actions = rule.actions.iter();
       rule.when.is_none()
         && actions.any(|action| {
           matches!(
             action,
-            Action::Pool(_) | Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_)
+            Action::Pool(_)
+              | Action::Redirect(..)
+              | Action::Answer(_)
+              | Action::Fetch(_)
+              | Action::GoTo(_)
+              | Action::Refuse
           )
         })
     };
-    let files = route.files.map(|files| check_files(&place, files));
+    let files = route.files.map(|files| check_files(known, &place, files));
     let files = files.transpose()?;
+    if pool.is_some()
+      && files
+        .as_ref()
+        .is_some_and(|files| files.otherwise.is_some())
+    {
+      return wrong(format!(
+        "{place}: what isn't in files goes to the pool or to otherwise, not to both"
+      ));
+    }
     let ways = [&route.mqtt, &route.ai, &route.mcp, &route.dns];
     let ways = ways.iter().filter(|way| way.is_some()).count() + usize::from(route.admin);
     if ways > 1 {
@@ -1423,7 +1477,10 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     routes.push(Route {
       rules,
       path,
-      exact: route.exact,
+      fits,
+      before_matches: route.before_matches,
+      internal: route.internal,
+      name,
       pool,
       files,
       strip_prefix: route.strip_prefix,
@@ -1463,6 +1520,27 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     });
   }
   Ok(routes)
+}
+
+fn check_default(
+  what: &str,
+  texts: &[String],
+  listen: &[SocketAddr],
+  hosts: &[HostPattern],
+) -> Result<Vec<SocketAddr>> {
+  if texts.is_empty() {
+    return Ok(Vec::new());
+  }
+  if hosts.is_empty() {
+    return wrong(format!(
+      "{what}: without hosts it takes every host anyway, so leave out default_on"
+    ));
+  }
+  let addresses = check_listen(&format!("{what}: default_on"), texts)?;
+  match addresses.iter().find(|one| !listen.contains(one)) {
+    Some(other) => wrong(format!("{what}: default_on: it doesn't listen on {other}")),
+    None => Ok(addresses),
+  }
 }
 
 pub fn check_hosts(what: &str, texts: &[String]) -> Result<Vec<HostPattern>> {
@@ -1505,7 +1583,7 @@ pub fn check_host(text: &str) -> Option<HostPattern> {
   })
 }
 
-fn check_path(server: &Name, text: &str) -> Result<String> {
+pub fn check_path(server: &Name, text: &str) -> Result<String> {
   let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&b);
   let segments_fine = !text
     .split('/')
@@ -1551,7 +1629,6 @@ fn check_limits(limits: &file::Limits) -> Result<Limits> {
 
 #[cfg(test)]
 mod tests {
-  use limentin_expression::Moment;
 
   use super::*;
 

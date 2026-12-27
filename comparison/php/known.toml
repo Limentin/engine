@@ -1,0 +1,16 @@
+# Differences that we want. `limentin compare` knows some more, such as `Vary`.
+
+[[known]]
+requests = '^GET /wp-includes/$'
+difference = "status 403, now 200"
+why = "a folder without an index is a page of the site too. The report of the import says it"
+
+[[known]]
+requests = '^GET /wp-content/uploads$'
+difference = "status 301, now 200"
+why = "a folder without an index is a page of the site too. The report of the import says it"
+
+[[known]]
+requests = 'file=none\.txt$'
+difference = 'header content-type: "text/html; charset=UTF-8", now "text/html"'
+why = "the script spoke about its file, and this is the page for missing ones"

@@ -66,7 +66,7 @@ pub fn check_plugin(plugin: file::Plugin, signers: &[PathBuf], names: &Names) ->
   let mut facts = Vec::new();
   for (fact, text) in plugin.facts {
     let template: Template = names.template(&format!("{what}: fact {fact}"), &text)?;
-    if template.moment() == Moment::End || template.moment() == Moment::Body {
+    if [Moment::End, Moment::Body].contains(&template.moment()) {
       return wrong(format!(
         "{what}: fact {fact} is something that nobody knows when the plugin runs"
       ));

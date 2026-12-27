@@ -11,20 +11,24 @@ mod check_stream;
 mod check_webrtc;
 mod cluster;
 mod dns;
+mod fastcgi;
 mod forward;
 mod mqtt;
 mod observe;
+mod route;
 mod stream;
 mod webrtc;
 
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
+pub use limentin_base::{Place, UnixSocket};
 use limentin_config_rules::{access, cache, check_plugin, check_rule, files, filter, rule};
 
 pub use limentin_config_file::SECRETS;
@@ -39,18 +43,23 @@ pub use ai::{Ai, Budget, Mcp, McpTools, Model, Most, Pattern, Picker, Price, Pro
 pub use check::ConfigError;
 pub use cluster::{Cluster, Members, SharedAddress};
 pub use dns::{Dns, DnsAnswer, DnsCache, DnsCode, DnsName, DnsSite, DnsZone, Site};
+pub use fastcgi::FastCgi;
 pub use forward::{Allow, ForwardProxy, NextProxy, ProxySignIn, Transparent};
 pub use limentin_config_rules::{
   Action, Algorithm, Answer, AnswerBody, AnswerCheck, Api, ApiKeys, Ask, Attacks, Bots, Buffering,
   Cache, Caching, Challenge, Coding, Compression, CookieChange, Copy, Cors, Counter,
   CredentialKind, Credentials, Disk, Exception, Fault, Fetch, Files, Filter, FilterField,
-  FilterMode, HeaderChange, Issuer, KnownBot, Limiter, LogTarget, Longer, Origin, Password, Period,
-  Plugin, PluginFile, PluginKind, PluginService, Quota, Rate, Rule, RuleChoice, SecurityHeaders,
-  Share, SignIn, SignedLink, Split, Table, TableKind, Timeouts, TokenKeys, Tokens, read_range,
+  FilterMode, GoTo, HeaderChange, Issuer, KnownBot, Limiter, LogTarget, Longer, Origin, Password,
+  Period, Plugin, PluginFile, PluginKind, PluginService, Quota, Rate, Rule, RuleChoice,
+  SecurityHeaders, Share, SignIn, SignedLink, Split, Table, TableKind, Timeouts, TokenKeys, Tokens,
+  read_range,
 };
-pub use limentin_expression::{Condition, Field, Moment, Network, Template, is_public};
+pub use limentin_expression::{
+  Condition, Field, Moment, Network, RegularExpression, Template, is_public,
+};
 pub use mqtt::{BrokerLogin, Mqtt, MqttGroup, SameBrokerBy};
 pub use observe::{AccessLog, LogFormat, Sessions, Traces};
+pub use route::Fits;
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 pub use webrtc::{Relay, WebRtc};
 
@@ -114,6 +123,8 @@ pub struct VirtualServer {
   pub enabled: bool,
   /// Empty: every host that no other virtual server on this address names.
   pub hosts: Vec<HostPattern>,
+  /// Where it takes every other host too, although it names some.
+  pub default_on: Vec<SocketAddr>,
   pub routes: Vec<Route>,
   /// They run before a route is chosen.
   pub rules: Vec<Rule>,
@@ -278,12 +289,25 @@ pub enum HostPattern {
   Below(String),
 }
 
+impl HostPattern {
+  /// `None` if it is no name of a host.
+  #[must_use]
+  pub fn parse(text: &str) -> Option<Self> {
+    check::check_host(text)
+  }
+}
+
 #[derive(Clone, Debug)]
 pub struct Route {
-  /// Starts with a slash and doesn't end with one, except `/` itself.
+  /// How it is called in logs and messages: its path, its regular expression or its name.
   pub path: String,
-  /// Only this path, and nothing below it. Such a path may end with a slash.
-  pub exact: bool,
+  pub fits: Fits,
+  /// When its path is the longest one that fits, no regular expression is tried.
+  pub before_matches: bool,
+  /// Clients can't ask for it. Only rules, files and answers send requests here.
+  pub internal: bool,
+  /// For rules and files that send requests on to it.
+  pub name: Option<Name>,
   /// Without it and `files`, its rules always give the answer.
   pub pool: Option<Name>,
   /// Comes first. The pool gets what isn't there.
@@ -357,6 +381,8 @@ pub struct Pool {
   pub agent: Option<Agent>,
   /// Somebody else who chooses the server for each request.
   pub picker: Option<Picker>,
+  /// The servers speak `FastCGI` and not HTTP.
+  pub fastcgi: Option<Arc<FastCgi>>,
 }
 
 /// Whether the servers of a pool speak HTTP/3, on the same port number as TCP.
@@ -415,8 +441,7 @@ pub struct PoolTls {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Server {
-  /// Always with a port.
-  pub address: Authority,
+  pub address: ServerName,
   /// 1 to 1000.
   pub weight: u32,
   /// Servers of group 0 work first, the others wait until they are needed.
@@ -424,6 +449,55 @@ pub struct Server {
   /// Requests at the same time.
   pub connections: Option<usize>,
   pub state: ServerState,
+}
+
+/// How the config names a server.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum ServerName {
+  /// A name or an address, always with a port.
+  Host(Authority),
+  /// On this computer.
+  Unix(UnixSocket),
+}
+
+impl ServerName {
+  /// What the server is called in requests, if they don't name a host themselves.
+  #[must_use]
+  pub fn authority(&self) -> Authority {
+    match self {
+      Self::Host(host) => host.clone(),
+      Self::Unix(_) => LOCALHOST.clone(),
+    }
+  }
+
+  /// The same without the port.
+  #[must_use]
+  pub fn host(&self) -> &str {
+    match self {
+      Self::Host(host) => host.host(),
+      Self::Unix(_) => LOCALHOST.host(),
+    }
+  }
+
+  /// Where it is, unless it is a name that has to be looked up.
+  #[must_use]
+  pub fn place(&self) -> Option<Place> {
+    match self {
+      Self::Host(host) => host.as_str().parse().ok().map(Place::Ip),
+      Self::Unix(socket) => Some(Place::Unix(*socket)),
+    }
+  }
+}
+
+static LOCALHOST: LazyLock<Authority> = LazyLock::new(|| Authority::from_static("localhost"));
+
+impl fmt::Display for ServerName {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Host(host) => host.fmt(f),
+      Self::Unix(socket) => socket.fmt(f),
+    }
+  }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

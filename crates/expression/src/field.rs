@@ -16,6 +16,11 @@ pub enum Field {
   Route,
   /// All of it, without the `?`.
   Query,
+  /// The same with a `?` or a `&` in front, or nothing if there is none.
+  WithQuery,
+  AndQuery,
+  /// Path and query as they came, before any rule changed them.
+  SentTarget,
   /// `http` or `https`.
   Scheme,
   /// `1.1` or `2`.
@@ -158,6 +163,8 @@ pub enum TimePart {
   Date,
   /// `2026-12-26T09:30:00.123Z`.
   Stamp,
+  /// Seconds since 1970: `1766741400.123`.
+  Unix,
 }
 
 /// When something is known.
@@ -174,7 +181,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 76] = [
+const PLAIN: [(&str, Field); 80] = [
   ("bot", Field::Bot),
   ("filter.result", Field::FilterResult),
   ("filter.score", Field::FilterScore),
@@ -230,6 +237,9 @@ const PLAIN: [(&str, Field); 76] = [
   ("call.server_ms", Field::CallServerTime),
   ("call.end", Field::CallEnd),
   ("query", Field::Query),
+  ("with_query", Field::WithQuery),
+  ("and_query", Field::AndQuery),
+  ("sent_target", Field::SentTarget),
   ("scheme", Field::Scheme),
   ("version", Field::Version),
   ("protocol", Field::Protocol),
@@ -251,12 +261,13 @@ const PLAIN: [(&str, Field); 76] = [
   ("time.weekday", Field::Time(TimePart::Weekday)),
   ("time.stamp", Field::Time(TimePart::Stamp)),
   ("time.date", Field::Time(TimePart::Date)),
+  ("time.unix", Field::Time(TimePart::Unix)),
 ];
 
-const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
+const KNOWN: &str = "method, host, path, sent_path, sent_target, virtual_server, route, query, with_query, and_query, scheme, version, protocol, client, port, request_id, trace_id, random, \
 visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, dns.name, dns.type, dns.client, dns.answer, dns.from, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, tls.client_name, time.hour, \
-time.minute, time.weekday, time.date and time.stamp";
+time.minute, time.weekday, time.date, time.unix and time.stamp";
 
 impl Field {
   pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {

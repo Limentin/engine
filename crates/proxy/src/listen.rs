@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
@@ -25,7 +24,7 @@ use tokio_io_timeout::TimeoutStream;
 
 use crate::forward::{Ends, Guard, answer};
 use crate::gateway::Gateway;
-use crate::reply::plain_answer;
+use crate::reply::{Silence, plain_answer};
 use crate::{devices, streams, tunnels};
 
 /// The largest head of a request, in bytes.
@@ -434,7 +433,11 @@ where
           let headers = response.headers_mut();
           headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        Ok::<_, Infallible>(response.map(|body| hold(body, busy)))
+        // An error ends the connection, or the stream of HTTP/2.
+        match response.extensions().get::<Silence>() {
+          Some(silence) => Err(*silence),
+          None => Ok(response.map(|body| hold(body, busy))),
+        }
       }
     })
   };

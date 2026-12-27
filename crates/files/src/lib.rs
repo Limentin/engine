@@ -39,6 +39,8 @@ pub enum Found {
   Answer(Response<FileBody>),
   /// There is nothing at this path that may be seen.
   Nothing,
+  /// A folder whose index is this script, which the gateway can't run itself.
+  Script(String),
   /// Something is there, but the gateway can't read it. The text is for its log.
   Trouble(String),
 }

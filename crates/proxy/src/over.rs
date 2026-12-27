@@ -66,7 +66,7 @@ impl Host for Keeper {
   }
 
   fn dial(&self, server: SocketAddr, client: SocketAddr) -> io::Result<UdpSocket> {
-    self.dial.open_udp(server, Some(client))
+    self.dial.open_udp(server.into(), Some(client))
   }
 
   fn is_over(&self, report: &Report) {

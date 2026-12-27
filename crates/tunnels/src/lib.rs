@@ -119,7 +119,7 @@ impl ForwardProxies {
         http2: false,
         timeout: config.limits.connect_timeout,
         source: one.source.clone(),
-        http3: None,
+        other: None,
       };
       let next = one.next.as_ref().map(|next| {
         let dial = Dial {

@@ -1,19 +1,22 @@
 //! How requests get to the servers of a pool: over TCP, or over QUIC as long as that works.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::Request;
 use http_body_util::BodyExt;
+use limentin_base::Place;
 use limentin_config::{Pool, PoolHttp3, Source};
+use limentin_fastcgi::CallError as Script;
 use limentin_http::{Body, full};
 use limentin_quic::{CallError, Peers};
 use limentin_tls::{BackendTls, Tls};
 use limentin_upstream::{
-  AskHttp3, Asked, Asking, Backends, Dial, Http3, NoAnswer, SendError, open_quic,
+  AskOtherwise, Asked, Asking, Backends, Dial, NoAnswer, OtherWay, SendError, open_quic,
 };
+
+use crate::scripts::Scripts;
 
 /// Far more than an answer about health needs.
 const LARGEST_ANSWER: usize = 4096;
@@ -23,13 +26,16 @@ const LARGEST_ANSWER: usize = 4096;
 pub struct Backend {
   pub tcp: Backends<Body>,
   pub quic: Option<Arc<Quic>>,
+  /// Instead of all others.
+  pub scripts: Option<Arc<Scripts>>,
 }
 
 impl Backend {
-  pub fn new(dial: Dial, quic: Option<Arc<Quic>>) -> Self {
+  pub fn new(dial: Dial, quic: Option<Arc<Quic>>, scripts: Option<Arc<Scripts>>) -> Self {
     Self {
       tcp: Backends::new(dial),
       quic,
+      scripts,
     }
   }
 
@@ -84,9 +90,9 @@ impl Quic {
   }
 
   /// What health checks use.
-  pub fn asker(self: &Arc<Self>) -> Http3 {
-    Http3 {
-      asker: Arc::clone(self) as Arc<dyn AskHttp3>,
+  pub fn asker(self: &Arc<Self>) -> OtherWay {
+    OtherWay {
+      asker: Arc::clone(self) as Arc<dyn AskOtherwise>,
       is_only_way: self.is_only_way,
     }
   }
@@ -96,9 +102,10 @@ fn broken(error: impl std::fmt::Display) -> NoAnswer {
   NoAnswer::Broken(error.to_string())
 }
 
-impl AskHttp3 for Quic {
-  fn ask<'a>(&'a self, address: SocketAddr, host: &'a str, request: Request<Bytes>) -> Asking<'a> {
+impl AskOtherwise for Quic {
+  fn ask<'a>(&'a self, address: Place, host: &'a str, request: Request<Bytes>) -> Asking<'a> {
     Box::pin(async move {
+      let address = address.ip().ok_or_else(|| broken("it has no address"))?;
       let peer = self.peers.connect_to_check(address, host).await;
       let peer = peer.map_err(NoAnswer::NoConnection)?;
       let answer = peer.send(request.map(full), ()).await;
@@ -126,6 +133,7 @@ impl AskHttp3 for Quic {
 pub enum NoReply {
   Tcp(SendError),
   Quic(CallError),
+  Script(Script),
   /// It has to be HTTP/3, and there is no connection.
   Unreachable(String),
 }
@@ -136,6 +144,7 @@ impl NoReply {
     match self {
       Self::Tcp(error) => error.is_before_sending(),
       Self::Quic(error) => matches!(error, CallError::Unsent(_) | CallError::Refused),
+      Self::Script(error) => matches!(error, Script::Unsent(_) | Script::Stale),
       Self::Unreachable(_) => true,
     }
   }
@@ -145,6 +154,7 @@ impl NoReply {
     match self {
       Self::Tcp(error) => error.blames_server(),
       Self::Quic(error) => matches!(error, CallError::Connection(_)),
+      Self::Script(error) => matches!(error, Script::Unsent(_) | Script::Broken(_)),
       Self::Unreachable(_) => true,
     }
   }
@@ -155,6 +165,7 @@ impl std::fmt::Display for NoReply {
     match self {
       Self::Tcp(error) => error.fmt(f),
       Self::Quic(error) => error.fmt(f),
+      Self::Script(error) => error.fmt(f),
       Self::Unreachable(reason) => f.write_str(reason),
     }
   }

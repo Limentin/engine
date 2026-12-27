@@ -1,11 +1,11 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Instant;
 
 use http::{HeaderMap, HeaderValue, StatusCode};
-use limentin_base::Name;
+use limentin_base::{Name, Place};
 use limentin_config::{self as config, Balance, ServerState, StickyBy};
 use serde::Serialize;
 use tokio::sync::Notify;
@@ -41,7 +41,7 @@ pub(crate) struct Shared {
 
 /// How much speaks against a server, by its address and the requests that it is working on. The one
 /// with the least gets the request, and never one with `INFINITY`.
-pub type Scores<'a> = dyn Fn(SocketAddr, usize) -> f64 + Send + Sync + 'a;
+pub type Scores<'a> = dyn Fn(Place, usize) -> f64 + Send + Sync + 'a;
 
 /// What a request brings to the choice of a server.
 pub struct Ask<'a> {
@@ -49,10 +49,10 @@ pub struct Ask<'a> {
   pub path: &'a str,
   pub headers: &'a HeaderMap,
   /// The servers that already failed this request.
-  pub tried: &'a [SocketAddr],
+  pub tried: &'a [Place],
   /// The server that has what the request is about, such as its call. No other will do, but this one
   /// may be leaving.
-  pub only: Option<SocketAddr>,
+  pub only: Option<Place>,
   /// What always leads to the same server, whatever the balancing of the pool is.
   pub key: Option<&'a str>,
   /// Instead of the balancing of the pool, for those who know more about the servers.
@@ -298,7 +298,7 @@ impl Pool {
   fn take_only(
     &self,
     members: &[Arc<Member>],
-    only: SocketAddr,
+    only: Place,
     ask: &Ask<'_>,
     now: Instant,
   ) -> Result<Taken, NoServer> {
@@ -348,7 +348,7 @@ impl Pool {
   fn usable<'a>(
     &self,
     members: &'a [Arc<Member>],
-    tried: &[SocketAddr],
+    tried: &[Place],
     now: Instant,
   ) -> Vec<&'a Arc<Member>> {
     let able: Vec<_> = members
@@ -493,7 +493,7 @@ impl Pool {
 
   /// The server that a token of [`Taken::token`] stands for, if it can still answer.
   #[must_use]
-  pub fn find(&self, token: &str) -> Option<SocketAddr> {
+  pub fn find(&self, token: &str) -> Option<Place> {
     let (members, now) = (self.members(), Instant::now());
     let mut members = members.iter();
     let member = members.find(|member| member.token == token)?;
@@ -505,7 +505,7 @@ impl Pool {
   /// The servers that get requests: their address, their name in the config, and the requests that
   /// they are working on.
   #[must_use]
-  pub fn servers(&self) -> Vec<(SocketAddr, String, usize)> {
+  pub fn servers(&self) -> Vec<(Place, String, usize)> {
     let members = self.members();
     let members = members
       .iter()
@@ -531,7 +531,7 @@ impl Pool {
 
   /// Whether nothing new may go to a server, so that long connections should look for another one.
   #[must_use]
-  pub fn is_leaving(&self, server: SocketAddr) -> bool {
+  pub fn is_leaving(&self, server: Place) -> bool {
     let members = self.members();
     let member = members.iter().find(|member| member.address == server);
     member.is_none_or(|member| {
@@ -733,10 +733,25 @@ mod tests {
     take_after(pools, headers, &[]).await
   }
 
+  /// For tests, whose servers all have a port.
+  trait Port {
+    fn port(&self) -> u16;
+  }
+
+  impl Port for Place {
+    fn port(&self) -> u16 {
+      self.ip().map_or(0, |address| address.port())
+    }
+  }
+
+  fn place(port: u16) -> Place {
+    Place::Ip(([10, 0, 0, 1], port).into())
+  }
+
   async fn take_after(
     pools: &Pools,
     headers: &HeaderMap,
-    tried: &[SocketAddr],
+    tried: &[Place],
   ) -> Result<Taken, NoServer> {
     let ask = Ask {
       client: [1, 1, 1, 1].into(),
@@ -803,7 +818,7 @@ mod tests {
   #[tokio::test]
   async fn a_server_that_failed_a_request_does_not_get_it_again() {
     let all = pools(GROUPS, None).await;
-    let tried = [([10, 0, 0, 1], 1).into(), ([10, 0, 0, 1], 2).into()];
+    let tried = [place(1), place(2)];
     let taken = take_after(&all, &HeaderMap::new(), &tried).await;
     assert_eq!(taken.expect("the backup").server().address.port(), 3);
   }
@@ -904,7 +919,7 @@ mod tests {
         path: "/",
         headers: &HeaderMap::new(),
         tried: &[],
-        only: Some(only.parse().expect("an address")),
+        only: Some(Place::Ip(only.parse().expect("an address"))),
         key: None,
         scores: None,
       };
@@ -1003,7 +1018,8 @@ mod tests {
     )
     .await;
     let taken = take(&all, &HeaderMap::new()).await.expect("a server");
-    assert!(taken.server().address.ip().is_loopback());
+    let address = taken.server().address.ip().expect("an address");
+    assert!(address.ip().is_loopback());
     let status = pool(&all).status();
     let last = status.servers.last().expect("a server");
     assert_eq!(

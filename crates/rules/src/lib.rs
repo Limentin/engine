@@ -9,7 +9,8 @@ pub use table::{TableChange, Tables};
 use std::net::SocketAddr;
 
 use http::uri::PathAndQuery;
-use limentin_config::{HostPattern, Protocol, Route, Stream, VirtualServer};
+use limentin_base::Name;
+use limentin_config::{Fits, HostPattern, Protocol, Route, Stream, VirtualServer};
 
 /// The virtual server for a host: an exact name first, then the longest `*.` pattern, then the
 /// virtual server that takes every host.
@@ -22,7 +23,10 @@ pub fn select_virtual_server<'a>(
   servers
     .iter()
     .filter(|server| server.enabled && server.listen.contains(&listen))
-    .filter_map(|server| closeness(&server.hosts, host).map(|closeness| (closeness, server)))
+    .filter_map(|server| {
+      let others = server.default_on.contains(&listen).then_some(0);
+      Some((closeness(&server.hosts, host).or(others)?, server))
+    })
     .max_by_key(|(closeness, _)| *closeness)
     .map(|(_, server)| server)
 }
@@ -58,21 +62,49 @@ fn closeness(hosts: &[HostPattern], host: &str) -> Option<usize> {
   hosts.iter().filter_map(of_pattern).max()
 }
 
-/// The route for exactly this path, or else the one with the longest path. `/api` covers `/api` and
-/// `/api/x`, not `/apix`.
+/// The route for exactly this path. Or else the one with the longest path, unless the regular
+/// expression of a route fits: the first one in the order of the config.
 #[must_use]
 pub fn select_route<'a>(server: &'a VirtualServer, path: &str) -> Option<&'a Route> {
-  server
-    .routes
-    .iter()
-    .filter(|route| {
-      if route.exact {
-        route.path == path
-      } else {
-        below(&route.path, path).is_some()
-      }
-    })
-    .max_by_key(|route| (route.exact, route.path.len()))
+  let mut longest: Option<(usize, bool, &Route)> = None;
+  for route in &server.routes {
+    let fits = match &route.fits {
+      Fits::Exact(only) if only == path => return Some(route),
+      Fits::Below(prefix) if below(prefix, path).is_some() => (prefix.len(), true),
+      Fits::Start(start) if path.starts_with(start.as_str()) => (start.len(), false),
+      _ => continue,
+    };
+    if longest.is_none_or(|(length, is_whole, _)| fits > (length, is_whole)) {
+      longest = Some((fits.0, fits.1, route));
+    }
+  }
+  let longest = longest.map(|(_, _, route)| route);
+  if longest.is_some_and(|route| route.before_matches) {
+    return longest;
+  }
+  let is_match = |route: &&Route| match &route.fits {
+    Fits::Matching { pattern, except } => {
+      pattern.is_in(path) && !except.as_ref().is_some_and(|except| except.is_in(path))
+    }
+    _ => false,
+  };
+  server.routes.iter().find(is_match).or(longest)
+}
+
+/// The route with this name, or else the one for the path.
+#[must_use]
+pub fn find_route<'a>(
+  server: &'a VirtualServer,
+  name: Option<&Name>,
+  path: &str,
+) -> Option<&'a Route> {
+  match name {
+    None => select_route(server, path),
+    Some(name) => {
+      let mut routes = server.routes.iter();
+      routes.find(|route| route.name.as_ref() == Some(name))
+    }
+  }
 }
 
 /// What is left of `path` below `prefix`: empty, or something that starts with a slash.
@@ -88,15 +120,16 @@ fn below<'a>(prefix: &str, path: &'a str) -> Option<&'a str> {
 /// The path and query for the backend. `None` if the result isn't valid, which the caller refuses.
 #[must_use]
 pub fn path_for_backend(route: &Route, path: &str, query: Option<&str>) -> Option<PathAndQuery> {
-  let path = if route.strip_prefix {
-    below(&route.path, path)?
-  } else {
-    path
+  let path = match &route.fits {
+    Fits::Below(prefix) if route.strip_prefix => below(prefix, path)?,
+    Fits::Start(start) if route.strip_prefix => path.strip_prefix(start.as_str())?,
+    _ => path,
   };
-  let path = if path.is_empty() { "/" } else { path };
+  let slash = if path.starts_with('/') { "" } else { "/" };
   match query {
-    Some(query) => format!("{path}?{query}").try_into().ok(),
-    None => path.try_into().ok(),
+    Some(query) => format!("{slash}{path}?{query}").try_into().ok(),
+    None if slash.is_empty() => path.try_into().ok(),
+    None => format!("/{path}").try_into().ok(),
   }
 }
 
@@ -154,6 +187,37 @@ mod tests {
   }
 
   #[test]
+  fn a_server_with_hosts_can_take_all_others_on_one_address() {
+    let text = "
+      [[virtual_servers]]
+      name = 'a'
+      listen = ['127.0.0.1:80', '127.0.0.1:81']
+      default_on = '127.0.0.1:80'
+      hosts = ['a.com']
+      routes = [{ path = '/', rules = [{ refuse = true }] }]
+      [[virtual_servers]]
+      name = 'b'
+      listen = '127.0.0.1:80'
+      hosts = ['*.com']
+      routes = [{ path = '/', rules = [{ refuse = true }] }]
+    ";
+    let config = Config::parse(text).expect("a config");
+    let server_for = |host: &str, port: u16| {
+      let listen = SocketAddr::from(([127, 0, 0, 1], port));
+      select_virtual_server(&config.virtual_servers, listen, host).map(|s| s.name.to_string())
+    };
+    assert_eq!(server_for("a.com", 80).as_deref(), Some("a"));
+    assert_eq!(server_for("b.com", 80).as_deref(), Some("b"));
+    assert_eq!(server_for("c.org", 80).as_deref(), Some("a"));
+    assert_eq!(server_for("a.com", 81).as_deref(), Some("a"));
+    assert_eq!(server_for("c.org", 81), None);
+    let two = text.replace("hosts = ['*.com']", "");
+    assert!(Config::parse(&two).is_err(), "two for all others");
+    let nowhere = text.replace("default_on = '127.0.0.1:80'", "default_on = '127.0.0.1:82'");
+    assert!(Config::parse(&nowhere).is_err());
+  }
+
+  #[test]
   fn an_address_only_answers_for_its_own_hosts() {
     assert_eq!(server_for("b.org", 81).as_deref(), Some("other-port"));
     assert_eq!(server_for("a.example.com", 81), None);
@@ -189,12 +253,79 @@ mod tests {
     "#;
     let config = Config::parse(text).expect("a config");
     let server = &config.virtual_servers[0];
-    let select = |path| select_route(server, path).map(|route| (route.path.as_str(), route.exact));
+    let select = |path| {
+      select_route(server, path).map(|route| {
+        let is_exact = matches!(route.fits, Fits::Exact(_));
+        (route.path.as_str(), is_exact)
+      })
+    };
     assert_eq!(select("/a"), Some(("/a", true)));
     assert_eq!(select("/a/"), Some(("/a/", true)));
     assert_eq!(select("/a/x"), Some(("/a", false)));
     assert_eq!(select("/b"), Some(("/b", true)));
     assert_eq!(select("/b/x"), None);
+  }
+
+  fn with_routes(routes: &str) -> Config {
+    let text = format!(
+      "[[virtual_servers]]\nname = 'v'\nlisten = '127.0.0.1:80'\nroutes = [{routes}]\n\
+       [[pools]]\nname = 'p'\nservers = ['127.0.0.1:1']"
+    );
+    Config::parse(&text).expect("a config")
+  }
+
+  #[test]
+  fn regular_expressions_come_after_exact_paths_and_before_all_others() {
+    let config = with_routes(
+      r"{ path = '/', pool = 'p' }, { path = '/a.php', exact = true, pool = 'p' },
+        { path = '/up', before_matches = true, pool = 'p' }, { path = '/up/in', pool = 'p' },
+        { matches = '\.php$', pool = 'p' }, { matches = '(?i)^/A', pool = 'p' },
+        { matches = '^/up', except = '^/up/(in|out)', pool = 'p' },
+        { name = 'only-by-name', pool = 'p' }",
+    );
+    let server = &config.virtual_servers[0];
+    let path = |path| select_route(server, path).map(|route| route.path.as_str());
+    assert_eq!(path("/a.php"), Some("/a.php"));
+    assert_eq!(path("/a/b.php"), Some(r"\.php$"), "the first one that fits");
+    assert_eq!(path("/a.txt"), Some("(?i)^/A"));
+    assert_eq!(path("/up/x.php"), Some("/up"));
+    assert_eq!(
+      path("/up/in/x.php"),
+      Some(r"\.php$"),
+      "another path is longer"
+    );
+    assert_eq!(path("/upper"), Some("^/up"));
+    assert_eq!(path("/up/in/x"), Some("/up/in"), "one that it is not for");
+    assert_eq!(path("/b"), Some("/"));
+    let name = Name::try_from("only-by-name").expect("a name");
+    let by_name = find_route(server, Some(&name), "/b").map(|route| route.path.as_str());
+    assert_eq!(by_name, Some("only-by-name"));
+  }
+
+  #[test]
+  fn a_path_with_a_star_covers_all_that_start_like_it() {
+    let config = with_routes(
+      "{ path = '/wp-*', pool = 'p' }, { path = '/wp-in', pool = 'p' },
+       { path = '/api/*', strip_prefix = true, pool = 'p' }, { path = '/img*', strip_prefix = true, pool = 'p' }",
+    );
+    let server = &config.virtual_servers[0];
+    let to = |path| {
+      let route = select_route(server, path)?;
+      let to = path_for_backend(route, path, Some("a"))?;
+      Some((route.path.clone(), to.to_string()))
+    };
+    let some = |route: &str, path: &str| Some((route.to_owned(), path.to_owned()));
+    assert_eq!(to("/wp-admin/x"), some("/wp-*", "/wp-admin/x?a"));
+    assert_eq!(to("/wp-in/x"), some("/wp-in", "/wp-in/x?a"));
+    assert_eq!(to("/wp-include"), some("/wp-*", "/wp-include?a"));
+    assert_eq!(to("/api/x"), some("/api/*", "/x?a"));
+    assert_eq!(to("/api/"), some("/api/*", "/?a"));
+    assert_eq!(to("/api"), None);
+    assert_eq!(
+      to("/images/x"),
+      some("/img*", "/images/x?a").filter(|_| false)
+    );
+    assert_eq!(to("/img1/x"), some("/img*", "/1/x?a"));
   }
 
   #[test]

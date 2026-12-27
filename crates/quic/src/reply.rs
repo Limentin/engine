@@ -1,6 +1,8 @@
+use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
+use h3::error::Code;
 use h3::server::RequestStream;
 use http::response::Parts;
 use http::{HeaderName, HeaderValue, Method, Response, header};
@@ -41,6 +43,18 @@ pub fn prepare(head: &mut Parts, length: Option<u64>, method: &Method) {
   }
 }
 
+/// In the extensions of an answer that nobody shall get: the request ends without one.
+#[derive(Clone, Copy, Debug)]
+pub struct Silence;
+
+impl fmt::Display for Silence {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("there is no answer")
+  }
+}
+
+impl std::error::Error for Silence {}
+
 /// Sends an answer. A client that takes nothing for `idle` is given up.
 pub async fn send(
   stream: &mut RequestStream<Sender, Bytes>,
@@ -48,6 +62,10 @@ pub async fn send(
   method: &Method,
   idle: Duration,
 ) -> Result<(), BoxError> {
+  if response.extensions().get::<Silence>().is_some() {
+    stream.stop_stream(Code::H3_REQUEST_REJECTED);
+    return Ok(());
+  }
   let (mut head, mut body) = response.into_parts();
   prepare(&mut head, body.size_hint().exact(), method);
   timeout(idle, stream.send_response(Response::from_parts(head, ()))).await??;

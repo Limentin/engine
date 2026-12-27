@@ -182,6 +182,8 @@ pub struct VirtualServer {
   pub enabled: bool,
   #[serde(default)]
   pub hosts: Vec<String>,
+  #[serde(default)]
+  pub default_on: OneOrMany,
   pub routes: Vec<Route>,
   #[serde(default)]
   pub policies: Vec<String>,
@@ -341,9 +343,16 @@ pub struct ClientCertificates {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Route {
-  pub path: String,
+  pub path: Option<String>,
   #[serde(default)]
   pub exact: bool,
+  pub matches: Option<String>,
+  pub except: Option<String>,
+  #[serde(default)]
+  pub before_matches: bool,
+  #[serde(default)]
+  pub internal: bool,
+  pub name: Option<String>,
   pub pool: Option<String>,
   pub files: Option<TextOr<FilesTable>>,
   #[serde(default)]
@@ -375,7 +384,10 @@ pub struct FilesTable {
   pub folder: String,
   #[serde(default = "index")]
   pub index: OneOrMany,
+  #[serde(default)]
+  pub endings: Vec<String>,
   pub fallback: Option<String>,
+  pub otherwise: Option<String>,
   #[serde(default)]
   pub packed: Vec<String>,
   #[serde(default)]
@@ -393,7 +405,9 @@ impl FilesTable {
     Self {
       folder,
       index: index(),
+      endings: Vec::new(),
       fallback: None,
+      otherwise: None,
       packed: Vec::new(),
       listing: false,
       hidden: false,
@@ -566,6 +580,38 @@ pub struct Pool {
   pub source: Option<OneOrMany>,
   pub agent: Option<Agent>,
   pub picker: Option<ai::Picker>,
+  pub fastcgi: Option<FastCgi>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastCgi {
+  pub folder: String,
+  #[serde(default)]
+  pub follow_links: bool,
+  pub script: Option<String>,
+  #[serde(default = "index_php")]
+  pub index: String,
+  #[serde(default = "php")]
+  pub ending: String,
+  #[serde(default)]
+  pub params: BTreeMap<String, String>,
+  #[serde(default)]
+  pub keep: u32,
+  #[serde(default = "a_megabyte")]
+  pub unknown_length_bytes: u32,
+}
+
+fn index_php() -> String {
+  "index.php".to_owned()
+}
+
+fn php() -> String {
+  ".php".to_owned()
+}
+
+fn a_megabyte() -> u32 {
+  1024 * 1024
 }
 
 /// `true`, `false` or `"only"`.
@@ -822,6 +868,7 @@ fn tcp() -> String {
 }
 
 /// `"a"` or `["a", "b"]`.
+#[derive(Default)]
 pub struct OneOrMany(pub Vec<String>);
 
 impl<'de> Deserialize<'de> for OneOrMany {

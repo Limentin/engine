@@ -1873,8 +1873,10 @@ dependencies = [
  "limentin-admin",
  "limentin-authority",
  "limentin-base",
+ "limentin-compare",
  "limentin-config",
  "limentin-dns",
+ "limentin-nginx-import",
  "mimalloc",
  "nix",
  "serde_json",
@@ -2034,6 +2036,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-compare"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-util",
+ "limentin-config",
+ "limentin-tls",
+ "serde",
+ "tokio",
+ "tokio-rustls",
+ "toml",
+]
+
+[[package]]
 name = "limentin-config"
 version = "0.1.0"
 dependencies = [
@@ -2105,6 +2125,20 @@ version = "0.1.0"
 dependencies = [
  "limentin-base",
  "regex",
+]
+
+[[package]]
+name = "limentin-fastcgi"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "http",
+ "http-body",
+ "http-body-util",
+ "limentin-base",
+ "limentin-config",
+ "tokio",
 ]
 
 [[package]]
@@ -2200,6 +2234,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-nginx-import"
+version = "0.1.0"
+dependencies = [
+ "limentin-config",
+ "toml",
+]
+
+[[package]]
 name = "limentin-observe"
 version = "0.1.0"
 dependencies = [
@@ -2261,6 +2303,7 @@ dependencies = [
  "limentin-devices",
  "limentin-dns",
  "limentin-expression",
+ "limentin-fastcgi",
  "limentin-files",
  "limentin-http",
  "limentin-limits",

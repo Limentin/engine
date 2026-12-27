@@ -39,14 +39,36 @@ pub struct Extra {
   headers: HeaderMap,
   /// Only the gateway says which websites may read the answers.
   has_cors: bool,
+  /// What an application said about a file that it left to the gateway.
+  about_file: HeaderMap,
 }
 
 impl Extra {
   pub fn is_empty(&self) -> bool {
-    self.headers.is_empty() && !self.has_cors
+    self.headers.is_empty() && !self.has_cors && self.about_file.is_empty()
   }
 
-  pub fn add_to(self, answer: &mut HeaderMap) {
+  /// Takes over what counts for the client when the answer comes from somewhere else.
+  pub fn hand_on(&mut self, answer: &HeaderMap) {
+    for name in [
+      header::CONTENT_TYPE,
+      header::CONTENT_DISPOSITION,
+      header::CACHE_CONTROL,
+      header::EXPIRES,
+    ] {
+      if let Some(value) = answer.get(&name) {
+        self.about_file.insert(name, value.clone());
+      }
+    }
+    for cookie in answer.get_all(header::SET_COOKIE) {
+      self.headers.append(header::SET_COOKIE, cookie.clone());
+    }
+  }
+
+  pub fn add_to(self, status: StatusCode, answer: &mut HeaderMap) {
+    if !status.is_client_error() && !status.is_server_error() {
+      answer.extend(self.about_file);
+    }
     if self.has_cors {
       for name in [
         header::ACCESS_CONTROL_ALLOW_ORIGIN,

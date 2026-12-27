@@ -206,6 +206,13 @@ def ask_over_https(gateway: str, asked: bytes, method: str) -> tuple[Answer, str
     return Answer(body), answer.headers["Cache-Control"]
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, *_: object) -> None:
+        """The gateway that is killed doesn't say goodbye to its servers either."""
+
+
 class Shop(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -379,7 +386,7 @@ def demo(folder: Path) -> None:
     (folder / "secret").write_text("not a real secret, but long enough\n")
     shops = {}
     for place, port in SHOP.items():
-        shops[place] = ThreadingHTTPServer(("127.0.0.1", port), Shop)
+        shops[place] = Server(("127.0.0.1", port), Shop)
         shops[place].daemon_threads = True
         threading.Thread(target=shops[place].serve_forever, daemon=True).start()
     other = OtherDns()
@@ -425,7 +432,7 @@ def demo(folder: Path) -> None:
         assert PLACES[near[0]][0] == "montreal"
 
         print("\nThe shop in Paris is back")
-        shops["paris"] = ThreadingHTTPServer(("127.0.0.1", SHOP["paris"]), Shop)
+        shops["paris"] = Server(("127.0.0.1", SHOP["paris"]), Shop)
         threading.Thread(target=shops["paris"].serve_forever, daemon=True).start()
         wait_until("b knows it", lambda: sites(folder, "b") == both)
         time.sleep(SECONDS + 1)

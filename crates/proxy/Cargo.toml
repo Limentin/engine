@@ -22,6 +22,7 @@ limentin-calls.workspace = true
 limentin-client.workspace = true
 limentin-cluster.workspace = true
 limentin-config.workspace = true
+limentin-fastcgi.workspace = true
 limentin-files.workspace = true
 limentin-http.workspace = true
 limentin-devices.workspace = true

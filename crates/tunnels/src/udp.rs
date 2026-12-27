@@ -44,7 +44,7 @@ impl Proxy {
     let addresses = self.addresses(to, allowed, caller).await?;
     // Nobody answers when a socket opens, so only a missing kind of address shows here.
     let mut opened = addresses.into_iter().filter_map(|address| {
-      let socket = self.direct.open_udp(address, None).ok()?;
+      let socket = self.direct.open_udp(address.into(), None).ok()?;
       Some((socket, address))
     });
     opened.next().ok_or(Refusal::Unreachable)

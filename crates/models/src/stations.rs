@@ -1,7 +1,7 @@
 //! What is known about own model servers: how busy they say they are, and what they have read.
 
+use limentin_base::Place;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -14,8 +14,8 @@ const MOST_BLOCKS: usize = 200_000;
 const OLD: Duration = Duration::from_secs(10);
 
 pub struct Stations {
-  loads: Mutex<HashMap<SocketAddr, Told>>,
-  prefixes: Mutex<Prefixes<SocketAddr>>,
+  loads: Mutex<HashMap<Place, Told>>,
+  prefixes: Mutex<Prefixes<Place>>,
 }
 
 #[derive(Clone, Copy)]
@@ -54,12 +54,12 @@ impl Stations {
     lock(&self.prefixes).blocks(parts)
   }
 
-  pub fn learn(&self, blocks: &Blocks, server: SocketAddr) {
+  pub fn learn(&self, blocks: &Blocks, server: Place) {
     lock(&self.prefixes).learn(blocks, server);
   }
 
   /// `active` are our own requests there now.
-  pub fn score(&self, blocks: &Blocks, server: SocketAddr, active: usize, now: Instant) -> f64 {
+  pub fn score(&self, blocks: &Blocks, server: Place, active: usize, now: Instant) -> f64 {
     let told = lock(&self.loads).get(&server).copied();
     let told = told.filter(|told| now.saturating_duration_since(told.at) < OLD);
     let sent_since = active.saturating_sub(told.map_or(0, |told| told.active));
@@ -71,7 +71,7 @@ impl Stations {
   }
 
   /// What all servers say now. Those that say nothing are left out.
-  pub fn told(&self, all: impl IntoIterator<Item = (SocketAddr, usize, Load)>, at: Instant) {
+  pub fn told(&self, all: impl IntoIterator<Item = (Place, usize, Load)>, at: Instant) {
     let all = all.into_iter();
     let all = all.map(|(server, active, load)| (server, Told { load, active, at }));
     *lock(&self.loads) = all.collect();
@@ -102,7 +102,8 @@ mod tests {
   #[test]
   fn requests_since_the_last_word_count_too() {
     let stations = Stations::default();
-    let (one, two) = (([10, 0, 0, 1], 1).into(), ([10, 0, 0, 2], 1).into());
+    let server = |last| Place::Ip(([10, 0, 0, last], 1).into());
+    let (one, two) = (server(1), server(2));
     let now = Instant::now();
     let load = |waiting| Load {
       waiting,

@@ -124,9 +124,9 @@ async fn connect(
   host: &str,
   addresses: &[SocketAddr],
 ) -> Result<(Stream, SocketAddr), Refusal> {
-  let connect = |address| async move {
+  let connect = |address: SocketAddr| async move {
     let to = To {
-      address,
+      address: address.into(),
       host,
       first: b"",
       purpose: Purpose::Stream(None),

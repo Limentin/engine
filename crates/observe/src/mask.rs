@@ -32,6 +32,12 @@ impl<F: Facts> Facts for Mask<'_, F> {
         Cow::Owned(masked) => Cow::Owned(masked),
         Cow::Borrowed(_) => value,
       },
+      Field::WithQuery | Field::AndQuery | Field::SentTarget => {
+        match mask_address(&value, self.names) {
+          Cow::Owned(masked) => Cow::Owned(masked),
+          Cow::Borrowed(_) => value,
+        }
+      }
       _ => value,
     };
     if self.escape && value.contains(|letter: char| letter.is_control() || "\"\\".contains(letter))
@@ -53,12 +59,15 @@ pub fn mask_header(name: &str, names: &[String]) -> bool {
 }
 
 fn mask_address<'a>(address: &'a str, names: &[String]) -> Cow<'a, str> {
-  let Some((path, query)) = address.split_once('?') else {
-    return Cow::Borrowed(address);
+  let start = match address.find('?') {
+    Some(at) => at + 1,
+    None if address.starts_with('&') => 1,
+    None => return Cow::Borrowed(address),
   };
+  let (path, query) = address.split_at(start);
   match mask_query(query, names) {
     Cow::Borrowed(_) => Cow::Borrowed(address),
-    Cow::Owned(query) => Cow::Owned(format!("{path}?{query}")),
+    Cow::Owned(query) => Cow::Owned(format!("{path}{query}")),
   }
 }
 
@@ -90,6 +99,8 @@ mod tests {
     fn get(&self, field: &Field) -> Option<Cow<'_, str>> {
       Some(Cow::Borrowed(match field {
         Field::Query => "a=1&Token=x&b&%74oken=y",
+        Field::AndQuery => "&token=x&a=1",
+        Field::SentTarget => "/a?token=x",
         Field::Header(name) if name == "referer" => "https://a.com/x?token=1",
         Field::Path => "/a\n\"b\"",
         _ => "value",
@@ -111,6 +122,8 @@ mod tests {
     assert_eq!(header("referer"), "https://a.com/x?token=***");
     let get = |field: Field| mask.get(&field).expect("a value").into_owned();
     assert_eq!(get(Field::Query), "a=1&Token=***&b&%74oken=***");
+    assert_eq!(get(Field::AndQuery), "&token=***&a=1");
+    assert_eq!(get(Field::SentTarget), "/a?token=***");
     assert_eq!(get(Field::Cookie("a".to_owned())), "***");
     assert_eq!(get(Field::QueryValue("token".to_owned())), "***");
     assert_eq!(get(Field::Path), r#"/a\n\"b\""#);

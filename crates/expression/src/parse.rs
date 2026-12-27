@@ -1,12 +1,9 @@
-use regex::RegexBuilder;
-
 use crate::condition::{Order, Test};
+use crate::regular::RegularExpression;
 use crate::{ExpressionError, Field, Network, wrong};
 
 /// Deeper brackets are a mistake or an attack on the stack.
 const DEEPEST: usize = 50;
-/// For one compiled regular expression.
-const LARGEST_REGEX: usize = 1 << 20;
 
 pub fn parse(text: &str) -> Result<Test, ExpressionError> {
   let mut parser = Parser {
@@ -253,11 +250,7 @@ impl Parser {
 
   fn matches(&mut self, field: Field) -> Result<Test, ExpressionError> {
     let text = self.text()?;
-    let regex = RegexBuilder::new(&text).size_limit(LARGEST_REGEX).build();
-    match regex {
-      Ok(regex) => Ok(Test::Matches(field, regex)),
-      Err(error) => wrong(format!("{text:?} is no regular expression: {error}")),
-    }
+    Ok(Test::Matches(field, RegularExpression::parse(&text)?.0))
   }
 
   fn text(&mut self) -> Result<String, ExpressionError> {

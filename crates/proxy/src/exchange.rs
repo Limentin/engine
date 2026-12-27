@@ -6,7 +6,7 @@ use http::request::Parts;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::Either;
-use limentin_base::{Name, log};
+use limentin_base::{Name, Place, log};
 use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
 use limentin_quic::CallError;
@@ -16,6 +16,7 @@ use tokio::time::{sleep, timeout};
 use crate::backend::{Backend, NoReply, Quic};
 use crate::record::before_now;
 use crate::reply::Failure;
+use crate::scripts::Scripts;
 use crate::snapshot::Snapshot;
 use limentin_observe::Spans;
 
@@ -53,7 +54,7 @@ pub struct Exchange<'a> {
 #[derive(Default)]
 pub struct Choice<'a> {
   /// Servers that already failed it.
-  pub avoid: &'a [SocketAddr],
+  pub avoid: &'a [Place],
   pub scores: Option<&'a Scores<'a>>,
   /// Whether another server can get it too, although its method doesn't promise that.
   pub is_repeatable: bool,
@@ -70,7 +71,7 @@ pub struct Way {
   /// How long each server has until its answer begins.
   pub one_try: Option<Duration>,
   /// The only server that can answer, because it has the call that the request is about.
-  pub only: Option<SocketAddr>,
+  pub only: Option<Place>,
   /// Whether the request opens a WebSocket or a `WebTransport` session.
   pub websocket: bool,
   /// The step in a trace that asks the backend. Without traces there is none.
@@ -172,7 +173,7 @@ impl<'a> Exchange<'a> {
     }
   }
 
-  async fn take(&self, tried: &[SocketAddr]) -> Option<Taken> {
+  async fn take(&self, tried: &[Place]) -> Option<Taken> {
     let ask = Ask {
       client: self.way.client.ip(),
       path: self.path.path(),
@@ -194,6 +195,11 @@ impl<'a> Exchange<'a> {
   ) -> (Failure, bool) {
     let bad = |text: &str| Failure::new(StatusCode::BAD_GATEWAY, text);
     let (what, failure, again) = match trouble {
+      Trouble::Send(NoReply::Script(limentin_fastcgi::CallError::Impossible(why))) => (
+        (*why).to_owned(),
+        Failure::new(StatusCode::NOT_FOUND, "nothing is served here"),
+        false,
+      ),
       Trouble::Send(error) => (
         error.to_string(),
         bad("the backend could not answer"),
@@ -268,6 +274,10 @@ impl<'a> Exchange<'a> {
     {
       request.headers_mut().insert(header::HOST, host);
     }
+    if let Some(scripts) = &self.backend.scripts {
+      let mut send = Box::pin(self.send_to_script(scripts, request, server));
+      return self.in_time(send.as_mut(), self.way.idle).await;
+    }
     if let Some(quic) = &self.backend.quic
       && !self.way.websocket
     {
@@ -287,6 +297,31 @@ impl<'a> Exchange<'a> {
     self.send_over_tcp(request, server).await
   }
 
+  async fn send_to_script(
+    &self,
+    scripts: &Scripts,
+    mut request: Request<Body>,
+    server: Server<'_>,
+  ) -> Result<FromBackend, NoReply> {
+    for _ in 0..MOST_CONNECTIONS {
+      let (parts, body) = request.into_parts();
+      let again = parts.clone();
+      let request_now = Request::from_parts(parts, body);
+      let answer = scripts.send(request_now, self.path, server.address, &self.way);
+      let error = match answer.await {
+        Ok(answer) => return Ok(answer.map(Either::Right)),
+        Err(error) => error,
+      };
+      let body = self.body.body().filter(|_| self.body.is_untouched());
+      match body.filter(|_| matches!(error, limentin_fastcgi::CallError::Stale)) {
+        Some(body) => request = Request::from_parts(again, body),
+        None => return Err(NoReply::Script(error)),
+      }
+    }
+    let text = "all connections were closed".to_owned();
+    Err(NoReply::Unreachable(text))
+  }
+
   /// `None`: it has to go over TCP. Then the request is still there.
   async fn send_http3(
     &self,
@@ -295,7 +330,10 @@ impl<'a> Exchange<'a> {
     server: Server<'_>,
   ) -> Result<Option<FromBackend>, NoReply> {
     for _ in 0..MOST_CONNECTIONS {
-      let lease = match quic.peers.take(server.address, server.host).await {
+      let Some(address) = server.address.ip() else {
+        return Ok(None);
+      };
+      let lease = match quic.peers.take(address, server.host).await {
         Ok(lease) => lease,
         Err(reason) if quic.is_only_way => return Err(NoReply::Unreachable(reason)),
         Err(_) => return Ok(None),
@@ -379,9 +417,11 @@ impl<'a> Exchange<'a> {
 }
 
 fn own_host(server: Server<'_>) -> String {
-  match server.address.port() {
-    80 | 443 => server.host.to_owned(),
-    port => format!("{}:{port}", server.host),
+  match server.address {
+    Place::Ip(address) if !matches!(address.port(), 80 | 443) => {
+      format!("{}:{}", server.host, address.port())
+    }
+    _ => server.host.to_owned(),
   }
 }
 

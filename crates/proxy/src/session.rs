@@ -134,7 +134,8 @@ async fn ask_for_session(
   }
   let server = taken.server();
   // Its own connection: old clients and servers can't tell the sessions of one apart.
-  let peer = quic.peers.connect_for_session(server.address, server.host);
+  let address = server.address.ip().ok_or("it has no address")?;
+  let peer = quic.peers.connect_for_session(address, server.host);
   let peer = peer.await?;
   let opened = timeout(way.idle, peer.open_session(request)).await;
   let opened = opened.map_err(|_| "no answer in time".to_owned())?;

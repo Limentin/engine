@@ -9,11 +9,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, Request};
+use limentin_base::Place;
 use limentin_config::{Source, StartTls};
 use limentin_tls::BackendTls;
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket, UnixStream};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -27,22 +28,22 @@ pub struct Dial {
   pub http2: bool,
   pub timeout: Duration,
   pub source: Source,
-  /// For health checks. The rest of HTTP/3 happens elsewhere.
-  pub http3: Option<Http3>,
+  /// For health checks of servers that speak something else, which happens elsewhere.
+  pub other: Option<OtherWay>,
 }
 
-/// What asks a server over HTTP/3, because this crate can't do it.
+/// What asks a server over HTTP/3 or `FastCGI`, because this crate can't do it.
 #[derive(Clone)]
-pub struct Http3 {
-  pub asker: Arc<dyn AskHttp3>,
+pub struct OtherWay {
+  pub asker: Arc<dyn AskOtherwise>,
   /// Whether a server is of no use without it.
   pub is_only_way: bool,
 }
 
-pub trait AskHttp3: Send + Sync {
+pub trait AskOtherwise: Send + Sync {
   /// Sends a request with a whole address to the server with this address and name, over a
   /// connection of its own.
-  fn ask<'a>(&'a self, address: SocketAddr, host: &'a str, request: Request<Bytes>) -> Asking<'a>;
+  fn ask<'a>(&'a self, address: Place, host: &'a str, request: Request<Bytes>) -> Asking<'a>;
 }
 
 pub type Asking<'a> = Pin<Box<dyn Future<Output = Result<Asked, NoAnswer>> + Send + 'a>>;
@@ -62,7 +63,7 @@ pub enum NoAnswer {
 /// Where a connection goes.
 #[derive(Clone, Copy)]
 pub struct To<'a> {
-  pub address: SocketAddr,
+  pub address: Place,
   /// The name of the server.
   pub host: &'a str,
   /// What it gets before anything else, even before TLS.
@@ -90,6 +91,7 @@ pub struct Wire {
 
 pub enum Stream {
   Plain(TcpStream),
+  Unix(UnixStream),
   Tls(Box<TlsStream<TcpStream>>),
 }
 
@@ -106,6 +108,15 @@ impl Dial {
     } = to;
     let http2 = self.http2 && purpose == Purpose::Requests;
     let connect = async {
+      let address = match address {
+        Place::Ip(address) => address,
+        Place::Unix(socket) => {
+          let mut stream = UnixStream::connect(socket.path()).await?;
+          stream.write_all(first).await?;
+          let stream = Stream::Unix(stream);
+          return Ok(Wire { stream, http2 });
+        }
+      };
       let mut stream = socket::connect(&self.source, address, client).await?;
       stream.set_nodelay(true)?;
       if !first.is_empty() {
@@ -147,7 +158,9 @@ impl Dial {
   ///
   /// # Errors
   /// When the system has none left, or the config wants an address that isn't there.
-  pub fn open_udp(&self, address: SocketAddr, client: Option<SocketAddr>) -> io::Result<UdpSocket> {
+  pub fn open_udp(&self, address: Place, client: Option<SocketAddr>) -> io::Result<UdpSocket> {
+    let address = address.ip();
+    let address = address.ok_or_else(|| io::Error::other("a Unix socket takes no datagrams"))?;
     socket::open_udp(&self.source, address, client)
   }
 
@@ -162,7 +175,7 @@ impl Dial {
       && self.http2 == other.http2
       && self.timeout == other.timeout
       && self.source == other.source
-      && match (&self.http3, &other.http3) {
+      && match (&self.other, &other.other) {
         (None, None) => true,
         (Some(one), Some(other)) => {
           one.is_only_way == other.is_only_way && Arc::ptr_eq(&one.asker, &other.asker)
@@ -185,6 +198,10 @@ macro_rules! inside {
   ($self:ident, $stream:ident => $call:expr) => {
     match $self.get_mut() {
       Stream::Plain(stream) => {
+        let $stream = Pin::new(stream);
+        $call
+      }
+      Stream::Unix(stream) => {
         let $stream = Pin::new(stream);
         $call
       }
@@ -226,6 +243,7 @@ impl AsyncWrite for Stream {
   fn is_write_vectored(&self) -> bool {
     match self {
       Self::Plain(stream) => stream.is_write_vectored(),
+      Self::Unix(stream) => stream.is_write_vectored(),
       Self::Tls(stream) => stream.is_write_vectored(),
     }
   }

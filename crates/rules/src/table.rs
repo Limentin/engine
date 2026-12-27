@@ -38,7 +38,11 @@ struct Changed {
 /// Entries in the form that is quick to ask.
 #[derive(Clone)]
 enum Read {
-  Text(HashMap<String, String>),
+  /// With small letters if `A` and `a` are the same key.
+  Text {
+    entries: HashMap<String, String>,
+    ignore_case: bool,
+  },
   /// Sorted by their start.
   Ranges(Vec<(u64, u64, String)>),
   /// By the length of the prefix, the longest first.
@@ -64,7 +68,7 @@ impl Tables {
           let stamp = stamp(&file);
           (file, stamp)
         }),
-        read: Read::Text(HashMap::new()),
+        read: Read::Ranges(Vec::new()),
         settings: table.clone(),
         changes,
       };
@@ -92,6 +96,12 @@ impl Tables {
     let one = self.0.get(name)?;
     let changed = one.changes.read().unwrap_or_else(PoisonError::into_inner);
     let found = changed.read.as_ref().unwrap_or(&one.read).find(key);
+    let by_pattern = || {
+      let mut patterns = one.settings.patterns.iter();
+      let (_, value) = patterns.find(|(pattern, _)| pattern.is_in(key))?;
+      Some(value.clone())
+    };
+    let found = found.or_else(by_pattern);
     Some(found.unwrap_or_else(|| one.settings.default.clone()))
   }
 
@@ -259,15 +269,26 @@ impl Read {
         }
         Self::Networks(by_length.into_iter().rev().collect())
       }
-      TableKind::Text | TableKind::Place(_) => {
-        Self::Text(entries.map(|(key, value)| (key.clone(), value)).collect())
-      }
+      TableKind::Text { ignore_case: true } => Self::Text {
+        entries: entries
+          .map(|(key, value)| (key.to_lowercase(), value))
+          .collect(),
+        ignore_case: true,
+      },
+      TableKind::Text { ignore_case: false } | TableKind::Place(_) => Self::Text {
+        entries: entries.map(|(key, value)| (key.clone(), value)).collect(),
+        ignore_case: false,
+      },
     }
   }
 
   fn find(&self, key: &str) -> Option<String> {
     match self {
-      Self::Text(entries) => entries.get(key).cloned(),
+      Self::Text {
+        entries,
+        ignore_case: true,
+      } => entries.get(&key.to_lowercase()).cloned(),
+      Self::Text { entries, .. } => entries.get(key).cloned(),
       Self::Ranges(ranges) => {
         let number: u64 = key.parse().ok()?;
         let after = ranges.partition_point(|(from, _, _)| *from <= number);
@@ -308,6 +329,8 @@ impl Read {
 
 #[cfg(test)]
 mod tests {
+  use limentin_config::RegularExpression;
+
   use super::*;
 
   fn table(kind: TableKind, entries: &[(&str, &str)]) -> Table {
@@ -319,6 +342,7 @@ mod tests {
         .iter()
         .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
         .collect(),
+      patterns: Vec::new(),
       file: None,
       default: "-".to_owned(),
     }
@@ -373,7 +397,10 @@ mod tests {
 
   #[test]
   fn changes_stay_when_the_config_is_read_again() {
-    let text = [table(TableKind::Text, &[("a", "1"), ("b", "2")])];
+    let text = [table(
+      TableKind::Text { ignore_case: false },
+      &[("a", "1"), ("b", "2")],
+    )];
     let first = Tables::load(&text, None).expect("a table");
     first
       .change("t", "a", Some("9".to_owned()))
@@ -394,7 +421,10 @@ mod tests {
   fn reads_entries_from_a_file_and_notices_a_new_one() {
     let file = std::env::temp_dir().join(format!("limentin-table-{}", std::process::id()));
     std::fs::write(&file, "# comment\n\na one two\nb,2\nc\n").expect("a file");
-    let mut text = table(TableKind::Text, &[("a", "old"), ("d", "4")]);
+    let mut text = table(
+      TableKind::Text { ignore_case: false },
+      &[("a", "old"), ("d", "4")],
+    );
     text.file = Some(file.clone());
     let tables = Tables::load(std::slice::from_ref(&text), None).expect("a table");
     for (key, value) in [("a", "one two"), ("b", "2"), ("c", "1"), ("d", "4")] {
@@ -407,5 +437,21 @@ mod tests {
     let error = Tables::load(&[text], None).err().expect("a is no network");
     assert!(error.contains("line 1"), "{error}");
     let _ = std::fs::remove_file(file);
+  }
+
+  #[test]
+  fn patterns_are_asked_in_their_order_after_the_entries() {
+    let entries = [("Safari", "1"), ("curl/8", "2")];
+    let mut table = table(TableKind::Text { ignore_case: true }, &entries);
+    for (pattern, value) in [("(?i)bot", "bot"), ("^curl", "tool"), ("^c", "never")] {
+      let pattern = RegularExpression::parse(pattern).expect("a pattern");
+      table.patterns.push((pattern, value.to_owned()));
+    }
+    let tables = Tables::load(&[table], None).expect("tables");
+    assert_eq!(find(&tables, "SAFARI"), "1");
+    assert_eq!(find(&tables, "CURL/8"), "2");
+    assert_eq!(find(&tables, "GoodBot/1"), "bot");
+    assert_eq!(find(&tables, "curl/9"), "tool");
+    assert_eq!(find(&tables, "firefox"), "-");
   }
 }

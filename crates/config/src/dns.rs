@@ -508,7 +508,7 @@ fn check_dns_name(
         for field in when.fields() {
           check_field(&place, field, known)?;
         }
-        if when.moment() != Moment::Request {
+        if known.moment(when.fields()) != Moment::Request {
           return wrong(format!("{place}: {text:?} is not known before the answer"));
         }
         Some(when)

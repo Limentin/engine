@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -15,6 +14,7 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use limentin_base::Place;
 use tokio::time::sleep;
 
 use crate::dial::{Dial, Purpose, To, Wire};
@@ -35,7 +35,7 @@ const PING_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sends requests to the servers of one pool, and keeps connections for the next ones.
 pub struct Backends<B> {
   dial: Dial,
-  open: Arc<Mutex<HashMap<SocketAddr, Open<B>>>>,
+  open: Arc<Mutex<HashMap<Place, Open<B>>>>,
 }
 
 impl<B> Clone for Backends<B> {
@@ -71,7 +71,7 @@ impl<B> Default for Open<B> {
 /// A server to send a request to.
 #[derive(Clone, Copy)]
 pub struct Server<'a> {
-  pub address: SocketAddr,
+  pub address: Place,
   /// As the config names it.
   pub host: &'a str,
 }
@@ -200,7 +200,7 @@ where
     )
   }
 
-  fn take(&self, address: SocketAddr) -> Option<Connection<B>> {
+  fn take(&self, address: Place) -> Option<Connection<B>> {
     let mut open = lock(&self.open);
     let open = open.get_mut(&address)?;
     open.shared.retain(|shared| !shared.sender.is_closed());
@@ -258,7 +258,7 @@ where
     &self,
     answer: Response<Incoming>,
     connection: Connection<B>,
-    address: SocketAddr,
+    address: Place,
   ) -> Response<Answer<B>> {
     let lease = Lease {
       connection: Some(connection),
@@ -346,7 +346,7 @@ pub fn shape_http2<B>(
   Ok(())
 }
 
-async fn close_old_ones<B>(open: Weak<Mutex<HashMap<SocketAddr, Open<B>>>>) {
+async fn close_old_ones<B>(open: Weak<Mutex<HashMap<Place, Open<B>>>>) {
   loop {
     sleep(LOOK_FOR_OLD).await;
     let Some(open) = open.upgrade() else {
@@ -370,8 +370,8 @@ pub struct Answer<B> {
 
 struct Lease<B> {
   connection: Option<Connection<B>>,
-  address: SocketAddr,
-  open: Weak<Mutex<HashMap<SocketAddr, Open<B>>>>,
+  address: Place,
+  open: Weak<Mutex<HashMap<Place, Open<B>>>>,
 }
 
 impl<B> Answer<B> {

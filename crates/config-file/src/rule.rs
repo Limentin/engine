@@ -39,6 +39,7 @@ pub struct Rule {
   pub redirect: Option<TextOr<Redirect>>,
   pub answer: Option<Answer>,
   pub fetch: Option<Fetch>,
+  pub go_to: Option<String>,
   pub refuse: bool,
   pub timeouts: Option<Timeouts>,
   pub last: bool,
@@ -192,12 +193,23 @@ pub struct Table {
   #[serde(default = "text")]
   pub kind: String,
   #[serde(default)]
+  pub ignore_case: bool,
+  #[serde(default)]
   pub entries: BTreeMap<String, String>,
+  #[serde(default)]
+  pub patterns: Vec<TablePattern>,
   pub file: Option<String>,
   /// For places.
   pub value: Option<String>,
   #[serde(default)]
   pub default: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePattern {
+  pub matches: String,
+  pub value: String,
 }
 
 #[derive(Deserialize)]

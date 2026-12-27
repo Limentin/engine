@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
-use limentin_expression::{Condition, Field, Moment, Template};
+use limentin_expression::{Condition, Field, Moment, RegularExpression, Template};
 
 use crate::access::{check_cors, check_csrf, check_security_headers, check_signed_link};
 use crate::basics::{Result, above_zero, check_name, count, seconds, wrong};
@@ -13,7 +13,7 @@ use crate::cache::check_caching;
 use crate::file::TextOr;
 use crate::filter::check_mode;
 use crate::{
-  Action, Answer, AnswerBody, Ask, CookieChange, Copy, Counter, Fault, Fetch, HeaderChange,
+  Action, Answer, AnswerBody, Ask, CookieChange, Copy, Counter, Fault, Fetch, GoTo, HeaderChange,
   Limiter, Password, Rate, Rule, Share, Split, Table, TableKind, Timeouts, file_rule as file,
 };
 
@@ -49,6 +49,8 @@ pub struct Names {
   /// The most that an answer in a cache can have, in bytes.
   pub largest: HashMap<Name, u64>,
   pub policies: Vec<(Name, Vec<Rule>)>,
+  /// The tables that look up something from the answer.
+  pub about_answers: HashSet<Name>,
   /// The tables, splits, counters and limiters whose key only a request has. For a connection it
   /// would be empty, and an empty key is one without a limit.
   pub only_http: HashSet<(&'static str, Name)>,
@@ -77,26 +79,6 @@ impl Names {
     Ok(rules)
   }
 
-  /// The same for a virtual server or a route, which answers in other words than a stream.
-  pub fn http_rules(
-    &self,
-    place: &str,
-    policies: &[String],
-    own: Vec<file::Rule>,
-  ) -> Result<Vec<Rule>> {
-    let rules = self.rules(place, policies, own)?;
-    match rules
-      .iter()
-      .find(|rule| rule.actions.contains(&Action::Refuse))
-    {
-      Some(rule) => wrong(format!(
-        "{}: refuse is for streams, a request gets an answer such as {{ status = 403 }}",
-        rule.place
-      )),
-      None => Ok(rules),
-    }
-  }
-
   fn rule(&self, place: String, rule: file::Rule) -> Result<Rule> {
     let when = match &rule.when {
       None => None,
@@ -109,32 +91,33 @@ impl Names {
     }
     let is_json = |field: &Field| matches!(field, Field::Json(_));
     if let Some(when) = &when
-      && when.moment() == Moment::Answer
+      && self.moment(when.fields()) == Moment::Answer
       && when.fields().any(is_json)
     {
       return wrong(json_too_late(&place));
     }
     let too_late = "a rule can't know how the request ends";
-    if when.as_ref().map(Condition::moment) == Some(Moment::End) {
+    let mut moment = self.moment(when.iter().flat_map(Condition::fields));
+    if moment == Moment::End {
       return wrong(format!("{place}: {too_late}"));
     }
     let last = rule.last;
-    let after_answer = when.as_ref().map(Condition::moment) == Some(Moment::Answer);
+    let after_answer = moment == Moment::Answer;
     let actions = self.actions(&place, rule, after_answer)?;
     if actions.is_empty() && !last {
       return wrong(format!("{place}: it does nothing"));
     }
-    let mut moment = when.as_ref().map_or(Moment::Request, Condition::moment);
     for action in &actions {
       let (known, template) = needs(action);
       if after_answer && known != Moment::Answer {
         return wrong(format!(
           "{place}: its condition is about the answer, and then it is too late for all but \
-           answer_headers, cookies, fix_redirects, count, plugin, redirect, answer and fetch"
+           answer_headers, cookies, fix_redirects, count, plugin, redirect, answer, fetch and \
+           go_to"
         ));
       }
       let Some(template) = template else { continue };
-      match template.moment() {
+      match self.moment(template.fields()) {
         Moment::End => return wrong(format!("{place}: {too_late}")),
         Moment::Answer if !after_answer && (known == Moment::Request || ends(action)) => {
           return wrong(format!(
@@ -155,6 +138,12 @@ impl Names {
           template.text()
         ));
       }
+    }
+    let jumps = actions.iter().any(|one| matches!(one, Action::GoTo(_)));
+    if after_answer && jumps && actions.len() > 1 {
+      return wrong(format!(
+        "{place}: when the answer decides about go_to, nothing else can be in the same rule"
+      ));
     }
     if after_answer && last {
       return wrong(format!("{place}: last is only for rules before the answer"));
@@ -342,22 +331,24 @@ impl Names {
       actions.push(Action::Refuse);
       endings += 1;
     }
+    if let Some(to) = &rule.go_to {
+      actions.push(Action::GoTo(self.go_to(&format!("{place}: go_to"), to)?));
+      endings += 1;
+    }
     if endings > 1 {
       return wrong(format!(
-        "{place}: write only one of redirect, answer, fetch and refuse"
+        "{place}: write only one of redirect, answer, fetch, refuse and go_to"
       ));
     }
     Ok(actions)
   }
 
   fn answer(&self, place: &str, answer: file::Answer, after_answer: bool) -> Result<Answer> {
-    if after_answer && answer.status.is_none() {
-      return wrong(format!(
-        "{place}: this answer needs its status, or an error would look like a success"
-      ));
-    }
     Ok(Answer {
-      status: status(place, answer.status.unwrap_or(200))?,
+      status: match answer.status {
+        None if after_answer => None,
+        code => Some(status(place, code.unwrap_or(200))?),
+      },
       content_type: HeaderValue::from_str(&answer.content_type)
         .or_else(|_| wrong(format!("{place}: {:?} is no type", answer.content_type)))?,
       body: match (answer.text, answer.file) {
@@ -395,10 +386,31 @@ impl Names {
     self.template(place, text)
   }
 
+  /// A path, or the name of a route.
+  pub fn go_to(&self, place: &str, text: &str) -> Result<GoTo> {
+    if text.starts_with(['/', '$']) {
+      return self.template(place, text).map(GoTo::Path);
+    }
+    check_name("route", text).map(GoTo::Route).or_else(|_| {
+      wrong(format!(
+        "{place}: {text:?} is neither a path, which starts with a slash, nor the name of a route"
+      ))
+    })
+  }
+
   pub fn template(&self, place: &str, text: &str) -> Result<Template> {
     let template = Template::parse(text).or_else(|error| wrong(format!("{place}: {error}")))?;
     self.fields(place, template.fields())?;
     Ok(template)
+  }
+
+  /// When all of these are known.
+  pub fn moment<'a>(&self, fields: impl Iterator<Item = &'a Field>) -> Moment {
+    let moments = fields.map(|field| match field {
+      Field::Table(name) if self.about_answers.contains(name) => Moment::Answer,
+      other => other.moment(),
+    });
+    moments.max().unwrap_or(Moment::Request)
   }
 
   /// Whether the names in them exist.
@@ -421,7 +433,7 @@ impl Names {
     let name = check_name("limiter", &limiter.name)?;
     let what = format!("limiter {name}");
     let by = self.template(&what, &limiter.by)?;
-    if by.moment() != Moment::Request {
+    if self.moment(by.fields()) != Moment::Request {
       return wrong(format!("{what}: by must be known when the request comes"));
     }
     if limiter.requests.is_none()
@@ -488,6 +500,8 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
     | Action::Fault(_) => (Moment::Request, None),
     Action::Ask(ask) => (Moment::Request, Some(&ask.path)),
     Action::Rewrite(to) => (Moment::Request, Some(to)),
+    Action::GoTo(GoTo::Path(to)) => (Moment::Answer, Some(to)),
+    Action::GoTo(GoTo::Route(_)) => (Moment::Answer, None),
     Action::Header(change) => (Moment::Request, change.value()),
     Action::SecurityHeaders(_)
     | Action::Count(_)
@@ -508,7 +522,7 @@ fn needs(action: &Action) -> (Moment, Option<&Template>) {
 fn ends(action: &Action) -> bool {
   matches!(
     action,
-    Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_)
+    Action::Redirect(..) | Action::Answer(_) | Action::Fetch(_) | Action::GoTo(_)
   )
 }
 
@@ -625,10 +639,15 @@ fn cookie_change(place: &str, cookies: file::Cookies) -> Result<CookieChange> {
 /// The key of a table, a split or a counter. It can't ask for another one of them, or two could
 /// ask each other for ever.
 fn key(what: &str, text: &str) -> Result<Template> {
-  let template = Template::parse(text).or_else(|error| wrong(format!("{what}: by: {error}")))?;
+  let template = any_key(what, text)?;
   if template.moment() != Moment::Request {
     return wrong(format!("{what}: by must be known when the request comes"));
   }
+  Ok(template)
+}
+
+fn any_key(what: &str, text: &str) -> Result<Template> {
+  let template = Template::parse(text).or_else(|error| wrong(format!("{what}: by: {error}")))?;
   let has_key =
     |field: &Field| matches!(field, Field::Table(_) | Field::Split(_) | Field::Counter(_));
   if template.fields().any(has_key) {
@@ -651,7 +670,9 @@ pub fn check_table(table: file::Table) -> Result<Table> {
       ));
     }
     (_, Some(_)) => return wrong(format!("{what}: value is only for kind = \"place\"")),
-    ("text", None) => TableKind::Text,
+    ("text", None) => TableKind::Text {
+      ignore_case: table.ignore_case,
+    },
     ("range", None) => TableKind::Range,
     ("network", None) => TableKind::Network,
     (other, None) => {
@@ -660,6 +681,18 @@ pub fn check_table(table: file::Table) -> Result<Table> {
       ));
     }
   };
+  let is_text = matches!(kind, TableKind::Text { .. });
+  if !is_text && (table.ignore_case || !table.patterns.is_empty()) {
+    return wrong(format!(
+      "{what}: ignore_case and patterns are only for kind = \"text\""
+    ));
+  }
+  let mut patterns = Vec::new();
+  for one in table.patterns {
+    let pattern = RegularExpression::parse(&one.matches);
+    let pattern = pattern.or_else(|error| wrong(format!("{what}: patterns: {error}")))?;
+    patterns.push((pattern, one.value));
+  }
   let is_place = matches!(kind, TableKind::Place(_));
   if is_place && (table.file.is_none() || !table.entries.is_empty()) {
     return wrong(format!("{what}: places come from a file"));
@@ -670,10 +703,18 @@ pub fn check_table(table: file::Table) -> Result<Table> {
       return wrong(format!("{what}: {why}"));
     }
   }
+  // What the answer says can be looked up too, by rules about the answer.
+  let by = any_key(&what, &table.by)?;
+  if ![Moment::Request, Moment::Answer].contains(&by.moment()) {
+    return wrong(format!(
+      "{what}: by is something from the head of the request or of the answer"
+    ));
+  }
   Ok(Table {
-    by: key(&what, &table.by)?,
+    by,
     kind,
     entries,
+    patterns,
     file: table.file.map(PathBuf::from),
     default: table.default,
     name,

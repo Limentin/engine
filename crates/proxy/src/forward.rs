@@ -31,11 +31,14 @@ use crate::calls::{self, Announcer};
 use crate::content::fit_to_client;
 use crate::exchange::{Exchange, FromBackend, Way};
 use crate::facts::{Answered, End, Known};
+use crate::jump::MOST_JUMPS;
 use crate::listen::Held;
 use crate::models::{Choosing, by_order};
 use crate::plugins::{Readers, carry_frames, want_messages};
 use crate::record::{CAPTURED_BODY, tell_the_end};
 use crate::reply::{Failure, From, Reply, without_body};
+use crate::scripts::prepare as prepare_for_scripts;
+use crate::serve::Served;
 use crate::session::open_session;
 use crate::snapshot::Snapshot;
 use crate::visit::{Next, Visit, address_of_client, join};
@@ -253,7 +256,7 @@ impl<'a> Trip<'a> {
     ];
     let prefix = route
       .filter(|route| route.strip_prefix && !visit.is_rewritten)
-      .map_or("", |route| &route.path);
+      .map_or("", |route| route.prefix());
     let mut reply = visit.finish(lists, prefix, reply).await;
     if is_new && let Some(cookie) = visitor_cookie(server, &visit.known) {
       reply
@@ -303,24 +306,56 @@ impl<'a> Trip<'a> {
     if let Some(page) = Box::pin(visit.sign_in_page(self.server)).await {
       return page;
     }
-    let next = visit.run(&self.server.rules).await?;
-    if let Next::Answer(reply) = next {
-      return Ok(reply);
+    let has_rules = match visit.run(&self.server.rules).await? {
+      Next::Answer(reply) => return Ok(reply),
+      Next::MoreRules | Next::Jump => true,
+      Next::Backend => false,
+    };
+    let start = visit.start();
+    let mut was_rewritten = false;
+    for _ in 0..=MOST_JUMPS {
+      let path = &visit.known.path;
+      let name = visit.goes_to.take();
+      let route = limentin_rules::find_route(self.server, name, path).ok_or_else(nothing)?;
+      was_rewritten |= std::mem::take(&mut visit.is_rewritten);
+      self.route = Some(route);
+      visit.known.route = Some(route.path.clone());
+      if route.internal && name.is_none() && !was_rewritten {
+        return Err(nothing());
+      }
+      let reply = self.take(visit, route, has_rules, was_rewritten).await;
+      let lists = [self.server.rules.as_slice(), &route.rules];
+      let reply = reply.transpose();
+      if let Some(reply) = reply.and_then(|reply| visit.stays(lists, reply, self.grpc)) {
+        return reply;
+      }
+      visit.start_over(&start);
     }
-    let route = limentin_rules::select_route(self.server, &visit.known.path).ok_or_else(nothing)?;
-    self.route = Some(route);
-    visit.known.route = Some(route.path.clone());
+    let text = "the routes send this request around in a circle";
+    Err(Failure::new(StatusCode::INTERNAL_SERVER_ERROR, text))
+  }
+
+  /// What one route does with the request. `None` if it goes on to another one.
+  async fn take(
+    &mut self,
+    visit: &mut Visit<'a>,
+    route: &'a Route,
+    has_rules: bool,
+    was_rewritten: bool,
+  ) -> Result<Option<Reply>, Failure> {
+    let snapshot = visit.snapshot;
     if let Some(idle) = route.idle {
       visit.way.idle = idle;
     }
     if let Some(most) = route.max_request {
       visit.limit_body(most)?;
     }
-    let was_rewritten = std::mem::take(&mut visit.is_rewritten);
-    if matches!(next, Next::MoreRules)
-      && let Next::Answer(reply) = visit.run(&route.rules).await?
-    {
-      return Ok(reply);
+    if has_rules {
+      match visit.run(&route.rules).await? {
+        Next::Answer(reply) => return Ok(Some(reply)),
+        Next::Jump => return Ok(None),
+        Next::MoreRules | Next::Backend => {}
+      }
     }
     let query = visit.known.query.as_deref();
     let path = if visit.is_rewritten {
@@ -336,32 +371,40 @@ impl<'a> Trip<'a> {
       Box::pin(visit.filter_request(self.grpc)).await?;
     }
     let is_stripped = route.strip_prefix && !visit.is_rewritten && !was_rewritten;
-    if let Some(files) = route.files.as_ref().filter(|_| visit.pool.is_none())
-      && let Some(reply) =
-        Box::pin(visit.serve(files, &path, route.pool.is_some(), is_stripped)).await?
-    {
-      return Ok(reply);
+    if let Some(files) = route.files.as_ref().filter(|_| visit.pool.is_none()) {
+      let has_pool = route.pool.is_some();
+      match Box::pin(visit.serve(files, &path, has_pool, is_stripped)).await? {
+        Served::Reply(reply) => return Ok(Some(reply)),
+        Served::Elsewhere => return Ok(None),
+        Served::ByPool => {}
+      }
     }
     if let Some(name) = &route.mqtt
       && (self.websocket.is_some() || route.pool.is_none())
     {
-      return crate::devices::open(visit, name, self.websocket.take());
+      return crate::devices::open(visit, name, self.websocket.take()).map(Some);
     }
     if route.admin && visit.pool.is_none() {
-      return Box::pin(crate::api::ask(visit, &path)).await;
+      return Box::pin(crate::api::ask(visit, &path)).await.map(Some);
     }
     if let Some(name) = &route.ai
       && visit.pool.is_none()
     {
-      return Box::pin(crate::models::ask(visit, name, &path)).await;
+      return Box::pin(crate::models::ask(visit, name, &path))
+        .await
+        .map(Some);
     }
     if let Some(name) = &route.mcp
       && visit.pool.is_none()
     {
-      return Box::pin(crate::models::call(visit, name, &path)).await;
+      return Box::pin(crate::models::call(visit, name, &path))
+        .await
+        .map(Some);
     }
     if let Some(name) = route.dns.as_ref().filter(|_| visit.pool.is_none()) {
-      return Box::pin(crate::dns::ask(visit, name, &path)).await;
+      return Box::pin(crate::dns::ask(visit, name, &path))
+        .await
+        .map(Some);
     }
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
     if let Some(name) = &route.webrtc {
@@ -373,6 +416,9 @@ impl<'a> Trip<'a> {
       visit.parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
     }
     visit.wait_for(route.buffer.request).await?;
+    if let Some(scripts) = snapshot.backend(pool).and_then(|one| one.scripts.as_ref()) {
+      Box::pin(prepare_for_scripts(visit, scripts)).await?;
+    }
     visit.send_copies(&path).await?;
     if !snapshot.observer.captures.is_empty() {
       if !visit.way.websocket {
@@ -405,7 +451,7 @@ impl<'a> Trip<'a> {
       self.send(visit, pool, &path).await
     };
     visit.known.server_time = Some(start.elapsed());
-    reply
+    reply.map(Some)
   }
 
   async fn send_cached(
@@ -488,9 +534,9 @@ impl<'a> Trip<'a> {
         None => body,
       }
     });
-    let response = match talk {
+    let response = match talk.zip(server.ip()) {
       None => response,
-      Some(talk) => talk.tell(response, server),
+      Some((talk, server)) => talk.tell(response, server),
     };
     let mut reply = Reply::from_backend(response, from);
     if let Some(cookie) = set_cookie {

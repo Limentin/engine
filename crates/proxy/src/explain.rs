@@ -9,8 +9,8 @@ use http::{HeaderMap, Method, Request, header};
 use limentin_base::Name;
 use limentin_client::{TlsFacts, resolve};
 use limentin_config::{
-  Action, AnswerBody, Condition, Field, FilterMode, HeaderChange, HostPattern, Moment, Protocol,
-  Rule, Template, VirtualServer,
+  Action, AnswerBody, Condition, Field, FilterMode, GoTo, HeaderChange, HostPattern, Moment,
+  Protocol, Route, Rule, Template, VirtualServer,
 };
 use limentin_expression::{Facts, Found};
 use limentin_request::{clean_path, merge_slashes};
@@ -18,6 +18,7 @@ use limentin_request::{clean_path, merge_slashes};
 use crate::facts::Known;
 use crate::filter::imagine;
 use crate::forward::Ends;
+use crate::jump::MOST_JUMPS;
 use crate::listen::Held;
 use crate::snapshot::Snapshot;
 
@@ -124,6 +125,7 @@ pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<Strin
     lines,
     pool: None,
     is_rewritten: false,
+    goes_to: None,
     filter: None,
     uri: parts.uri.to_string(),
   };
@@ -166,10 +168,10 @@ fn why(server: &VirtualServer, host: &str) -> String {
     })
     .collect();
   below.sort_by_key(|end| end.len());
-  format!(
-    "because of *{}",
-    below.last().map_or("", |end| end.as_str())
-  )
+  match below.last() {
+    Some(end) => format!("because of *{end}"),
+    None => "because it is the default on this address".to_owned(),
+  }
 }
 
 struct Story {
@@ -177,6 +179,8 @@ struct Story {
   lines: Vec<String>,
   pool: Option<String>,
   is_rewritten: bool,
+  /// The name of the next route. Without one, the path decides.
+  goes_to: Option<Name>,
   filter: Option<(Name, Option<FilterMode>)>,
   /// The path and the query, as they were sent.
   uri: String,
@@ -186,6 +190,7 @@ enum After {
   MoreRules,
   Backend,
   Answered,
+  Jump,
 }
 
 impl Story {
@@ -194,33 +199,10 @@ impl Story {
   }
 
   fn tell(&mut self, server: &VirtualServer) {
-    let after = self.run(&server.rules);
-    let route = match after {
+    let route = match self.run(&server.rules) {
       After::Answered => None,
-      After::MoreRules | After::Backend => {
-        let route = limentin_rules::select_route(server, &self.known.path);
-        if let Some(route) = route {
-          self.say(format!(
-            "route {} takes the path {}",
-            route.path, self.known.path
-          ));
-          self.known.route = Some(route.path.clone());
-          let was_rewritten = std::mem::take(&mut self.is_rewritten);
-          let after = match after {
-            After::MoreRules => self.run(&route.rules),
-            _ => After::Backend,
-          };
-          if !matches!(after, After::Answered) && !self.is_filtered() {
-            self.send(route, was_rewritten);
-          }
-        } else {
-          self.say(format!(
-            "no route takes the path {}: status 404",
-            self.known.path
-          ));
-        }
-        route
-      }
+      After::Backend => self.tell_routes(server, false),
+      After::MoreRules | After::Jump => self.tell_routes(server, true),
     };
     let rules = server
       .rules
@@ -242,7 +224,65 @@ impl Story {
     }
   }
 
-  fn send(&mut self, route: &limentin_config::Route, was_rewritten: bool) {
+  /// Returns the route that has the last word.
+  fn tell_routes<'a>(&mut self, server: &'a VirtualServer, has_rules: bool) -> Option<&'a Route> {
+    let pool = self.pool.clone();
+    let mut was_rewritten = false;
+    for _ in 0..=MOST_JUMPS {
+      let name = self.goes_to.take();
+      let path = &self.known.path;
+      let Some(route) = limentin_rules::find_route(server, name.as_ref(), path) else {
+        self.say(format!("no route takes the path {path}: status 404"));
+        return None;
+      };
+      was_rewritten |= std::mem::take(&mut self.is_rewritten);
+      if route.internal && name.is_none() && !was_rewritten {
+        self.say(format!(
+          "route {} is not for clients: status 404",
+          route.path
+        ));
+        return None;
+      }
+      self.say(format!("route {} takes the path {path}", route.path));
+      self.known.route = Some(route.path.clone());
+      let after = if has_rules {
+        self.run(&route.rules)
+      } else {
+        After::Backend
+      };
+      match after {
+        After::Answered => return Some(route),
+        After::Jump => {}
+        After::MoreRules | After::Backend => {
+          if self.is_filtered() {
+            return Some(route);
+          }
+          let files = route.files.as_ref().filter(|_| self.pool.is_none());
+          if let Some(files) = files {
+            let folder = files.folder.display();
+            self.say(format!("a file in {folder} is the answer, if one is there"));
+          }
+          match files.and_then(|files| files.otherwise.as_ref()) {
+            Some(to) => {
+              self.say("if none is there:");
+              if !self.go_to(to, &Found::default()) {
+                return Some(route);
+              }
+            }
+            None => {
+              self.send(route, was_rewritten);
+              return Some(route);
+            }
+          }
+        }
+      }
+      self.pool.clone_from(&pool);
+    }
+    self.say("this goes around in a circle: status 500");
+    None
+  }
+
+  fn send(&mut self, route: &Route, was_rewritten: bool) {
     let known = &self.known;
     let path = if route.strip_prefix && !self.is_rewritten {
       let path = limentin_rules::path_for_backend(route, &known.path, known.query.as_deref());
@@ -254,7 +294,7 @@ impl Story {
       }
     };
     let how = match (route.strip_prefix && !self.is_rewritten, was_rewritten) {
-      (true, _) => format!(" (without {} in front)", route.path),
+      (true, _) => format!(" (without {} in front)", route.prefix()),
       _ => String::new(),
     };
     let pool = self.pool.clone();
@@ -330,6 +370,9 @@ impl Story {
           return After::Answered;
         }
       }
+      if rule.jump().is_some() {
+        return After::Jump;
+      }
       if rule.last {
         self.say("    no other rule");
         return After::Backend;
@@ -341,10 +384,7 @@ impl Story {
   /// What the condition looked at.
   fn say_values(&mut self, when: &Condition) {
     let mut said: Vec<String> = Vec::new();
-    for field in when
-      .fields()
-      .filter(|field| field.moment() == Moment::Request)
-    {
+    for field in when.fields().filter(|field| self.is_known(field)) {
       let value = self.known.get(field);
       let value = value.map_or_else(|| "nothing".to_owned(), |value| format!("{value:?}"));
       let line = format!("    {} is {value}", field.name());
@@ -355,27 +395,46 @@ impl Story {
     self.lines.extend(said);
   }
 
+  /// Returns whether the request can go on there.
+  fn go_to(&mut self, to: &GoTo, found: &Found) -> bool {
+    match to {
+      GoTo::Route(name) => {
+        self.say(format!("    it goes on at route {name}"));
+        self.goes_to = Some(name.clone());
+        true
+      }
+      GoTo::Path(path) => self.rewrite(path, found),
+    }
+  }
+
+  fn rewrite(&mut self, to: &Template, found: &Found) -> bool {
+    let filled = to.fill(&self.known, found).into_owned();
+    let (path, query) = match filled.split_once('?') {
+      Some((path, query)) => (path, Some(query)),
+      None => (filled.as_str(), None),
+    };
+    let Ok(path) = clean_path(path) else {
+      self.say(format!("    {filled:?} is not a valid path: status 400"));
+      return false;
+    };
+    self.known.path = merge_slashes(&path);
+    if let Some(query) = query {
+      self.known.query = Some(query.to_owned()).filter(|query| !query.is_empty());
+    }
+    self.is_rewritten = true;
+    self.say(format!("    the path is now {}", self.known.path));
+    true
+  }
+
   /// Does what only changes the story. Returns whether the request is over.
   fn act(&mut self, action: &Action, found: &Found) -> bool {
     match action {
-      Action::Rewrite(to) => {
-        let filled = to.fill(&self.known, found).into_owned();
-        let (path, query) = match filled.split_once('?') {
-          Some((path, query)) => (path, Some(query)),
-          None => (filled.as_str(), None),
-        };
-        let Ok(path) = clean_path(path) else {
-          self.say(format!("    {filled:?} is not a valid path: status 400"));
-          return true;
-        };
-        self.known.path = merge_slashes(&path);
-        if let Some(query) = query {
-          self.known.query = Some(query.to_owned()).filter(|query| !query.is_empty());
-        }
-        self.is_rewritten = true;
-        self.say(format!("    the path is now {}", self.known.path));
-        false
+      Action::GoTo(to) => !self.go_to(to, found),
+      Action::Refuse => {
+        self.say("the client gets no answer at all");
+        true
       }
+      Action::Rewrite(to) => !self.rewrite(to, found),
       Action::Filter(choice) => {
         self.filter.clone_from(choice);
         false
@@ -393,10 +452,8 @@ impl Story {
         true
       }
       Action::Answer(answer) => {
-        self.say(format!(
-          "the gateway answers with status {}",
-          answer.status.as_u16()
-        ));
+        let status = answer.status.unwrap_or_default().as_u16();
+        self.say(format!("the gateway answers with status {status}"));
         true
       }
       Action::Fetch(fetch) => {
@@ -447,6 +504,8 @@ impl Story {
       Action::Filter(None) => "look for no attacks".to_owned(),
       Action::Filter(Some((name, _))) => format!("look for attacks with filter {name}"),
       Action::Refuse => "close it without a word".to_owned(),
+      Action::GoTo(GoTo::Route(name)) => format!("go on at route {name}"),
+      Action::GoTo(GoTo::Path(path)) => format!("go on at the route for {}", path.text()),
       Action::Count(name) => format!("count it in counter {name}"),
       Action::Header(one) => change(one, "request"),
       Action::AnswerHeader(one) => change(one, "answer"),
@@ -474,24 +533,34 @@ impl Story {
       Action::FixRedirects => "fix redirects of the backend".to_owned(),
       Action::Cookies(_) => "change the cookies of the backend".to_owned(),
       Action::Redirect(to, status) => format!("redirect ({}) to {}", status.as_u16(), to.text()),
-      Action::Answer(answer) => match &answer.body {
-        AnswerBody::Text(_) => format!("answer with status {}", answer.status.as_u16()),
-        AnswerBody::File(file) => {
-          format!(
-            "answer with status {} and {}",
-            answer.status.as_u16(),
-            file.display()
-          )
+      Action::Answer(answer) => {
+        let status = answer.status.map(|status| status.as_u16().to_string());
+        let status = status.as_deref().unwrap_or("of before");
+        match &answer.body {
+          AnswerBody::Text(_) => format!("answer with status {status}"),
+          AnswerBody::File(file) => format!("answer with status {status} and {}", file.display()),
         }
-      },
+      }
       Action::Fetch(fetch) => format!("fetch {} from pool {}", fetch.path.text(), fetch.pool),
     }
+  }
+
+  /// Whether it doesn't need the answer.
+  fn is_known(&self, field: &Field) -> bool {
+    let looks_up = match field {
+      Field::Table(name) => {
+        let mut tables = self.known.snapshot.config.tables.iter();
+        tables.find(|table| table.name == *name)
+      }
+      _ => None,
+    };
+    looks_up.map_or(field.moment(), |table| table.by.moment()) == Moment::Request
   }
 
   /// A template with its value, if that is known already.
   fn show(&self, template: &Template) -> String {
     let mut fields = template.fields();
-    if fields.any(|field: &Field| field.moment() != Moment::Request) || template.uses_found() {
+    if fields.any(|field| !self.is_known(field)) || template.uses_found() {
       return template.text().to_owned();
     }
     format!("{:?}", template.fill(&self.known, &Found::default()))

@@ -1,6 +1,7 @@
 //! What clients and media servers say to each other before a call. The gateway learns from it which
 //! packets to let in, and writes its own addresses in place of those of the server.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
@@ -66,7 +67,7 @@ impl Announcer {
 
   fn announce(&self, said: &Description) -> Result<Arc<Call>, Full> {
     let (calls, server) = (&self.door.calls, self.taken.label().to_owned());
-    let home = self.taken.server().address;
+    let home = where_it_is(self.taken.server().address);
     let host = Box::new((self.keeper)());
     let call = calls.announce(server, home, self.start.client, host)?;
     calls.describe(&call, said);
@@ -76,7 +77,7 @@ impl Announcer {
   /// A message of the server on its way to the client. `None`: it stays as it is.
   fn to_client(&self, messages: &dyn Messages, text: &str) -> Option<String> {
     let ours = self.door.public();
-    let server = self.taken.server().address.ip();
+    let server = where_it_is(self.taken.server().address).ip();
     let place = Place {
       ours: &ours,
       server,
@@ -211,7 +212,7 @@ pub async fn send(
       Some(door.calls.find(id).ok_or_else(gone)?)
     }
   };
-  visit.way.only = call.as_ref().map(|call| call.home);
+  visit.way.only = call.as_ref().map(|call| call.home.into());
   if let Some(messages) = messages_in(&visit.parts.headers) {
     if call.is_none() && visit.parts.method == Method::POST {
       door.calls.has_room(visit.known.client).map_err(no_room)?;
@@ -336,13 +337,19 @@ fn describe_again(
   let ours = announcer.door.public();
   let place = Place {
     ours: &ours,
-    server: announcer.taken.server().address.ip(),
+    server: where_it_is(announcer.taken.server().address).ip(),
   };
   let changed = messages.to_client(text, place)?;
   for said in &changed.descriptions {
     announcer.door.calls.describe(call, said);
   }
   Some(changed.text)
+}
+
+/// The config refuses servers without an address here.
+fn where_it_is(server: limentin_base::Place) -> SocketAddr {
+  let localhost = SocketAddr::from(([127, 0, 0, 1], 0));
+  server.ip().unwrap_or(localhost)
 }
 
 fn lead_back(headers: &mut HeaderMap, id: u128) {

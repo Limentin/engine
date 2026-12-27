@@ -26,10 +26,10 @@ pub use filter::{
   AnswerCheck, Api, Attacks, Bots, Challenge, Exception, Filter, FilterField, FilterMode, KnownBot,
   Longer, RuleChoice,
 };
-pub use limentin_expression::{Condition, Field, Moment, Network, Template};
+pub use limentin_expression::{Condition, Field, Moment, Network, RegularExpression, Template};
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
 pub use rule::{
   Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
-  Fault, Fetch, HeaderChange, Limiter, LogTarget, Password, Rate, Rule, Share, Split, Table,
+  Fault, Fetch, GoTo, HeaderChange, Limiter, LogTarget, Password, Rate, Rule, Share, Split, Table,
   TableKind, Timeouts, read_range,
 };

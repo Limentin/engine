@@ -314,7 +314,7 @@ impl Origin {
 pub fn early(names: &Names, what: &str, text: Option<&String>) -> Result<Option<Template>> {
   let Some(text) = text else { return Ok(None) };
   let template = names.template(what, text)?;
-  if template.moment() != Moment::Request || template.uses_found() {
+  if names.moment(template.fields()) != Moment::Request || template.uses_found() {
     return wrong(format!(
       "{what}: {text:?} must be known when the request comes"
     ));

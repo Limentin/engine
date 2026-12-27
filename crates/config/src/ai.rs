@@ -150,7 +150,7 @@ fn condition(names: &Names, place: &str, text: Option<&String>) -> Result<Option
   let Some(text) = text else { return Ok(None) };
   let when = Condition::parse(text).or_else(|error| wrong(format!("{place}: when: {error}")))?;
   names.fields(place, when.fields())?;
-  if when.moment() != Moment::Request {
+  if names.moment(when.fields()) != Moment::Request {
     return wrong(format!(
       "{place}: when: {text:?} must be known when the request comes"
     ));

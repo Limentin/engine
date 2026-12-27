@@ -3,14 +3,13 @@
 //! own, so rules, limits and logs are about questions, not about connections.
 
 use std::io;
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::StatusCode;
-use limentin_base::Name;
+use limentin_base::{Name, Place};
 use limentin_client::TlsFacts;
 use limentin_config::{Config, Protocol, Site, Stream};
 use limentin_dns::{
@@ -98,13 +97,13 @@ struct Lines(Mutex<Vec<Line>>);
 
 struct Line {
   pool: Name,
-  address: SocketAddr,
+  address: Place,
   since: Instant,
   wire: Wire,
 }
 
 impl Lines {
-  fn take(&self, pool: &Name, address: SocketAddr) -> Option<Wire> {
+  fn take(&self, pool: &Name, address: Place) -> Option<Wire> {
     let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
     lines.retain(|line| line.since.elapsed() < IDLE);
     let fits = |line: &Line| line.address == address && line.pool == *pool;
@@ -112,7 +111,7 @@ impl Lines {
     Some(lines.swap_remove(place).wire)
   }
 
-  fn keep(&self, pool: &Name, address: SocketAddr, wire: Wire) {
+  fn keep(&self, pool: &Name, address: Place, wire: Wire) {
     let mut lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
     if lines.len() < MOST_IDLE {
       lines.push(Line {

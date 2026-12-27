@@ -1,6 +1,5 @@
 //! The way of a request to a model: one provider after the other, until one of them says something.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -10,7 +9,7 @@ use http::uri::PathAndQuery;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use limentin_ai::{Api, Object, Stream, translate_answer, translate_error, translate_request};
-use limentin_base::QuietLog;
+use limentin_base::{Place, QuietLog};
 use limentin_config::Target;
 use limentin_http::{Body, full, read_ahead};
 use serde_json::{Value, json};
@@ -18,7 +17,7 @@ use tokio::time::{timeout, timeout_at};
 
 use crate::plan::{Plan, answer, now, refuse};
 use crate::told::{Heard, Telling};
-use crate::{Came, Errand, Place, Post};
+use crate::{Answerer, Came, Errand, Post};
 
 static TROUBLES: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
 
@@ -58,7 +57,7 @@ const HIDDEN: [&str; 6] = [
 pub struct Reply {
   pub response: Response<Body>,
   /// Nothing if the gateway answers itself.
-  pub place: Option<Place>,
+  pub place: Option<Answerer>,
 }
 
 /// A request as one provider gets it.
@@ -80,7 +79,7 @@ struct Trouble {
 enum Outcome {
   Answered(Reply),
   /// Another server of the provider may do better than this one.
-  Server(SocketAddr, Trouble),
+  Server(Place, Trouble),
   /// Only another provider can do better.
   Provider(Trouble),
 }
@@ -256,7 +255,7 @@ impl Plan {
     target: &Target,
     letter: &Letter,
     post: &dyn Post,
-    avoid: &[SocketAddr],
+    avoid: &[Place],
   ) -> Outcome {
     let service = Arc::clone(&self.account.service);
     let stations = service.stations.get(&target.provider.name);
@@ -334,7 +333,7 @@ impl Plan {
   }
 
   /// Why a provider says no, in the words of the API.
-  async fn explain(&self, letter: &Letter, came: Response<Body>, place: Place) -> Reply {
+  async fn explain(&self, letter: &Letter, came: Response<Body>, place: Answerer) -> Reply {
     let (head, body) = came.into_parts();
     let whole = read_ahead(body, LARGEST_ERROR).await;
     let whole = whole.ok().and_then(|ahead| ahead.whole);
@@ -355,7 +354,7 @@ impl Plan {
   }
 
   /// An answer that comes as a whole.
-  async fn read(&mut self, letter: &Letter, came: Response<Body>, place: Place) -> Outcome {
+  async fn read(&mut self, letter: &Letter, came: Response<Body>, place: Answerer) -> Outcome {
     let address = place.address;
     let (head, body) = came.into_parts();
     let whole = match read_ahead(body, LARGEST_ANSWER).await {
@@ -408,7 +407,7 @@ impl Plan {
     &mut self,
     letter: &Letter,
     came: Response<Body>,
-    place: Place,
+    place: Answerer,
     start: Instant,
   ) -> Outcome {
     let address = place.address;

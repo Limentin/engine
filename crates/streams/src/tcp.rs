@@ -1,6 +1,7 @@
 //! TCP connections that aren't about HTTP: which stream takes them, and their way to a server and
 //! back.
 
+use limentin_base::Place;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -200,7 +201,7 @@ async fn connect(
     .map(|version| write_header(version, client, local))
     .unwrap_or_default();
   let start = Instant::now();
-  let mut tried: Vec<SocketAddr> = Vec::new();
+  let mut tried: Vec<Place> = Vec::new();
   loop {
     let taken = talk.take(pool, &tried).await?;
     let server = taken.server();
@@ -231,11 +232,9 @@ async fn connect(
 }
 
 /// Where a server listens for a client of this stream.
-pub fn address_of(server: SocketAddr, stream: &Stream, local: SocketAddr) -> SocketAddr {
-  let port = if stream.keep_port {
-    local.port()
-  } else {
-    server.port()
-  };
-  SocketAddr::new(server.ip(), port)
+pub fn address_of(server: Place, stream: &Stream, local: SocketAddr) -> Place {
+  match server {
+    Place::Ip(address) if stream.keep_port => SocketAddr::new(address.ip(), local.port()).into(),
+    other => other,
+  }
 }

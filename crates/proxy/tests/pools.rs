@@ -10,7 +10,7 @@ mod tests {
   use limentin_config::Config;
   use limentin_proxy::Gateway;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::{TcpListener, TcpStream};
+  use tokio::net::{TcpListener, TcpStream, UnixListener};
   use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
   use tokio::time::{sleep, timeout};
 
@@ -96,6 +96,36 @@ mod tests {
       let post = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
       assert_eq!(status(&talk(address, post).await), "200");
     }
+  }
+
+  #[tokio::test]
+  async fn a_server_can_be_behind_a_unix_socket() {
+    let path = std::env::temp_dir().join(format!("lim-pool-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).expect("a socket");
+    let task = tokio::spawn(async move {
+      let (mut stream, _) = listener.accept().await.expect("the gateway");
+      let mut got = [0; 4096];
+      let count = stream.read(&mut got).await.expect("a request");
+      let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nhi";
+      stream.write_all(answer).await.expect("a write");
+      String::from_utf8_lossy(&got[..count]).into_owned()
+    });
+    let dead = path.with_extension("dead");
+    let pool = format!(
+      "servers = [\"unix:{}\", \"unix:{}\"]\nretry = {{ attempts = 2 }}",
+      dead.display(),
+      path.display()
+    );
+    let (_gateway, address) = gateway("", &pool, "").await;
+    let answer = talk(address, GET).await;
+    assert!(
+      status(&answer) == "200" && answer.ends_with("hi"),
+      "{answer}"
+    );
+    let request = task.await.expect("a request");
+    assert!(request.starts_with("GET / HTTP/1.1\r\n"), "{request}");
+    std::fs::remove_file(&path).expect("it is ours");
   }
 
   #[tokio::test]

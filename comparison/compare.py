@@ -3,8 +3,9 @@
 Usage: python3 comparison/compare.py [--record] [--program PATH]
 
 `nginx.conf` is a typical site, `limentin.toml` is the same site translated by hand, and
-`requests.txt` has the requests. What NGINX answered is kept in `answers.json`, so that the check
-also runs where there is no NGINX. `--record` asks a real one again, `nginx` in the PATH.
+`requests.txt` has the requests. The same is done with what `limentin import` makes of `nginx.conf`.
+What NGINX answered is kept in `answers.json`, so that the check also runs where there is no NGINX.
+`--record` asks a real one again, `nginx` in the PATH.
 
 Differences that we want are in WANTED, each with its reason. Everything else is a mistake.
 """
@@ -256,6 +257,7 @@ def write_site(folder: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--record", action="store_true", help="ask a real NGINX again")
+    parser.add_argument("--show", action="store_true", help="print the imported config")
     parser.add_argument("--program", type=Path, default=PROGRAM, help="which Limentin")
     options = parser.parse_args()
     serve(BACKEND, "app")
@@ -278,9 +280,23 @@ def main() -> None:
             text = f'{{"nginx": {json.dumps(version.split("/")[-1].strip())}, "answers": [\n'
             kept.write_text(text + ",\n".join(lines) + "\n]}\n")
         recorded = json.loads(kept.read_text())
-        ours = run([str(options.program.resolve()), "run", fill("limentin.toml", folder)], folder)
-    if [one["request"] for one in recorded["answers"]] != names:
-        sys.exit("requests.txt has changed: run this once with --record")
+        if [one["request"] for one in recorded["answers"]] != names:
+            sys.exit("requests.txt has changed: run this once with --record")
+        program = str(options.program.resolve())
+        fill("proxy.conf", folder)
+        imported = str(folder / "imported.toml")
+        subprocess.run([program, "import", fill("nginx.conf", folder), imported], check=True)
+        if options.show:
+            print(Path(imported).read_text())
+        wrong = 0
+        for title, config in [("by hand", fill("limentin.toml", folder)), ("imported", imported)]:
+            wrong += compare(title, names, recorded, run([program, "run", config], folder))
+    sys.exit(wrong > 0)
+
+
+def compare(title: str, names: list[str], recorded: dict, ours: list[dict]) -> int:
+    """Prints what is different, and says how much of it nobody wants."""
+    print(f"--- translated {title} ---")
     same = wanted = wrong = 0
     for request, nginx, answer_of_ours in zip(names, recorded["answers"], ours):
         found = differences(nginx, answer_of_ours)
@@ -293,7 +309,7 @@ def main() -> None:
             wrong += 1
             print(request, *found, sep="\n  WRONG: ")
     print(f"NGINX {recorded['nginx']}: {same} the same, {wanted} different on purpose, {wrong} wrong")
-    sys.exit(wrong > 0)
+    return wrong
 
 
 if __name__ == "__main__":

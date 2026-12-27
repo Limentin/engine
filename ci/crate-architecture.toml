@@ -261,6 +261,38 @@ allowed_internal_dependencies = ["limentin-base", "limentin-config"]
 allowed_external_dependencies = ["bytes", "domain", "serde", "tokio"]
 
 [[packages]]
+name = "limentin-fastcgi"
+path = "crates/fastcgi"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["bytes", "fastrand", "http", "http-body", "http-body-util", "tokio"]
+
+[[packages]]
+name = "limentin-nginx-import"
+path = "crates/nginx-import"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config"]
+allowed_external_dependencies = ["toml"]
+
+[[packages]]
+name = "limentin-compare"
+path = "crates/compare"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config", "limentin-tls"]
+allowed_external_dependencies = [
+  "bytes",
+  "http",
+  "http-body-util",
+  "httpdate",
+  "hyper",
+  "hyper-util",
+  "serde",
+  "tokio",
+  "tokio-rustls",
+  "toml",
+]
+
+[[packages]]
 name = "limentin-observe"
 path = "crates/observe"
 layer = "part"
@@ -440,6 +472,7 @@ allowed_internal_dependencies = [
   "limentin-devices",
   "limentin-dns",
   "limentin-expression",
+  "limentin-fastcgi",
   "limentin-files",
   "limentin-http",
   "limentin-limits",
@@ -530,7 +563,9 @@ allowed_internal_dependencies = [
   "limentin-admin",
   "limentin-authority",
   "limentin-base",
+  "limentin-compare",
   "limentin-config",
   "limentin-dns",
+  "limentin-nginx-import",
 ]
 allowed_external_dependencies = ["http", "mimalloc", "nix", "serde_json", "tokio"]

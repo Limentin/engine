@@ -26,6 +26,7 @@ pub use connection::{Connection, Facts, Numbers};
 pub use elsewhere::{Elsewhere, Moved, Ports};
 pub use endpoint::{Attempt, DatagramsFor, Endpoint, Knock, Terms};
 pub use peers::{Lease, PeerNumbers, Peers};
+pub use reply::Silence;
 pub use serve::{Early, Limits, WantsWebSocket};
 pub use session::{Offer, Session, TunnelDatagrams, WantsUdp};
 pub use shared::{Stranger, Strangers};

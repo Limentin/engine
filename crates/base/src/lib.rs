@@ -2,6 +2,7 @@
 
 mod name;
 mod part;
+mod place;
 mod quiet;
 mod secret;
 mod tally;
@@ -9,6 +10,7 @@ mod utc;
 
 pub use name::{Name, NameError};
 pub use part::Part;
+pub use place::{Place, UnixSocket};
 pub use quiet::QuietLog;
 pub use secret::write_secret;
 pub use tally::Tally;

@@ -9,10 +9,10 @@ use bytes::Bytes;
 use http::uri::PathAndQuery;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
-use limentin_base::{Name, QuietLog};
+use limentin_base::{Name, Place, QuietLog};
 use limentin_http::{full, hold, limit_idle};
 use limentin_models::{
-  Asked, Came, Errand, Pick, Place, Post, Reading, Reply as Told, Sending, Talk, Watched, pick,
+  Answerer, Asked, Came, Errand, Pick, Post, Reading, Reply as Told, Sending, Talk, Watched, pick,
 };
 use limentin_upstream::Server;
 use tokio::time::{sleep, timeout_at};
@@ -58,7 +58,7 @@ impl Post for Courier<'_> {
       let nobody = Failure::new(StatusCode::SERVICE_UNAVAILABLE, "no server is available");
       let (answer, taken) = exchange.run(nobody).await.map_err(|failure| failure.text)?;
       let From { server, names } = From::of(&taken);
-      let place = Place {
+      let place = Answerer {
         address: taken.server().address,
         label: server.unwrap_or_default(),
         names,
@@ -195,7 +195,10 @@ pub async fn choose(
     snapshot,
     way: visit.way,
   };
-  let known = |server: &SocketAddr| pool.servers().iter().any(|(own, ..)| own == server);
+  let known = |server: &SocketAddr| {
+    let servers = pool.servers();
+    servers.iter().any(|(own, ..)| own.ip() == Some(*server))
+  };
   let picked = pick(&courier, picker, &mut visit.parts, path, body).await;
   let why = match picked {
     Ok(Pick::Refused(response)) => return Ok(Choosing::Answered(Reply::own(response))),
@@ -219,19 +222,19 @@ pub async fn choose(
 }
 
 /// The best one first, and none that wasn't picked.
-pub fn by_order(picked: &[SocketAddr], server: SocketAddr) -> f64 {
-  let place = picked.iter().position(|one| *one == server);
+pub fn by_order(picked: &[SocketAddr], server: Place) -> f64 {
+  let place = picked.iter().position(|one| server.ip() == Some(*one));
   let place = place.and_then(|place| u32::try_from(place).ok());
   place.map_or(f64::INFINITY, f64::from)
 }
 
 impl Watched for Snapshot {
-  fn servers(&self, pool: &Name) -> Vec<(SocketAddr, String, usize)> {
+  fn servers(&self, pool: &Name) -> Vec<(Place, String, usize)> {
     let pool = self.pools.get(pool);
     pool.map(|pool| pool.servers()).unwrap_or_default()
   }
 
-  fn read(&self, pool: &Name, address: SocketAddr, host: &str, path: &str) -> Reading {
+  fn read(&self, pool: &Name, address: Place, host: &str, path: &str) -> Reading {
     let backend = self.backend(pool).cloned();
     let (host, path) = (host.to_owned(), path.parse::<PathAndQuery>());
     Box::pin(async move {

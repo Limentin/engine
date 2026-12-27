@@ -1,10 +1,13 @@
 use http::{HeaderMap, HeaderValue, Response, StatusCode, Version, header};
 use http_body::Body as _;
+use limentin_base::Place;
 use limentin_http::{Body, full, grpc_refusal, remove_connection_headers};
 use limentin_upstream::Taken;
 use tokio::sync::oneshot;
 
 use crate::session::Over;
+
+pub use limentin_quic::Silence;
 
 /// Why the gateway answers itself.
 #[derive(Clone, Debug)]
@@ -65,13 +68,16 @@ pub struct From {
 impl From {
   pub fn of(taken: &Taken) -> Self {
     let server = taken.server();
-    let port = server.address.port();
+    let names = match server.address {
+      Place::Ip(address) => vec![
+        format!("{}:{}", server.host, address.port()),
+        address.to_string(),
+      ],
+      Place::Unix(_) => vec![server.host.to_owned()],
+    };
     Self {
       server: Some(taken.label().to_owned()),
-      names: vec![
-        format!("{}:{port}", server.host),
-        server.address.to_string(),
-      ],
+      names,
     }
   }
 }
@@ -104,6 +110,15 @@ impl Reply {
       switched: false,
       lives: None,
     }
+  }
+
+  /// The client gets nothing at all.
+  pub fn silence() -> Self {
+    let mut response = Response::new(full(""));
+    // NGINX has made this number known.
+    *response.status_mut() = StatusCode::from_u16(444).unwrap_or(StatusCode::FORBIDDEN);
+    response.extensions_mut().insert(Silence);
+    Self::own(response)
   }
 }
 

@@ -110,6 +110,13 @@ impl Template {
     self.parts.iter().any(|part| matches!(part, Part::Found(_)))
   }
 
+  /// Whether a `?` in it starts a query. One in any other value doesn't.
+  #[must_use]
+  pub fn has_query(&self) -> bool {
+    let brings_one = |field: &Field| matches!(field, Field::WithQuery | Field::SentTarget);
+    self.text().contains('?') || self.fields().any(brings_one)
+  }
+
   #[must_use]
   pub fn moment(&self) -> Moment {
     let last = self.fields().map(Field::moment).max();

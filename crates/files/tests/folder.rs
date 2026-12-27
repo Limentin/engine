@@ -43,7 +43,9 @@ mod tests {
       Files {
         folder: self.0.join("www"),
         index: vec!["index.html".to_owned()],
+        endings: Vec::new(),
         fallback: None,
+        otherwise: None,
         packed: Vec::new(),
         listing: false,
         hidden: false,
@@ -86,7 +88,7 @@ mod tests {
     let folder = Arc::new(Folder::new(&config.folder).expect("a folder"));
     match folder.answer(Arc::new(config.clone()), question).await {
       Found::Answer(answer) => Some(answer),
-      Found::Nothing => None,
+      Found::Nothing | Found::Script(_) => None,
       Found::Trouble(error) => panic!("{path}: {error}"),
     }
   }
@@ -256,6 +258,21 @@ mod tests {
     assert_eq!(text(answer).await, "<h1>start</h1>");
     config.fallback = Some("/none.html".to_owned());
     assert!(ask(&config, "/some/page", &[]).await.is_none());
+  }
+
+  #[tokio::test]
+  async fn a_path_may_leave_out_an_ending() {
+    let place = Place::new("endings");
+    place.write("www/about.html", b"about");
+    place.write("www/deep.html", b"beside");
+    let mut config = place.config();
+    assert!(ask(&config, "/about", &[]).await.is_none());
+    config.endings = vec![".htm".to_owned(), ".html".to_owned()];
+    let get = async |path: &str| text(ask(&config, path, &[]).await.expect("a file")).await;
+    assert_eq!(get("/about").await, "about");
+    assert_eq!(get("/deep").await, "beside");
+    assert_eq!(get("/deep/").await, "deep");
+    assert!(ask(&config, "/about/", &[]).await.is_none());
   }
 
   #[tokio::test]

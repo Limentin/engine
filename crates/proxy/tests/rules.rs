@@ -288,6 +288,31 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn an_own_page_keeps_the_status_and_tables_read_it() {
+    let all = setup(
+      r#"{ answer_headers = { set = { x-kind = "${table.kinds}" } } },
+         { when = "table.kinds == 'broken'", answer = { text = "sorry" } }"#,
+      "",
+      r#"
+      [[tables]]
+      name = "kinds"
+      by = "${status}"
+      patterns = [{ matches = "^5", value = "broken" }]
+      default = "fine"
+      "#,
+    )
+    .await;
+    for wanted in ["500", "502"] {
+      let answer = all.get(&format!("/status/{wanted}")).await;
+      assert_eq!(status(&answer), wanted);
+      assert!(answer.ends_with("sorry"), "{answer}");
+    }
+    let answer = all.get("/").await;
+    assert_eq!(header(&answer, "x-kind"), Some("fine"));
+    assert!(answer.ends_with("main"), "{answer}");
+  }
+
+  #[tokio::test]
   async fn redirects_of_the_backend_lead_to_the_gateway() {
     let all = setup("", "", "").await;
     let answer = all.get("/app/redirect").await;

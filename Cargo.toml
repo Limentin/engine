@@ -93,6 +93,9 @@ limentin-devices = { path = "crates/devices" }
 limentin-dns = { path = "crates/dns" }
 limentin-expression = { path = "crates/expression" }
 limentin-forward = { path = "crates/forward" }
+limentin-compare = { path = "crates/compare" }
+limentin-fastcgi = { path = "crates/fastcgi" }
+limentin-nginx-import = { path = "crates/nginx-import" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
 limentin-limits = { path = "crates/limits" }

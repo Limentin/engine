@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
-use limentin_expression::{Condition, Moment, Network, Template};
+use limentin_expression::{Condition, Moment, Network, RegularExpression, Template};
 
 use crate::access::{Cors, Origin, SecurityHeaders, SignedLink};
 use crate::cache::Caching;
@@ -73,8 +73,30 @@ pub enum Action {
   Answer(Answer),
   /// The answer comes from this path of a pool, whatever the backend said.
   Fetch(Fetch),
-  /// Closes a stream without a word.
+  /// Another route takes the request.
+  GoTo(GoTo),
+  /// Closes the connection of a request or a stream without a word.
   Refuse,
+}
+
+impl Rule {
+  /// Where the request goes on, if this is the rule for it.
+  #[must_use]
+  pub fn jump(&self) -> Option<&GoTo> {
+    match self.actions.last() {
+      Some(Action::GoTo(to)) => Some(to),
+      _ => None,
+    }
+  }
+}
+
+/// Where a request starts over in its virtual server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GoTo {
+  /// At the route with this name. The path stays as it is.
+  Route(Name),
+  /// At the route for this path, which the backend gets then.
+  Path(Template),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -148,7 +170,8 @@ pub struct CookieChange {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Answer {
-  pub status: StatusCode,
+  /// Without it, the one of the answer that this one replaces.
+  pub status: Option<StatusCode>,
   pub content_type: HeaderValue,
   pub body: AnswerBody,
 }
@@ -227,6 +250,8 @@ pub struct Table {
   pub by: Template,
   pub kind: TableKind,
   pub entries: Vec<(String, String)>,
+  /// Asked in this order when no entry fits.
+  pub patterns: Vec<(RegularExpression, String)>,
   /// More entries, or the whole database for places.
   pub file: Option<PathBuf>,
   /// When nothing fits.
@@ -235,7 +260,10 @@ pub struct Table {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TableKind {
-  Text,
+  Text {
+    /// Whether `A` and `a` are the same key.
+    ignore_case: bool,
+  },
   /// Entries such as `100-199`. Both ends belong to it.
   Range,
   /// Networks. The narrowest one wins.
@@ -296,7 +324,7 @@ impl TableKind {
   /// Says why not.
   pub fn check(&self, key: &str) -> Result<(), String> {
     match self {
-      Self::Text => Ok(()),
+      Self::Text { .. } => Ok(()),
       Self::Range => read_range(key)
         .map(|_| ())
         .ok_or_else(|| format!("{key:?} is no range, write for example 100-199")),

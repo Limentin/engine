@@ -1,0 +1,227 @@
+# For the two sites of nginx.conf. `limentin compare` says how this file is written.
+
+GET /
+Host: blog.test
+
+GET /?a=1&b=%20
+Host: blog.test
+
+GET /hello-world/
+Host: blog.test
+
+GET /2026/12/a%C3%A9?x
+Host: blog.test
+
+GET /index.php
+Host: blog.test
+
+GET /index.php?p=1
+Host: blog.test
+
+GET /index.php/a/b?c
+Host: blog.test
+
+GET /wp-login.php
+Host: blog.test
+
+GET /wp-login.php/a
+Host: blog.test
+
+GET /wp-admin
+Host: blog.test
+
+GET /wp-admin/
+Host: blog.test
+
+GET /wp-admin/index.php
+Host: blog.test
+
+GET /wp-admin/admin-ajax.php?action=x
+Host: blog.test
+
+GET /wp-admin/none.php
+Host: blog.test
+
+GET /none.php
+Host: blog.test
+
+GET /none.php/a
+Host: blog.test
+
+GET /wp-content/style.css
+Host: blog.test
+
+GET /wp-content/none.css
+Host: blog.test
+
+GET /wp-includes/a.js
+Host: blog.test
+
+GET /wp-includes/
+Host: blog.test
+
+GET /wp-content/uploads/a.png
+Host: blog.test
+
+GET /wp-content/uploads/evil.php
+Host: blog.test
+
+GET /wp-content/uploads/EVIL.PHP
+Host: blog.test
+
+GET /.htaccess
+Host: blog.test
+
+GET /.git/config
+Host: blog.test
+
+GET /robots.txt
+Host: blog.test
+
+GET /favicon.ico
+Host: blog.test
+
+GET /private/report.txt
+Host: blog.test
+
+GET /?file=report.txt
+Host: blog.test
+
+GET /?file=none.txt
+Host: blog.test
+
+GET /?status=404
+Host: blog.test
+
+GET /?status=500
+Host: blog.test
+
+GET /?status=302&to=/b
+Host: blog.test
+
+GET /?to=http://blog.test:18480/c
+Host: blog.test
+
+GET /?to=http://other.test/c
+Host: blog.test
+
+GET /?cookie=1
+Host: blog.test
+
+GET /?long=5000
+Host: blog.test
+
+GET /broken.php
+Host: blog.test
+
+GET /404.html
+Host: blog.test
+
+GET /a.php.txt
+Host: blog.test
+
+GET /a//b
+Host: blog.test
+
+GET /wp-content/uploads
+Host: blog.test
+
+HEAD /
+Host: blog.test
+
+HEAD /wp-content/style.css
+Host: blog.test
+
+HEAD /robots.txt
+Host: blog.test
+
+HEAD /none.php
+Host: blog.test
+
+POST /wp-login.php
+Host: blog.test
+Content-Type: application/x-www-form-urlencoded
+body: log=ann&pwd=x
+
+POST /
+Host: blog.test
+Content-Type: application/json
+body: {"a":1}
+
+POST /wp-content/style.css
+Host: blog.test
+body: x
+
+PUT /index.php/a
+Host: blog.test
+body: x
+
+GET /
+Host: blog.test
+User-Agent: BadBot/1
+
+GET /
+Host: blog.test
+X-A: b
+Proxy: http://evil.test
+
+GET /wp-content/style.css
+Host: blog.test
+Accept-Encoding: gzip
+
+GET /wp-includes/a.js
+Host: blog.test
+Accept-Encoding: gzip
+
+GET /
+Host: blog.test
+Accept-Encoding: gzip
+
+GET /wp-content/style.css
+Host: blog.test
+If-Modified-Since: Fri, 01 Jan 2038 00:00:00 GMT
+
+GET /wp-content/style.css
+Host: blog.test
+Range: bytes=0-3
+
+GET /a?b
+Host: www.blog.test
+
+GET /
+Host: app.test
+
+GET /a/b?c=d
+Host: app.test
+
+GET /index.php
+Host: app.test
+
+GET /index.php/x
+Host: app.test
+
+GET /other.php
+Host: app.test
+
+GET /build/x.json
+Host: app.test
+
+GET /build/
+Host: app.test
+
+GET /build
+Host: app.test
+
+GET /none.json
+Host: app.test
+
+GET /?status=404
+Host: app.test
+
+POST /api/x
+Host: app.test
+Content-Type: application/json
+body: {}
+
+GET /
+Host: nobody.test

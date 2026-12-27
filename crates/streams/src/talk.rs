@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use limentin_base::{Name, QuietLog};
+use limentin_base::{Name, Place, QuietLog};
 use limentin_client::TlsFacts;
 use limentin_config::{Action, AnswerBody, Field, Protocol, Stream};
 use limentin_dns::Asked;
@@ -296,7 +296,7 @@ impl Talk {
   }
 
   /// The next server for this client. Without one, the status says why.
-  pub async fn take(&mut self, pool: &Pool, tried: &[SocketAddr]) -> Option<Taken> {
+  pub async fn take(&mut self, pool: &Pool, tried: &[Place]) -> Option<Taken> {
     let ask = Ask {
       client: self.between.client.ip(),
       path: "",
@@ -339,7 +339,7 @@ static NOBODY: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
 static TROUBLE: LazyLock<QuietLog> = LazyLock::new(QuietLog::default);
 
 /// Whether another server may get what this one didn't take.
-pub fn may_try_again(pool: &Pool, tried: &[SocketAddr], since: Instant) -> bool {
+pub fn may_try_again(pool: &Pool, tried: &[Place], since: Instant) -> bool {
   let retry = pool.retry();
   u32::try_from(tried.len()).is_ok_and(|count| count < retry.attempts)
     && since.elapsed() < retry.within

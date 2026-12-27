@@ -76,7 +76,7 @@ pub fn check_access_log(
     None => None,
     Some(sessions) => {
       let by = template(&sessions.by)?;
-      if by.moment() != Moment::Request {
+      if known.moment(by.fields()) != Moment::Request {
         return wrong(format!("{place}: by must be known when the request comes"));
       }
       Some(Sessions {

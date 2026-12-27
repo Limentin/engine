@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderMap, HeaderValue, header};
-use limentin_base::Name;
+use limentin_base::{Name, Place};
 use limentin_config::Key;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -48,7 +48,7 @@ impl Secret {
   }
 
   /// What the cookie of a server says. It names nobody, and a client can't make one up.
-  pub fn token(&self, pool: &Name, server: SocketAddr) -> String {
+  pub fn token(&self, pool: &Name, server: Place) -> String {
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(&self.0) else {
       // An HMAC takes keys of every length.
       return String::new();
@@ -108,7 +108,7 @@ pub fn key(key: &Key, client: IpAddr, path: &str, headers: &HeaderMap) -> Option
 }
 
 struct Entry {
-  server: SocketAddr,
+  server: Place,
   /// In milliseconds since 1970. When two gateways chose at the same time, the later one is right.
   chosen: u64,
   until: Instant,
@@ -154,7 +154,7 @@ impl Table {
   }
 
   /// Every use makes an entry live longer.
-  pub fn find(&mut self, key: &str, now: Instant) -> Option<SocketAddr> {
+  pub fn find(&mut self, key: &str, now: Instant) -> Option<Place> {
     let entry = self.entries.get_mut(key)?;
     if entry.until <= now {
       self.entries.remove(key);
@@ -178,20 +178,23 @@ impl Table {
 
   /// What the other gateways don't know yet, or everything.
   pub fn news(&mut self, everything: bool, now: Instant) -> Vec<StickyNews> {
-    let news = |(key, entry): (&String, &Entry)| StickyNews {
-      key: key.clone(),
-      server: entry.server,
-      chosen: entry.chosen,
+    // A Unix socket of this computer is nothing to the others.
+    let news = |(key, entry): (&String, &Entry)| {
+      Some(StickyNews {
+        key: key.clone(),
+        server: entry.server.ip()?,
+        chosen: entry.chosen,
+      })
     };
     if everything {
       let all = self.entries.iter().filter(|(_, entry)| entry.until > now);
-      return all.map(news).collect();
+      return all.filter_map(news).collect();
     }
     let unsaid = self.unsaid.replace(HashSet::new()).unwrap_or_default();
     let unsaid = unsaid
       .iter()
       .filter_map(|key| self.entries.get_key_value(key));
-    unsaid.map(news).collect()
+    unsaid.filter_map(news).collect()
   }
 
   /// Hears from another gateway.
@@ -200,12 +203,13 @@ impl Table {
       .entries
       .get(&news.key)
       .filter(|entry| entry.until > now);
-    if known.is_none_or(|known| (known.chosen, known.server) <= (news.chosen, news.server)) {
-      self.put(&news.key, news.server, news.chosen, now);
+    let server = Place::Ip(news.server);
+    if known.is_none_or(|known| (known.chosen, known.server) <= (news.chosen, server)) {
+      self.put(&news.key, server, news.chosen, now);
     }
   }
 
-  pub fn keep(&mut self, key: &str, server: SocketAddr, now: Instant) {
+  pub fn keep(&mut self, key: &str, server: Place, now: Instant) {
     let same = self.entries.get(key).filter(|entry| entry.server == server);
     if same.is_some_and(|entry| entry.until > now) {
       self.find(key, now);
@@ -218,7 +222,7 @@ impl Table {
     }
   }
 
-  fn put(&mut self, key: &str, server: SocketAddr, chosen: u64, now: Instant) -> bool {
+  fn put(&mut self, key: &str, server: Place, chosen: u64, now: Instant) -> bool {
     if key.is_empty() || key.len() > LONGEST_KEY {
       return false;
     }
@@ -273,8 +277,8 @@ mod tests {
       .collect()
   }
 
-  fn server(port: u16) -> SocketAddr {
-    ([10, 0, 0, 1], port).into()
+  fn server(port: u16) -> Place {
+    Place::Ip(([10, 0, 0, 1], port).into())
   }
 
   #[test]
@@ -332,7 +336,7 @@ mod tests {
     // Both chose at once: afterwards they agree.
     let choice = |port, chosen| StickyNews {
       key: "b".to_owned(),
-      server: server(port),
+      server: server(port).ip().expect("an address"),
       chosen,
     };
     one.hear(choice(1, 5), now);

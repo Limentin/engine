@@ -1,6 +1,5 @@
 //! One health check: a connection, and a request if the config describes one.
 
-use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::pin;
 use std::process::Stdio;
@@ -12,6 +11,7 @@ use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::body::Incoming;
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use limentin_base::Place;
 use limentin_config::{Check, Health, HealthRequest, Protocol};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -28,7 +28,7 @@ type IsEnough<'a> = &'a (dyn Fn(&[u8]) -> bool + Sync);
 
 pub async fn check(
   dial: &Dial,
-  address: SocketAddr,
+  address: Place,
   host: &Authority,
   health: &Health,
 ) -> Result<(), String> {
@@ -52,8 +52,8 @@ pub async fn check(
       Check::Connect => connect(Purpose::Stream(None)).await.map(drop),
       Check::Http(wanted) => {
         let (head, body) = question_to(dial, host, wanted)?.into_parts();
-        let over_http3 = ask_http3(dial, address, host, Request::from_parts(head.clone(), body));
-        let status = match over_http3.await? {
+        let otherwise = ask_otherwise(dial, address, host, Request::from_parts(head.clone(), body));
+        let status = match otherwise.await? {
           Some(answer) => answer.head.status.as_u16(),
           None => {
             let request = Request::from_parts(head, Empty::new());
@@ -69,7 +69,7 @@ pub async fn check(
       }
       Check::Grpc(service) => {
         let request = question_of_grpc(dial, host, service)?;
-        let answer = match ask_http3(dial, address, host, request.clone()).await? {
+        let answer = match ask_otherwise(dial, address, host, request.clone()).await? {
           Some(answer) => answer,
           None => ask_grpc(connect(Purpose::Requests).await?, request).await?,
         };
@@ -129,7 +129,7 @@ async fn talk_tcp(
 
 async fn talk_udp(
   dial: &Dial,
-  address: SocketAddr,
+  address: Place,
   question: &[u8],
   is_enough: IsEnough<'_>,
 ) -> Result<Vec<u8>, String> {
@@ -172,9 +172,13 @@ async fn ask_broker(mut wire: Wire) -> Result<(), String> {
 }
 
 /// It is killed when it takes too long.
-async fn run(command: &Path, address: SocketAddr) -> Result<(), String> {
+async fn run(command: &Path, address: Place) -> Result<(), String> {
+  let about = match address {
+    Place::Ip(address) => vec![address.ip().to_string(), address.port().to_string()],
+    Place::Unix(socket) => vec![socket.to_string()],
+  };
   let ended = Command::new(command)
-    .args([address.ip().to_string(), address.port().to_string()])
+    .args(about)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::null())
@@ -193,19 +197,19 @@ fn broken(error: impl std::fmt::Display) -> String {
   format!("the check failed: {error}")
 }
 
-/// Asks over HTTP/3 if the pool has it. `None`: it has to be asked over TCP.
-async fn ask_http3(
+/// Asks over HTTP/3 or `FastCGI` if the pool has it. `None`: it has to be HTTP over TCP.
+async fn ask_otherwise(
   dial: &Dial,
-  address: SocketAddr,
+  address: Place,
   host: &Authority,
   request: Request<Bytes>,
 ) -> Result<Option<Asked>, String> {
-  let Some(http3) = &dial.http3 else {
+  let Some(other) = &dial.other else {
     return Ok(None);
   };
-  match http3.asker.ask(address, host.host(), request).await {
+  match other.asker.ask(address, host.host(), request).await {
     Ok(answer) => Ok(Some(answer)),
-    Err(NoAnswer::NoConnection(_)) if !http3.is_only_way => Ok(None),
+    Err(NoAnswer::NoConnection(_)) if !other.is_only_way => Ok(None),
     Err(NoAnswer::NoConnection(reason)) => Err(format!("can't connect: {reason}")),
     Err(NoAnswer::Broken(reason)) => Err(broken(reason)),
   }
@@ -358,6 +362,8 @@ mod tests {
   use limentin_config::Source;
   use tokio::net::UdpSocket;
 
+  use std::net::SocketAddr;
+
   use super::*;
 
   async fn server(answer: &'static str) -> SocketAddr {
@@ -395,13 +401,19 @@ mod tests {
       fall: 1,
     };
     let dial = Dial {
-      http3: None,
+      other: None,
       tls: None,
       http2: false,
       timeout: Duration::from_secs(1),
       source: Source::System,
     };
-    check(&dial, address, &"app:80".parse().expect("a host"), &health).await
+    check(
+      &dial,
+      address.into(),
+      &"app:80".parse().expect("a host"),
+      &health,
+    )
+    .await
   }
 
   #[tokio::test]

@@ -67,64 +67,68 @@ fn look(dir: &Dir, place: &Path) -> io::Result<Option<Metadata>> {
 pub fn answer(config: &Config, dir: &Dir, question: &Question) -> Found {
   let found = try_answer(config, dir, question);
   let found = found.and_then(|found| match (&config.fallback, found) {
-    (Some(fallback), None) => {
+    (Some(fallback), Found::Nothing) => {
       let Some(place) = place(fallback, true) else {
-        return Ok(None);
+        return Ok(Found::Nothing);
       };
       let is_file = look(dir, &place)?.is_some_and(|about| about.is_file());
-      is_file
-        .then(|| send(config, dir, &place, question))
-        .transpose()
+      match is_file {
+        true => send(config, dir, &place, question),
+        false => Ok(Found::Nothing),
+      }
     }
     (_, found) => Ok(found),
   });
-  match found {
-    Ok(Some(answer)) => Found::Answer(answer),
-    Ok(None) => Found::Nothing,
-    Err(error) => Found::Trouble(format!(
-      "{}{}: {error}",
-      config.folder.display(),
-      question.path
-    )),
-  }
+  found.unwrap_or_else(|error| {
+    let folder = config.folder.display();
+    Found::Trouble(format!("{folder}{}: {error}", question.path))
+  })
 }
 
-fn try_answer(
-  config: &Config,
-  dir: &Dir,
-  question: &Question,
-) -> io::Result<Option<Response<FileBody>>> {
+fn try_answer(config: &Config, dir: &Dir, question: &Question) -> io::Result<Found> {
   let Some(place) = place(&question.path, config.hidden) else {
-    return Ok(None);
-  };
-  let Some(about) = look(dir, &place)? else {
-    return Ok(None);
+    return Ok(Found::Nothing);
   };
   let is_folder_wanted = question.path.ends_with('/');
-  if about.is_file() {
-    if is_folder_wanted {
-      return Ok(None);
+  let about = look(dir, &place)?;
+  let is_file = about.as_ref().is_some_and(Metadata::is_file);
+  if is_file && !is_folder_wanted {
+    return send(config, dir, &place, question);
+  }
+  if !is_folder_wanted {
+    for ending in &config.endings {
+      let mut longer = place.as_os_str().to_owned();
+      longer.push(ending);
+      let longer = PathBuf::from(longer);
+      if look(dir, &longer)?.is_some_and(|about| about.is_file()) {
+        return send(config, dir, &longer, question);
+      }
     }
-    return send(config, dir, &place, question).map(Some);
+  }
+  if is_file || about.is_none() {
+    return Ok(Found::Nothing);
   }
   let mut index = None;
   for name in &config.index {
     let file = place.join(name);
     if look(dir, &file)?.is_some_and(|about| about.is_file()) {
-      index = Some(file);
+      index = Some((file, name));
       break;
     }
   }
   if index.is_none() && !config.listing {
-    return Ok(None);
+    return Ok(Found::Nothing);
   }
   // A rule may have taken the slash away.
   if !is_folder_wanted && !question.shown_path.ends_with('/') {
     // Or the links of the page would lead to other places.
-    return Ok(Some(go_to_folder(question)));
+    return Ok(Found::Answer(go_to_folder(question)));
   }
-  if let Some(index) = index {
-    return send(config, dir, &index, question).map(Some);
+  if let Some((index, name)) = index {
+    if Config::is_source(name) && !config.hidden {
+      return Ok(Found::Script(name.clone()));
+    }
+    return send(config, dir, &index, question);
   }
   let entries = listing::read(dir, &place, config.hidden)?;
   let accept = question.headers.get(header::ACCEPT);
@@ -141,7 +145,7 @@ fn try_answer(
   let headers = answer.headers_mut();
   headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
   headers.insert(header::VARY, HeaderValue::from_static("Accept"));
-  Ok(Some(answer))
+  Ok(Found::Answer(answer))
 }
 
 fn go_to_folder(question: &Question) -> Response<FileBody> {
@@ -194,12 +198,10 @@ fn content_type(config: &Config, file: &Path) -> Option<HeaderValue> {
   }
 }
 
-fn send(
-  config: &Config,
-  dir: &Dir,
-  file: &Path,
-  question: &Question,
-) -> io::Result<Response<FileBody>> {
+fn send(config: &Config, dir: &Dir, file: &Path, question: &Question) -> io::Result<Found> {
+  if !config.hidden && Config::is_source(&file.to_string_lossy()) {
+    return Ok(Found::Nothing);
+  }
   let mut headers = HeaderMap::new();
   let kind = content_type(config, file);
   let kind = kind.unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
@@ -241,7 +243,7 @@ fn send(
   let mut answer = Response::new(body);
   *answer.status_mut() = status;
   *answer.headers_mut() = headers;
-  Ok(answer)
+  Ok(Found::Answer(answer))
 }
 
 /// The same as in NGINX for files with a whole second, as they come out of archives. Then clients

@@ -533,12 +533,4 @@ mod tests {
       assert!(error.contains(words), "{error:?} doesn't say {words:?}");
     }
   }
-
-  #[test]
-  fn refuse_is_only_for_streams() {
-    let web = "routes = [{ path = \"/\", pool = \"web\" }]";
-    let text = GOOD.replace(web, &format!("{web}\n    rules = [{{ refuse = true }}]"));
-    let error = Config::parse(&text).expect_err("a refusal").to_string();
-    assert!(error.contains("refuse is for streams"), "{error}");
-  }
 }

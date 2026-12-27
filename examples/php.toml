@@ -1,0 +1,76 @@
+# A site with PHP, and the ways to choose a route that such sites need.
+#
+# limentin check examples/php.toml
+# Whoever has such a site behind NGINX: `limentin import nginx.conf site.toml` writes this file.
+
+[[virtual_servers]]
+name = "shop"
+listen = "127.0.0.1:18473"
+hosts = ["shop.test"]
+# Also for requests to this address that ask for a name nobody has.
+default_on = "127.0.0.1:18473"
+rules = [
+  # The application says who may have a file, and the gateway sends it. The type, the cookies and
+  # the time to keep it are those of the application.
+  { when = "answer.x-accel-redirect", go_to = "${answer.x-accel-redirect}" },
+]
+
+# A file if there is one, also without its ending. Otherwise the front controller, which learns the
+# address that the client asked for.
+[[virtual_servers.routes]]
+path = "/"
+files = { folder = "/srv/shop/public", index = [], endings = [".html"], otherwise = "/index.php${with_query}" }
+
+# Only the line above leads here. A client that asks for /index.php gets a 404.
+[[virtual_servers.routes]]
+matches = '^/index\.php(/|$)'
+internal = true
+pool = "php"
+
+# Regular expressions count before the paths, in their order. `except` takes something out again.
+[[virtual_servers.routes]]
+matches = '/\.'
+except = '^/\.well-known/'
+rules = [{ answer = { status = 404 } }]
+
+# With `before_matches`, no regular expression is tried for these.
+[[virtual_servers.routes]]
+path = "/assets"
+before_matches = true
+files = "/srv/shop/public/assets"
+strip_prefix = true
+rules = [{ answer_headers = { set = { Cache-Control = "max-age=31536000, immutable" } } }]
+
+# Everything that begins with this, such as /blog-archive. Without the star, /blog and what is
+# below it.
+[[virtual_servers.routes]]
+path = "/blog*"
+rules = [{ when = "query.preview", go_to = "preview" }, { rewrite = "/index.php" }]
+pool = "php"
+
+# Only the rule above leads to a route with nothing but a name.
+[[virtual_servers.routes]]
+name = "preview"
+rules = [{ rewrite = "/preview.php" }]
+pool = "php"
+
+# For files that the application has allowed.
+[[virtual_servers.routes]]
+path = "/bills"
+internal = true
+files = "/srv/shop/bills"
+strip_prefix = true
+
+[[pools]]
+name = "php"
+servers = ["unix:/run/php/php-fpm.sock"]     # or an address such as "10.0.0.7:9000"
+health = { path = "/ping" }                  # `ping.path` of php-fpm
+
+[pools.fastcgi]
+folder = "/srv/shop/public"                  # where the PHP server finds the scripts
+# script = "/index.php"                      # this one for every request
+index = "index.php"
+ending = ".php"
+params = { APP_ENV = "prod", HTTPS = "" }    # added, or taken away with an empty text
+keep = 4                                     # connections that stay open, for each server
+# follow_links = true                        # for releases behind a link such as /srv/shop/current

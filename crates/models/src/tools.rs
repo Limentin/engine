@@ -1,5 +1,6 @@
 //! Messages of programs to servers with tools, in the Model Context Protocol.
 
+use limentin_base::Place;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +39,7 @@ struct Counts {
 pub struct ToolVisit {
   pub call: Call,
   tools: Option<Tools>,
-  only: Option<std::net::SocketAddr>,
+  only: Option<Place>,
   body: Bytes,
 }
 

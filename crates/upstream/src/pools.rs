@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use http::uri::Authority;
-use limentin_base::{Name, log};
-use limentin_config::{self as config, Config};
+use limentin_base::{Name, Place, log};
+use limentin_config::{self as config, Config, ServerName};
 use limentin_tls::Tls;
 use tokio::net::lookup_host;
 use tokio::time::{sleep, timeout};
 
-use crate::dial::{Dial, Http3};
+use crate::dial::{Dial, OtherWay};
 use crate::member::{Member, State, Task};
 use crate::pool::{Pool, PoolStatus, Shared};
 use crate::sticky::Secret;
@@ -25,10 +23,10 @@ pub struct Pools {
   _lookups: Vec<Task>,
 }
 
-type Found = HashMap<Authority, Vec<SocketAddr>>;
+type Found = HashMap<ServerName, Vec<Place>>;
 
 impl Pools {
-  /// `http3` finds what asks a pool over HTTP/3. Without a file for the cookie secret, `shared` is
+  /// `other` finds what asks a pool that doesn't speak HTTP over TCP. Without a file for the cookie secret, `shared` is
   /// it, if there is one. Servers and pools that were there before keep their health, counters and
   /// clients.
   ///
@@ -39,7 +37,7 @@ impl Pools {
     tls: &Tls,
     before: Option<&Self>,
     shared: Option<[u8; 32]>,
-    http3: impl Fn(&Name) -> Option<Http3>,
+    other: impl Fn(&Name) -> Option<OtherWay>,
   ) -> Result<Self, String> {
     let secret = match (&config.cookie_secret_file, shared, before) {
       (None, Some(shared), _) => Secret::from(shared),
@@ -54,7 +52,7 @@ impl Pools {
         http2: pool.http2,
         source: pool.source.clone(),
         timeout: config.limits.connect_timeout,
-        http3: http3(&pool.name),
+        other: other(&pool.name),
       };
       let config = pool;
       let old = before.and_then(|before| before.get(&config.name));
@@ -64,7 +62,11 @@ impl Pools {
       let members = members(config, &found, &old_members, &secret);
       let shared = old.map_or_else(|| Arc::new(Shared::new()), |old| old.shared());
       let pool = Arc::new(Pool::new(config.clone(), dial, shared, members));
-      if config.servers.iter().any(|server| fixed(server).is_none()) {
+      if config
+        .servers
+        .iter()
+        .any(|server| server.address.place().is_none())
+      {
         let task = tokio::spawn(look_up_again_and_again(
           Arc::downgrade(&pool),
           secret.clone(),
@@ -113,11 +115,6 @@ fn start_checks(pool: &Pool) {
   }
 }
 
-/// The address of a server that isn't written as a name.
-fn fixed(server: &config::Server) -> Option<SocketAddr> {
-  server.address.as_str().parse().ok()
-}
-
 fn addresses(members: &[Arc<Member>]) -> Found {
   let mut found = Found::new();
   for member in members {
@@ -133,10 +130,10 @@ fn addresses(members: &[Arc<Member>]) -> Found {
 async fn look_up(pool: &config::Pool, known: Found) -> Found {
   let mut found = Found::new();
   for server in &pool.servers {
-    let addresses = match fixed(server) {
+    let addresses = match server.address.place() {
       Some(address) => vec![address],
-      None => match timeout(LOOKUP, lookup_host(server.address.as_str())).await {
-        Ok(Ok(addresses)) => addresses.collect(),
+      None => match timeout(LOOKUP, lookup_host(server.address.authority().as_str())).await {
+        Ok(Ok(addresses)) => addresses.map(Place::Ip).collect(),
         failed => {
           let reason = match failed {
             Ok(Err(error)) => error.to_string(),
@@ -194,7 +191,7 @@ async fn look_up_again_and_again(pool: Weak<Pool>, secret: Secret, every: Durati
     let known = addresses(&old);
     let found = look_up(&pool.config, known).await;
     let new = members(&pool.config, &found, &old, &secret);
-    let of = |members: &[Arc<Member>]| -> Vec<SocketAddr> {
+    let of = |members: &[Arc<Member>]| -> Vec<Place> {
       members.iter().map(|member| member.address).collect()
     };
     if of(&new) != of(&old) {

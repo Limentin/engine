@@ -129,7 +129,7 @@ pub fn check_caching(
   let mut key = Vec::new();
   for text in written.key.map_or_else(Vec::new, |texts| texts.0) {
     let template = names.template(&what, &text)?;
-    if template.moment() != Moment::Request {
+    if names.moment(template.fields()) != Moment::Request {
       return wrong(format!(
         "{what}: {text:?} must be known when the request comes"
       ));

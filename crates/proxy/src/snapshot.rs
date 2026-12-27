@@ -29,6 +29,7 @@ use crate::backend::{Backend, Quic};
 use crate::cached::Answers;
 use crate::gateway::Gateway;
 use crate::record::Observer;
+use crate::scripts::Scripts;
 use crate::together::Others;
 use crate::web::outside;
 use limentin_limits::caps::Counters;
@@ -229,10 +230,20 @@ impl Snapshot {
         quics.insert(pool.name.clone(), quic);
       }
     }
-    let http3 = |pool: &Name| quics.get(pool).map(Quic::asker);
+    let mut scripts = HashMap::new();
+    for pool in &config.pools {
+      let known = known(&pool.name).and_then(|backend| backend.scripts.as_ref());
+      if let Some(one) = Scripts::of(pool, config.limits.connect_timeout, known) {
+        scripts.insert(pool.name.clone(), one);
+      }
+    }
+    let other = |pool: &Name| {
+      let scripts = scripts.get(pool).map(Scripts::asker);
+      scripts.or_else(|| quics.get(pool).map(Quic::asker))
+    };
     let cookies = secrets.as_ref().map(|secrets| secrets.key("cookies"));
     let known_pools = before.map(|before| &before.pools);
-    let pools = Pools::new(&config, &tls, known_pools, cookies, http3).await?;
+    let pools = Pools::new(&config, &tls, known_pools, cookies, other).await?;
     let mut backends = HashMap::new();
     for pool in &config.pools {
       let Some(dial) = pools.get(&pool.name).map(|pool| pool.dial()) else {
@@ -240,7 +251,10 @@ impl Snapshot {
       };
       let known = known(&pool.name).filter(|backend| backend.fits(dial));
       let backend = known.map_or_else(
-        || Backend::new(dial.clone(), quics.get(&pool.name).cloned()),
+        || {
+          let (quic, scripts) = (quics.get(&pool.name), scripts.get(&pool.name));
+          Backend::new(dial.clone(), quic.cloned(), scripts.cloned())
+        },
         Clone::clone,
       );
       backends.insert(pool.name.clone(), backend);

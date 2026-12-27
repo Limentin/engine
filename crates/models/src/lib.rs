@@ -13,7 +13,6 @@ mod told;
 mod tools;
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -25,7 +24,7 @@ use http::Response;
 use http::request::Parts;
 use http::uri::PathAndQuery;
 use limentin_ai::Load;
-use limentin_base::{Name, write_secret};
+use limentin_base::{Name, Place, write_secret};
 use limentin_config::{Ai, Config};
 use limentin_http::Body;
 use limentin_upstream::Scores;
@@ -58,16 +57,16 @@ pub struct Errand<'a> {
   /// How long the head of the answer may take. `None`: as always.
   pub patience: Option<Duration>,
   /// Servers that already failed it.
-  pub avoid: &'a [SocketAddr],
-  pub only: Option<SocketAddr>,
+  pub avoid: &'a [Place],
+  pub only: Option<Place>,
   pub scores: Option<&'a Scores<'a>>,
   pub is_repeatable: bool,
 }
 
 /// The server that answered.
 #[derive(Clone, Debug)]
-pub struct Place {
-  pub address: SocketAddr,
+pub struct Answerer {
+  pub address: Place,
   /// For the logs.
   pub label: String,
   /// What it may call itself.
@@ -78,7 +77,7 @@ pub struct Place {
 
 pub struct Came {
   pub answer: Response<Body>,
-  pub place: Place,
+  pub place: Answerer,
 }
 
 pub type Sending<'a> = Pin<Box<dyn Future<Output = Result<Came, String>> + Send + 'a>>;
@@ -95,9 +94,9 @@ pub trait Post: Sync {
 /// The servers of a provider, to look after them.
 pub trait Watched {
   /// The address of each, its name, and our own requests there.
-  fn servers(&self, pool: &Name) -> Vec<(SocketAddr, String, usize)>;
+  fn servers(&self, pool: &Name) -> Vec<(Place, String, usize)>;
   /// Gets a small page from one of them.
-  fn read(&self, pool: &Name, address: SocketAddr, host: &str, path: &str) -> Reading;
+  fn read(&self, pool: &Name, address: Place, host: &str, path: &str) -> Reading;
 }
 
 /// The `[[ai]]` and `[[mcp]]` of one config.
@@ -228,7 +227,7 @@ impl Models {
   /// Asks all servers how busy they are.
   pub async fn ask_around(&self, config: &Config, watched: &(impl Watched + Sync)) {
     let mut asked = JoinSet::new();
-    let mut told: HashMap<&Name, Vec<(SocketAddr, usize, Load)>> = HashMap::new();
+    let mut told: HashMap<&Name, Vec<(Place, usize, Load)>> = HashMap::new();
     for provider in &config.ai_providers {
       let (Some(path), Some(_)) = (&provider.load_path, self.stations.get(&provider.name)) else {
         continue;

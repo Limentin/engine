@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use http::uri::Authority;
-use limentin_base::{Name, log};
+use limentin_base::{Name, Place, log};
 use limentin_config::{Agent, Health, Passive, Server};
 use tokio::task::AbortHandle;
 
@@ -20,7 +20,7 @@ use crate::vitals::{Change, Vitals};
 pub struct Member {
   /// For people: the address, and the name it came from.
   pub(crate) label: String,
-  pub(crate) address: SocketAddr,
+  pub(crate) address: Place,
   pub(crate) server: Server,
   pub(crate) token: String,
   pub(crate) seed: u64,
@@ -109,13 +109,13 @@ impl Member {
   pub(crate) fn new(
     pool: &Name,
     server: &Server,
-    address: SocketAddr,
+    address: Place,
     secret: &Secret,
     state: Arc<State>,
   ) -> Self {
     let text = address.to_string();
     Self {
-      label: if server.address.as_str() == text {
+      label: if server.address.place().is_some() {
         text.clone()
       } else {
         format!("{} ({text})", server.address)
@@ -158,22 +158,24 @@ impl Member {
 
   /// The same for the program that says how the server is doing.
   pub(crate) fn ask_agent(&self, pool: &Name, agent: Option<Agent>) {
+    // The config refuses an agent next to a Unix socket.
+    let place = self.address.ip().map(|address| address.ip());
     let mut running = lock(&self.state.agent);
     if running.as_ref().map(|(agent, _)| *agent) == agent {
       return;
     }
     *self.state.report() = Report::default();
-    *running = agent.map(|agent| {
+    *running = agent.zip(place).map(|(agent, place)| {
       let state = Arc::downgrade(&self.state);
       let line = format!("pool {pool}: {}", self.label);
-      let address = SocketAddr::new(self.address.ip(), agent.port);
+      let address = SocketAddr::new(place, agent.port);
       let task = tokio::spawn(agent::ask_again_and_again(state, address, agent, line));
       (agent, Task(task.abort_handle()))
     });
   }
 
   fn host(&self) -> Authority {
-    self.server.address.clone()
+    self.server.address.authority()
   }
 
   pub(crate) fn request_failed(&self, pool: &Name, passive: Passive) {
@@ -193,7 +195,7 @@ impl Member {
 async fn check_again_and_again(
   state: Weak<State>,
   dial: Dial,
-  address: SocketAddr,
+  address: Place,
   host: Authority,
   health: Health,
   line: String,

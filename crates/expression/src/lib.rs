@@ -9,6 +9,7 @@ mod field;
 mod network;
 mod parse;
 mod public;
+mod regular;
 mod template;
 
 use std::borrow::Cow;
@@ -18,6 +19,7 @@ pub use condition::Condition;
 pub use field::{Field, Moment, TimePart};
 pub use network::Network;
 pub use public::is_public;
+pub use regular::RegularExpression;
 pub use template::Template;
 
 /// Where the values of a request come from.

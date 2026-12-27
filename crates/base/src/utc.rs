@@ -52,6 +52,16 @@ impl Utc {
     format!("{year:04}-{month:02}-{day:02}")
   }
 
+  /// The seconds since 1970, such as `1766741400.123`.
+  #[must_use]
+  pub fn unix(self) -> String {
+    format!(
+      "{}.{:03}",
+      self.days * DAY + self.seconds,
+      self.milliseconds
+    )
+  }
+
   /// `2026-12-26T09:30:00.123Z`
   #[must_use]
   pub fn stamp(self) -> String {
@@ -94,6 +104,7 @@ mod tests {
     ] {
       let time = Utc::from(UNIX_EPOCH + Duration::from_secs(seconds) + Duration::from_millis(500));
       assert_eq!((time.stamp().as_str(), time.weekday()), (stamp, weekday));
+      assert_eq!(time.unix(), format!("{seconds}.500"));
     }
   }
 }

@@ -11,7 +11,9 @@ use limentin_access::{new_api_key, read_secret, sign_link};
 use limentin_admin::{Admin, call, open, open_after};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
+use limentin_compare::compare;
 use limentin_config::Config;
+use limentin_nginx_import::write_import;
 use serde_json::{Map, Value, json};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
@@ -27,6 +29,12 @@ const USAGE: &str = "\
 usage: limentin run <config.toml> [--name <gateway>] [--take-over]
        limentin check <config.toml> [--name <gateway>]
        limentin --version
+
+coming from NGINX: the config is read, and a report says what became of each line. Then both get the
+same requests, from an access log or written by hand, and all differences are listed:
+       limentin import <nginx.conf> <new config.toml> [--port <there>=<here>]...
+       limentin compare <old address> <new address> <requests> [--host <host>] [--known <file>]
+                        [--header <name: value>]... [--at-once <n>] [--any-certificate]
 
 certificates of your own, for backends, clients and tests:
        limentin authority create <folder> [--classic]
@@ -61,6 +69,16 @@ fn main() -> ExitCode {
     ["check", path] => check(path, &own_name()),
     ["check", path, "--name", name] => check(path, name),
     ["run", path, options @ ..] => run(Path::new(path), options),
+    ["import", from, to, options @ ..] => write_import(from, to, options)
+      .and_then(|said| say(&said))
+      .and_then(|()| check(to, &own_name())),
+    ["compare", old, new, file, options @ ..] => runtime()
+      .and_then(|runtime| runtime.block_on(compare(old, new, file, options)))
+      .and_then(|compared| {
+        say(&compared.text)?;
+        let is_explained = compared.is_explained.then_some(());
+        is_explained.ok_or_else(|| "some answers are different".to_owned())
+      }),
     ["authority", "create", folder] => create(Path::new(folder), Kind::PostQuantum),
     ["authority", "create", folder, "--classic"] => create(Path::new(folder), Kind::Classic),
     ["authority", "sign", folder, name, hosts @ ..] if !hosts.is_empty() => {
