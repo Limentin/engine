@@ -122,7 +122,9 @@ fn change_strings(
   depth: usize,
   change: &mut impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
-  if !text.contains("candidate:") && !text.contains("v=0") {
+  // Any letter can also be written as a number, such as `\u0063` for a `c`.
+  let may_be_there = ["candidate:", "v=0", "\\u"];
+  if !may_be_there.iter().any(|sign| text.contains(sign)) {
     return None;
   }
   let mut new = String::with_capacity(text.len());
@@ -228,6 +230,19 @@ mod tests {
     assert!(changed.text.contains("203.0.113.7 443"), "{}", changed.text);
     let hidden = Json.to_server(text).expect("an address");
     assert_eq!(hidden, format!(r#"{{"candidate":"{NOWHERE}"}}"#));
+  }
+
+  #[test]
+  fn nobody_hides_an_address_behind_other_letters() {
+    for text in [
+      r#"{"candidate":"\u0063andidate:1 1 udp 5 10.0.0.7 40001 typ host"}"#,
+      r#"{"sdp":"\u0076=0\r\na=\u0063andidate:1 1 udp 5 10.0.0.7 40001 typ host\r\n"}"#,
+      r#"{"sdp":"v=0\r\ns=-\ra=candidate:1 1 udp 5 10.0.0.7 40001 typ host\r\n"}"#,
+      r#"{"sdp":"v=0\r\no=- 1 1 IN IP4 10.0.0.7\r\n"}"#,
+    ] {
+      let hidden = Json.to_server(text).unwrap_or_else(|| text.to_owned());
+      assert!(!hidden.contains("10.0.0.7"), "{hidden}");
+    }
   }
 
   #[test]
