@@ -33,17 +33,39 @@ pub enum Broken {
   Off,
 }
 
+/// Where bytes come from.
+pub trait Source {
+  /// The next ones. `Ok(None)`: that was all, `Err`: the other side gave up.
+  fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Ended>>;
+
+  /// Asks the other side to send nothing more.
+  fn stop(&mut self, code: Code);
+}
+
+impl Source for RecvStream {
+  fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Ended>> {
+    // It keeps nothing between two calls, so a new one each time loses nothing.
+    let read = ready!(pin!(self.read_chunk(usize::MAX, true)).poll(cx));
+    let read = read.map(|piece| piece.map(|piece| piece.bytes));
+    Poll::Ready(read.map_err(|_| Ended))
+  }
+
+  fn stop(&mut self, code: Code) {
+    let _ = RecvStream::stop(self, var_int(code.value()));
+  }
+}
+
 /// The bytes of a stream, in the pieces in which they came.
-pub struct Pieces {
-  stream: RecvStream,
+pub struct Pieces<S = RecvStream> {
+  stream: S,
   /// What came and wasn't used yet.
   rest: Bytes,
   /// The client said that it was all.
   is_all: bool,
 }
 
-impl Pieces {
-  pub fn new(stream: RecvStream) -> Self {
+impl<S: Source> Pieces<S> {
+  pub fn new(stream: S) -> Self {
     Self {
       stream,
       rest: Bytes::new(),
@@ -52,27 +74,22 @@ impl Pieces {
   }
 
   pub fn stop(&mut self, code: Code) {
-    let _ = self.stream.stop(var_int(code.value()));
+    self.stream.stop(code);
   }
 
   /// Waits for more.
   fn poll_more(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Ended>> {
-    // It keeps nothing between two calls, so a new one each time loses nothing.
-    let read = ready!(pin!(self.stream.read_chunk(usize::MAX, true)).poll(cx));
-    let Ok(piece) = read else {
-      return Poll::Ready(Err(Ended));
-    };
-    let Some(piece) = piece else {
+    let Some(piece) = ready!(self.stream.poll_next(cx))? else {
       self.is_all = true;
       return Poll::Ready(Err(Ended));
     };
     self.rest = if self.rest.is_empty() {
-      piece.bytes
+      piece
     } else {
       // Somebody who sends bytes one by one must not have them copied again and again.
       let rest = std::mem::take(&mut self.rest).try_into_mut();
       let mut rest = rest.unwrap_or_else(|shared| BytesMut::from(&shared[..]));
-      rest.extend_from_slice(&piece.bytes);
+      rest.extend_from_slice(&piece);
       rest.freeze()
     };
     Poll::Ready(Ok(()))
@@ -137,8 +154,8 @@ enum Place {
 }
 
 /// A request as it comes in.
-pub struct Incoming {
-  pieces: Pieces,
+pub struct Incoming<S: Source = RecvStream> {
+  pieces: Pieces<S>,
   place: Place,
   has_head: bool,
   /// Of the body, if the client said how long it is.
@@ -151,7 +168,7 @@ pub struct Incoming {
   broken: Option<Broken>,
 }
 
-impl Drop for Incoming {
+impl<S: Source> Drop for Incoming<S> {
   fn drop(&mut self) {
     if !self.pieces.is_all {
       // An answer can be complete without the rest of its request (RFC 9114, section 4.1).
@@ -160,8 +177,8 @@ impl Drop for Incoming {
   }
 }
 
-impl Incoming {
-  pub fn new(stream: RecvStream) -> Self {
+impl<S: Source> Incoming<S> {
+  pub fn new(stream: S) -> Self {
     Self {
       pieces: Pieces::new(stream),
       place: Place::Between,
@@ -212,7 +229,8 @@ impl Incoming {
           let length = ready!(self.pieces.poll_number(cx));
           let length = length.map_err(|Ended| self.cut_off())?;
           self.place = Place::Inside(kind, length);
-          self.unknown = if matches!(kind, DATA | HEADERS) {
+          // Empty frames are allowed, but not for ever.
+          self.unknown = if matches!(kind, DATA | HEADERS) && length > 0 {
             0
           } else {
             self.unknown.saturating_add(length).saturating_add(2)
@@ -304,8 +322,6 @@ impl Incoming {
       if !data.is_empty() {
         return Poll::Ready(Ok(Some(Piece::Data(data))));
       }
-      // An empty one may come, but not for ever.
-      self.unknown += 2;
     }
   }
 
@@ -370,5 +386,174 @@ impl Incoming {
       None if self.place == Place::Over => Some(there),
       None => None,
     }
+  }
+}
+
+/// For `fuzz/`: reads a request to its end, and says how long its body was.
+#[cfg(fuzzing)]
+pub async fn try_request(source: impl Source) -> Option<usize> {
+  use std::future::poll_fn;
+  let mut incoming = Incoming::new(source);
+  let mut fields = Fields::new(LARGEST_HEAD);
+  poll_fn(|cx| incoming.poll_head(cx, &mut fields))
+    .await
+    .ok()?;
+  let head = limentin_message::Head::read(&fields).ok()?;
+  incoming.expect_length(head.length);
+  let mut length = 0;
+  while let Some(piece) = poll_fn(|cx| incoming.poll_piece(cx)).await.ok()? {
+    if let Piece::Data(data) = piece {
+      length += data.len();
+    }
+  }
+  let said = head.length.unwrap_or(length as u64);
+  assert_eq!(said, length as u64, "not as long as the client said");
+  Some(length)
+}
+
+#[cfg(test)]
+pub mod tests {
+  use std::future::poll_fn;
+
+  use super::*;
+
+  /// Bytes that come so many at a time.
+  pub struct Cut {
+    left: Bytes,
+    at_a_time: usize,
+    is_given_up: bool,
+  }
+
+  impl Cut {
+    pub fn new(bytes: &[u8], at_a_time: usize) -> Self {
+      Self {
+        left: Bytes::copy_from_slice(bytes),
+        at_a_time,
+        is_given_up: false,
+      }
+    }
+  }
+
+  impl Source for Cut {
+    fn poll_next(&mut self, _: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Ended>> {
+      if self.left.is_empty() {
+        return Poll::Ready(if self.is_given_up {
+          Err(Ended)
+        } else {
+          Ok(None)
+        });
+      }
+      let count = self.at_a_time.min(self.left.len());
+      Poll::Ready(Ok(Some(self.left.split_to(count))))
+    }
+
+    fn stop(&mut self, _: Code) {}
+  }
+
+  /// `:method: GET` and `:path: /`, without anything that has to be there too.
+  const HEAD: [u8; 6] = [1, 4, 0, 0, 0xd1, 0xc1];
+
+  /// The body and the number of trailers, whole and byte by byte.
+  async fn read(length: Option<u64>, after_head: &[u8]) -> Result<(Vec<u8>, usize), Broken> {
+    let bytes = [&HEAD, after_head].concat();
+    let mut all = Vec::new();
+    for at_a_time in [1, 3, bytes.len()] {
+      let mut incoming = Incoming::new(Cut::new(&bytes, at_a_time));
+      let mut fields = Fields::new(LARGEST_HEAD);
+      poll_fn(|cx| incoming.poll_head(cx, &mut fields)).await?;
+      assert_eq!(fields.iter().count(), 2);
+      incoming.expect_length(length);
+      let (mut body, mut trailers) = (Vec::new(), 0);
+      all.push(loop {
+        match poll_fn(|cx| incoming.poll_piece(cx)).await {
+          Ok(Some(Piece::Data(data))) => body.extend_from_slice(&data),
+          Ok(Some(Piece::Trailers(some))) => trailers += some.len(),
+          Ok(None) => break Ok((body, trailers)),
+          Err(broken) => break Err(broken),
+        }
+      });
+    }
+    assert!(all.iter().all(|one| *one == all[0]), "{all:?}");
+    all.swap_remove(0)
+  }
+
+  fn good(body: &[u8], trailers: usize) -> Result<(Vec<u8>, usize), Broken> {
+    Ok((body.to_vec(), trailers))
+  }
+
+  #[tokio::test]
+  async fn a_body_can_have_many_frames_and_unknown_ones_between_them() {
+    assert_eq!(read(None, &[]).await, good(b"", 0));
+    let two = [0, 2, b'a', b'b', 33, 3, 9, 9, 9, 0, 0, 0, 1, b'c'];
+    assert_eq!(read(None, &two).await, good(b"abc", 0));
+    assert_eq!(read(Some(3), &two).await, good(b"abc", 0));
+    // `x: y` without any compression.
+    let trailers = [0, 1, b'a', 1, 6, 0, 0, 0x21, b'x', 1, b'y', 33, 0];
+    assert_eq!(read(None, &trailers).await, good(b"a", 1));
+  }
+
+  #[tokio::test]
+  async fn a_body_is_as_long_as_the_client_said() {
+    let body = [0, 3, b'a', b'b', b'c'];
+    let wrong = Err(Broken::Request(Code::H3_MESSAGE_ERROR));
+    assert_eq!(read(Some(3), &body).await, good(b"abc", 0));
+    assert_eq!(read(Some(2), &body).await, wrong);
+    assert_eq!(read(Some(4), &body).await, wrong);
+  }
+
+  #[tokio::test]
+  async fn refuses_frames_in_the_wrong_place() {
+    let unexpected = Err(Broken::Connection(Code::H3_FRAME_UNEXPECTED));
+    for kind in (2..=9).chain([13]) {
+      assert_eq!(read(None, &[kind, 0]).await, unexpected, "{kind}");
+    }
+    let trailers = [1, 6, 0, 0, 0x21, b'x', 1, b'y'];
+    assert_eq!(read(None, &trailers).await, good(b"", 1));
+    for more in [&[0, 1, b'a'][..], &trailers] {
+      assert_eq!(read(None, &[&trailers, more].concat()).await, unexpected);
+    }
+    let mut early = Incoming::new(Cut::new(&[0, 1, b'a'], 1));
+    let mut fields = Fields::new(LARGEST_HEAD);
+    let read = poll_fn(|cx| early.poll_head(cx, &mut fields)).await;
+    assert_eq!(read, Err(Broken::Connection(Code::H3_FRAME_UNEXPECTED)));
+  }
+
+  #[tokio::test]
+  async fn refuses_frames_that_are_cut() {
+    let cut = Err(Broken::Connection(Code::H3_FRAME_ERROR));
+    for rest in [&[0, 3, b'a'][..], &[0], &[33, 5, 1], &[0x40], &[1, 6, 0]] {
+      assert_eq!(read(None, rest).await, cut, "{rest:?}");
+    }
+    let mut left = Cut::new(&[1], 1);
+    left.is_given_up = true;
+    let mut fields = Fields::new(LARGEST_HEAD);
+    let mut left = Incoming::new(left);
+    let read = poll_fn(|cx| left.poll_head(cx, &mut fields)).await;
+    assert_eq!(read, Err(Broken::Off));
+  }
+
+  #[tokio::test]
+  async fn unknown_frames_and_heads_have_a_limit() {
+    // 33 with 128 KB, less the two bytes that each frame counts for.
+    let unknown = |length: u32| {
+      let mut frame = vec![33];
+      frame.extend_from_slice(&(length | 0x8000_0000).to_be_bytes());
+      frame.resize(frame.len() + length as usize, 0);
+      frame
+    };
+    let most = u32::try_from(MOST_UNKNOWN).expect("small");
+    let too_much = Err(Broken::Connection(Code::H3_EXCESSIVE_LOAD));
+    assert_eq!(read(None, &unknown(most - 2)).await, good(b"", 0));
+    assert_eq!(read(None, &unknown(most - 1)).await, too_much);
+    let many = [unknown(most / 2), unknown(most / 2)].concat();
+    assert_eq!(read(None, &many).await, too_much);
+    let empty = [0, 0].repeat(MOST_UNKNOWN as usize / 2);
+    assert_eq!(read(None, &empty).await, good(b"", 0));
+    assert_eq!(read(None, &[&empty[..], &[0, 0]].concat()).await, too_much);
+    let long = [1, 0x80, 2, 0, 1];
+    assert_eq!(
+      read(None, &long).await,
+      Err(Broken::Request(Code::H3_EXCESSIVE_LOAD))
+    );
   }
 }

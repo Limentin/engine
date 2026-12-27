@@ -203,7 +203,45 @@ rewrite ^/(.*)$ /y/$1 last; include /etc/nginx/a.conf; } } stream { server { lis
   return [text, more]
 
 
+def http1() -> list[bytes]:
+  return [b"\x00\x20" + said for said in (
+    b"GET /a%20b?c=d HTTP/1.1\r\nHost: shop.example\r\nConnection: keep-alive\r\nCookie: a=b\r\n\r\n",
+    b"POST / HTTP/1.1\r\nHost: [::1]:80\r\nContent-Length: 3\r\nExpect: 100-continue\r\nX-Forwarded-For: a\r\n\r\nabc",
+    b"HTTP/1.1 200 OK\r\nDate: a\r\nTransfer-Encoding: chunked\r\nConnection: close, x\r\n\r\n",
+    b"HTTP/1.0 304 x\r\nContent-Length: 5\r\nContent-Length: 5\r\nTrailer: a\r\n\r\n",
+    b"3;a=\"b\"\r\nabc\r\n0A\r\n0123456789\r\n0\r\nx: y\r\n\r\n",
+  )]
+
+
+def http2() -> list[bytes]:
+  def frame(kind: int, flags: int, stream: int, body: bytes = b"") -> bytes:
+    return struct.pack("!I", len(body))[1:] + bytes([kind, flags]) + struct.pack("!I", stream) + body
+
+  start = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, struct.pack("!HIHI", 4, 70000, 1, 100)) + frame(4, 1, 0)
+  get = b"\x82\x84\x87\x41\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff"
+  post = b"\x83\x84\x87\x01\x01a\x40\x01x\x01y"
+  end = frame(6, 0, 0, bytes(8)) + frame(7, 0, 0, bytes(8))
+  return [b"\x40\x10" + start + said + end for said in (
+    frame(1, 5, 1, get) + frame(1, 5, 3, b"\x82\x84\x87\xbe") + frame(8, 0, 0, struct.pack("!I", 9)),
+    frame(1, 4, 1, post) + frame(0, 0, 1, b"abc") + frame(0, 9, 1, b"\x02de\0\0") + frame(2, 0, 1, bytes(5)),
+    frame(1, 0x20, 1, bytes(5) + post) + frame(9, 4, 1, b"\x3f\x01") + frame(0, 0, 1, b"a" * 40) + frame(1, 5, 1, b"\x40\x01x\x01y"),
+    frame(1, 4, 1, post) + frame(3, 0, 1, b"\0\0\0\x08") + frame(0, 1, 1, b"late"),
+  )]
+
+
+def http3() -> list[bytes]:
+  head = b"\x00\x00\xd1\xc1\xd7\x50\x01a"
+  post = b"\x00\x00\xd4\xc1\xd7\x50\x01a\x54\x013\x21x\x01y"
+  return [
+    b"\x05\x00\x01" + bytes([len(head)]) + head,
+    b"\x01\x00\x01" + bytes([len(post)]) + post + b"\x00\x01a\x21\x02zz\x00\x02bc\x01\x06\0\0\x21x\x01y",
+    b"\x03\x01\x00\x04\x07\x06\x80\x01\x00\x00\x08\x01\x07\x01\x00\x21\x00",
+    b"\x03\x01\x02\x3f\xe1\x1f",
+  ]
+
+
 SEEDS = {
+  "http1": http1, "http2": http2, "http3": http3,
   "ai": ai, "calls": calls, "conditions": conditions, "config": configs, "descriptions": descriptions, "dns": dns,
   "dns-answers": dns_answers, "filter": requests, "import": imports, "mcp": mcp, "mqtt": mqtt, "names": names,
   "picker": picker, "requests": requests, "socks": socks, "turn": turn,

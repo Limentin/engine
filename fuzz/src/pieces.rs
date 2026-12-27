@@ -5,42 +5,41 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::runtime::{Builder, Runtime};
 
 /// The other side of a connection: says these bytes, so many at a time, and hangs up. Whatever it
 /// is told, it takes.
-pub struct Stranger<'a> {
-  pub says: &'a [u8],
+pub struct Stranger {
+  pub says: Bytes,
   pub at_a_time: usize,
   pub heard: Vec<u8>,
 }
 
-impl<'a> Stranger<'a> {
-  pub fn new(says: &'a [u8], at_a_time: u8) -> Self {
+impl Stranger {
+  pub fn new(says: &[u8], at_a_time: u8) -> Self {
     Self {
-      says,
+      says: Bytes::copy_from_slice(says),
       at_a_time: usize::from(at_a_time).max(1),
       heard: Vec::new(),
     }
   }
 }
 
-impl AsyncRead for Stranger<'_> {
+impl AsyncRead for Stranger {
   fn poll_read(
     mut self: Pin<&mut Self>,
     _: &mut Context<'_>,
     to: &mut ReadBuf<'_>,
   ) -> Poll<io::Result<()>> {
     let count = self.at_a_time.min(to.remaining()).min(self.says.len());
-    let (now, later) = self.says.split_at(count);
-    to.put_slice(now);
-    self.says = later;
+    to.put_slice(&self.says.split_to(count));
     Poll::Ready(Ok(()))
   }
 }
 
-impl AsyncWrite for Stranger<'_> {
+impl AsyncWrite for Stranger {
   fn poll_write(
     mut self: Pin<&mut Self>,
     _: &mut Context<'_>,

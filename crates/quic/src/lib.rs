@@ -36,3 +36,8 @@ pub use session::{Offer, Session, TunnelDatagrams, WantsUdp};
 pub use shared::{Stranger, Strangers};
 pub use stream::Stream;
 pub use trace::Traces;
+#[cfg(fuzzing)]
+pub use {
+  reading::{Ended, Source, try_request},
+  requests::try_aside,
+};

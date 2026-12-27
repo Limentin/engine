@@ -16,6 +16,8 @@ mod io;
 mod plan;
 mod relay;
 mod rules;
+#[cfg(fuzzing)]
+pub mod trial;
 mod visit;
 mod way;
 

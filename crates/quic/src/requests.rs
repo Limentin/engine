@@ -19,7 +19,7 @@ use quinn::{ConnectionError, RecvStream, SendStream};
 use tokio::time::{Instant, Sleep, sleep_until, timeout, timeout_at};
 
 use crate::connection::Connection;
-use crate::reading::{Broken, Incoming, Pieces};
+use crate::reading::{Broken, Incoming, Pieces, Source};
 use crate::serve::{Limits, urgency};
 use crate::stream::Stream;
 use crate::transport::var_int;
@@ -396,7 +396,7 @@ impl Known {
 }
 
 /// Listens to a stream that only the client talks on. `Err`: the connection has to end.
-async fn hear_aside(stream: RecvStream, known: &Known) -> Result<(), Code> {
+async fn hear_aside<S: Source>(stream: S, known: &Known) -> Result<(), Code> {
   let mut pieces = Pieces::new(stream);
   let Ok(kind) = poll_fn(|cx| pieces.poll_number(cx)).await else {
     return Ok(());
@@ -421,7 +421,7 @@ async fn hear_aside(stream: RecvStream, known: &Known) -> Result<(), Code> {
   }
 }
 
-async fn hear_control(pieces: &mut Pieces) -> Result<(), Code> {
+async fn hear_control<S: Source>(pieces: &mut Pieces<S>) -> Result<(), Code> {
   let closed = |_| Code::H3_CLOSED_CRITICAL_STREAM;
   let mut has_settings = false;
   loop {
@@ -472,9 +472,55 @@ fn check_settings(content: &Bytes) -> Result<(), Code> {
   Ok(())
 }
 
+/// For `fuzz/`: listens to such a stream. The first number says what kind it is.
+#[cfg(fuzzing)]
+pub async fn try_aside(source: impl Source) {
+  let _ = hear_aside(source, &Known::default()).await;
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::reading::tests::Cut;
+
+  /// What becomes of a connection whose client says this on a stream of its own.
+  async fn hear(says: &[u8]) -> Result<(), Code> {
+    let whole = hear_aside(Cut::new(says, says.len()), &Known::default()).await;
+    let cut = hear_aside(Cut::new(says, 1), &Known::default()).await;
+    assert_eq!(whole, cut, "{says:?}");
+    whole
+  }
+
+  #[tokio::test]
+  async fn the_control_stream_starts_with_settings_and_stays() {
+    // The end of the test input is always the one error in what is right.
+    let closed = Err(Code::H3_CLOSED_CRITICAL_STREAM);
+    assert_eq!(hear(&first_words()).await, closed);
+    // An unknown frame, a goodbye, and a limit for pushes.
+    assert_eq!(
+      hear(&[0, 4, 0, 33, 2, 9, 9, 7, 1, 0, 13, 1, 5]).await,
+      closed
+    );
+    assert_eq!(hear(&[0, 4, 2, 6]).await, closed);
+    assert_eq!(hear(&[0, 7, 1, 0]).await, Err(Code::H3_MISSING_SETTINGS));
+    let unexpected = Err(Code::H3_FRAME_UNEXPECTED);
+    assert_eq!(hear(&[0, 4, 0, 4, 0]).await, unexpected);
+    for kind in [0, 1, 2, 5, 6, 8, 9] {
+      assert_eq!(hear(&[0, 4, 0, kind, 0]).await, unexpected);
+    }
+    let too_long = hear(&[0, 4, 0x80, 1, 0, 0]).await;
+    assert_eq!(too_long, Err(Code::H3_EXCESSIVE_LOAD));
+  }
+
+  #[tokio::test]
+  async fn other_streams_may_say_anything_except_for_pushes() {
+    assert_eq!(hear(&[0x21, 1, 2, 3]).await, Ok(()));
+    assert_eq!(hear(&[]).await, Ok(()));
+    assert_eq!(hear(&[1, 0]).await, Err(Code::H3_STREAM_CREATION_ERROR));
+    let closed = Err(Code::H3_CLOSED_CRITICAL_STREAM);
+    assert_eq!(hear(&[2, 0x20]).await, closed);
+    assert_eq!(hear(&[3]).await, closed);
+  }
 
   #[test]
   fn begins_with_its_settings() {

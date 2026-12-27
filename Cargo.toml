@@ -153,6 +153,8 @@ allow_attributes_without_reason = "deny"
 [workspace.lints.rust]
 unsafe_code = "deny"
 unused_must_use = "deny"
+# Set by `fuzz/run.sh`.
+unexpected_cfgs = { level = "deny", check-cfg = ["cfg(fuzzing)"] }
 
 [profile.dev]
 debug = 1

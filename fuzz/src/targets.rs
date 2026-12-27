@@ -3,16 +3,19 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::str::from_utf8;
 use std::sync::LazyLock;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use std::{future, io};
 
 use bytes::{Bytes, BytesMut};
 use http::header::RANGE;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Uri, Version};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri, Version};
+use http_body_util::{BodyExt, Full};
 use limentin_config::{Config, FilterMode};
 use limentin_dns::{Asked, Finish};
 use limentin_expression::{Condition, Template};
 use limentin_forward::Capsules;
+use limentin_message::ToClient;
 use limentin_mqtt::{Between, Broker, Limits, Rights};
 use limentin_nginx_import::{Folder, Options};
 use limentin_waf::{Filter, Head};
@@ -36,6 +39,9 @@ pub const ALL: &[(&str, Target)] = &[
   ("dns", dns),
   ("dns-answers", dns_answers),
   ("filter", filter),
+  ("http1", http1),
+  ("http2", http2),
+  ("http3", http3),
   ("import", import),
   ("mcp", mcp),
   ("mqtt", mqtt),
@@ -76,11 +82,83 @@ fn request(bytes: &[u8], with_headers: impl FnOnce(&http::request::Parts, &[u8])
   with_headers(&parts, lines.next().unwrap_or_default());
 }
 
+fn http1(bytes: &[u8]) {
+  let Some((high, low, rest)) = cut(bytes) else {
+    return;
+  };
+  let at = usize::from(u16::from_be_bytes([high, low]));
+  limentin_lane::trial::try_heads(rest, at);
+  limentin_lane::trial::try_chunks(rest, at);
+}
+
+/// A whole connection. Every request gets its body back.
+fn http2(bytes: &[u8]) {
+  let Some((at_a_time, patience, rest)) = cut(bytes) else {
+    return;
+  };
+  let limits = limentin_http2::Limits {
+    head: Duration::from_secs(5),
+    idle: Duration::from_secs(5),
+  };
+  let answer = |head: limentin_message::Head, mut stream: limentin_http2::Stream| async move {
+    let whole = future::poll_fn(|cx| stream.poll_whole(cx, usize::from(patience))).await;
+    let body = match whole {
+      Some(body) => Full::new(body.freeze())
+        .map_err(|never| match never {})
+        .boxed(),
+      None => stream.body().boxed(),
+    };
+    let method = head.method.clone();
+    let _ = head.into_request(Version::HTTP_2, ());
+    let _ = limentin_message::answer(&mut stream, Response::new(body), &method, limits.idle).await;
+  };
+  let client = Stranger::new(rest, at_a_time);
+  wait(limentin_http2::serve(
+    client,
+    limits,
+    future::pending(),
+    answer,
+  ));
+}
+
+/// A stream with a request, and one that isn't.
+fn http3(bytes: &[u8]) {
+  let Some((at_a_time, is_aside, rest)) = cut(bytes) else {
+    return;
+  };
+  let source = Said(Bytes::copy_from_slice(rest), usize::from(at_a_time).max(1));
+  if is_aside % 2 == 1 {
+    return wait(limentin_quic::try_aside(source));
+  }
+  let cut = wait(limentin_quic::try_request(source));
+  let whole = Said(Bytes::copy_from_slice(rest), rest.len().max(1));
+  let whole = wait(limentin_quic::try_request(whole));
+  assert_eq!(cut, whole, "it depends on how it is cut");
+}
+
+/// So many bytes at a time.
+struct Said(Bytes, usize);
+
+impl limentin_quic::Source for Said {
+  fn poll_next(
+    &mut self,
+    _: &mut Context<'_>,
+  ) -> Poll<Result<Option<Bytes>, limentin_quic::Ended>> {
+    let count = self.1.min(self.0.len());
+    let next = self.0.split_to(count);
+    Poll::Ready(Ok(Some(next).filter(|next| !next.is_empty())))
+  }
+
+  fn stop(&mut self, _: h3::error::Code) {}
+}
+
 fn requests(bytes: &[u8]) {
   request(bytes, |parts, rest| {
     let mut answer = parts.headers.clone();
     // No file is longer.
-    let length = rest.first_chunk().map_or(0, |bytes| u64::from_be_bytes(*bytes) >> 1);
+    let length = rest
+      .first_chunk()
+      .map_or(0, |bytes| u64::from_be_bytes(*bytes) >> 1);
     let _ = limentin_request::check(&parts.headers, &answer);
     let (_, pieces) = limentin_request::fit_to_request(&parts.headers, &mut answer, length, 7);
     assert!(
