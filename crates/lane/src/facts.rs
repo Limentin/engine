@@ -108,9 +108,11 @@ impl Known<'_> {
   }
 
   fn cookie(&self, wanted: &str) -> Option<Cow<'_, str>> {
-    let all = std::str::from_utf8(find(self.headers, "cookie")?).ok()?;
+    let is_cookie = |header: &&Header<'_>| header.name.eq_ignore_ascii_case("cookie");
+    let all = self.headers.iter().filter(is_cookie);
     let mut pairs = all
-      .split(';')
+      .filter_map(|header| std::str::from_utf8(header.value).ok())
+      .flat_map(|value| value.split(';'))
       .filter_map(|pair| pair.trim().split_once('='));
     let found = pairs.find(|(name, _)| *name == wanted);
     found.map(|(_, value)| Cow::Borrowed(value.trim_matches('"')))

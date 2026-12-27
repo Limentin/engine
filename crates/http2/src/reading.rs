@@ -150,12 +150,12 @@ impl Reading {
     };
     if line.is_whole {
       state.used(all);
-      state.reset(id, Code::StreamClosed);
+      give_up(id, Code::StreamClosed, state);
       return Ok(());
     }
     let Some(room) = line.room.checked_sub(all) else {
       state.used(all);
-      state.reset(id, Code::FlowControl);
+      give_up(id, Code::FlowControl, state);
       return Ok(());
     };
     line.room = room;
@@ -166,7 +166,7 @@ impl Reading {
         Some(left) if left == 0 || !is_last => *missing = left,
         _ => {
           state.used(all);
-          state.reset(id, Code::Protocol);
+          give_up(id, Code::Protocol, state);
           return Ok(());
         }
       }
@@ -255,13 +255,14 @@ impl Reading {
       return Ok(None);
     }
     if state.lines.len() >= MOST_STREAMS {
-      state.given_up += 1;
-      state.reset(id, Code::Refused);
+      give_up(id, Code::Refused, state);
       return Ok(None);
     }
     let head = match Head::read(&fields) {
       Ok(head) if fields.is_too_long() => {
         state.open(id, head.length, is_last);
+        // It costs more than a good one, and brings nobody anything.
+        state.given_up += 1;
         let nothing = [("content-length", &b"0"[..])];
         let _ = state.head(id, 431, nothing.into_iter(), true);
         state.close(id, Code::Nothing);
@@ -269,8 +270,7 @@ impl Reading {
       }
       Ok(head) if !is_last || head.length.unwrap_or(0) == 0 => head,
       _ => {
-        state.given_up += 1;
-        state.reset(id, Code::Protocol);
+        give_up(id, Code::Protocol, state);
         return Ok(None);
       }
     };
@@ -293,7 +293,7 @@ impl Reading {
     if self.is_new(id) {
       return Err(wrong);
     }
-    state.reset(id, wrong);
+    give_up(id, wrong, state);
     Ok(())
   }
 
@@ -340,14 +340,21 @@ impl Reading {
     line.window += i64::from(more);
     let is_too_much = line.window > LARGEST_WINDOW;
     if more == 0 {
-      state.reset(id, Code::Protocol);
+      give_up(id, Code::Protocol, state);
     } else if is_too_much {
-      state.reset(id, Code::FlowControl);
+      give_up(id, Code::FlowControl, state);
     } else {
       state.go_on();
     }
     Ok(())
   }
+}
+
+/// Ends a request because of what its client did. That counts as if the client had given it up:
+/// otherwise it could start as much work as it likes and have us stop it (CVE-2025-8671).
+fn give_up(id: u32, code: Code, state: &mut State) {
+  state.given_up += 1;
+  state.reset(id, code);
 }
 
 /// Something came for a request that is over. If we ended it, the client may not know yet.
@@ -375,7 +382,7 @@ fn after_body(id: u32, fields: &Fields, is_last: bool, state: &mut State) -> Res
         reader.wake();
       }
     }
-    _ => state.reset(id, Code::Protocol),
+    _ => give_up(id, Code::Protocol, state),
   }
   Ok(())
 }

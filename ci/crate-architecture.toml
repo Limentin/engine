@@ -239,7 +239,7 @@ name = "limentin-limits"
 path = "crates/limits"
 layer = "part"
 allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-workers"]
-allowed_external_dependencies = ["http", "tokio"]
+allowed_external_dependencies = ["http", "sha2", "tokio"]
 
 [[packages]]
 name = "limentin-access"

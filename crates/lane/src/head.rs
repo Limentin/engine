@@ -8,27 +8,29 @@ use httparse::{Header, ParserConfig, Status};
 
 /// More headers than this are unusual.
 pub const MOST_HEADERS: usize = 64;
+/// An answer can't go the long way any more, so it may have as many as there.
+pub const MOST_ANSWER_HEADERS: usize = 100;
 /// The largest head, in bytes.
 pub const LARGEST_HEAD: usize = 64 * 1024;
 
-pub type Headers<'b> = [MaybeUninit<Header<'b>>; MOST_HEADERS];
+pub type Headers<'b, const MOST: usize = MOST_HEADERS> = [MaybeUninit<Header<'b>>; MOST];
 
 /// Room for the headers of one message.
-pub fn room<'b>() -> Headers<'b> {
-  [const { MaybeUninit::uninit() }; MOST_HEADERS]
+pub fn room<'b, const MOST: usize>() -> Headers<'b, MOST> {
+  [const { MaybeUninit::uninit() }; MOST]
 }
 
 /// Which headers stay behind, one bit for each.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct Left(u64);
+pub struct Left(u128);
 
 impl Left {
   pub fn leave(&mut self, number: usize) {
-    self.0 |= 1 << (number % 64);
+    self.0 |= 1 << (number % 128);
   }
 
   pub fn has(self, number: usize) -> bool {
-    self.0 & (1 << (number % 64)) != 0
+    self.0 & (1 << (number % 128)) != 0
   }
 }
 
@@ -209,6 +211,7 @@ fn look<'h, 'b>(
         }
         _ => return None,
       },
+      14 if is(name, "http2-settings") => request.left.leave(number),
       15 if is(name, "x-forwarded-for") => request.has_claims = true,
       16 if is(name, "x-forwarded-host") => request.has_claims = true,
       17 if is(name, "x-forwarded-proto") || is(name, "client-cert-chain") => {
@@ -254,7 +257,7 @@ pub struct Answer<'h, 'b> {
 /// Reads the head of an answer to a request with this method. `Err`: nobody can say what it means.
 pub fn read_answer<'h, 'b>(
   bytes: &'b [u8],
-  headers: &'h mut Headers<'b>,
+  headers: &'h mut Headers<'b, MOST_ANSWER_HEADERS>,
   method: &Method,
 ) -> Result<Option<Answer<'h, 'b>>, &'static str> {
   let mut parsed = httparse::Response::new(&mut []);

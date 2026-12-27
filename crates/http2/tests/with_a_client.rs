@@ -335,6 +335,68 @@ mod tests {
     assert_eq!(code(&talk(&good).await), None);
   }
 
+  /// The client never gives up a request itself. It makes us do it (CVE-2025-8671).
+  #[tokio::test]
+  async fn ends_a_connection_that_makes_us_give_up() {
+    let trick = |name: &str, id: u32| match name {
+      "no window" => frame(8, 0, id, &[0; 4]),
+      "too much window" => frame(8, 0, id, &0x7fff_ffff_u32.to_be_bytes()),
+      "a wrong priority" => frame(2, 0, id, &[0; 4]),
+      "a request after itself" => frame(2, 0, id, &[&id.to_be_bytes()[..], &[1]].concat()),
+      _ => frame(1, 4, id, HEAD),
+    };
+    for name in [
+      "no window",
+      "too much window",
+      "a wrong priority",
+      "a request after itself",
+      "wrong trailers",
+    ] {
+      // Never many at the same time, so nothing else gets in the way.
+      let mut stream = server(1_000_000, echo);
+      let start = [
+        b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+        &frame(4, 0, 0, &[])[..],
+      ]
+      .concat();
+      stream.write_all(&start).await.expect("sent");
+      let mut all = Vec::new();
+      for number in 0..400 {
+        let id = number * 2 + 1;
+        let bytes = [frame(1, 4, id, HEAD), trick(name, id)].concat();
+        if stream.write_all(&bytes).await.is_err() {
+          break;
+        }
+        // The answer to it.
+        let _ = timeout(SOON, stream.read_buf(&mut all)).await;
+      }
+      let _ = timeout(Duration::from_millis(300), stream.read_to_end(&mut all)).await;
+      assert_eq!(code(&all), Some(11), "{name}");
+    }
+  }
+
+  /// One byte can stand for a header with 4 KB that came before.
+  #[tokio::test]
+  async fn ends_a_connection_whose_heads_grow_too_much() {
+    let mut large = vec![0x40, 1, b'x', 0x7f, 0xa1, 0x1e];
+    large.extend([b'v'; 4000]);
+    let first = frame(1, 5, 1, &[HEAD, &large].concat());
+    let bomb = |id: u32| {
+      frame(
+        1,
+        5,
+        id,
+        &[&[0x82, 0x84, 0x87][..], &[0xbe; 10_000]].concat(),
+      )
+    };
+    let bytes = [first.clone(), bomb(3)].concat();
+    assert_eq!(code(&talk(&bytes).await), Some(9));
+    // Somebody with a few cookies too many only hears that they are too many.
+    let few = frame(1, 5, 3, &[&[0x82, 0x84, 0x87][..], &[0xbe; 20]].concat());
+    let answers = talk(&[first, few].concat()).await;
+    assert_eq!(code(&answers), None);
+  }
+
   #[tokio::test]
   async fn ends_a_connection_that_sends_only_noise() {
     let pings: Vec<u8> = (0..11_000).flat_map(|_| frame(6, 1, 0, &[0; 8])).collect();

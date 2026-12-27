@@ -12,4 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: cargo install cargo-audit --locked
-      - run: cargo audit
+      # Also those that we carry a copy of.
+      - run: python3 scripts/lock_with_copies.py > "$RUNNER_TEMP/Cargo.lock"
+      - run: cargo audit --file "$RUNNER_TEMP/Cargo.lock"

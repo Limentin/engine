@@ -6,8 +6,8 @@ mod tests {
   use std::collections::BTreeMap;
   use std::net::SocketAddr;
   use std::path::PathBuf;
-  use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
+  use std::sync::{Arc, LazyLock};
   use std::time::Duration;
 
   use limentin_config::Config;
@@ -38,6 +38,13 @@ mod tests {
       "/named" => {
         "HTTP/1.1 200 OK\r\nConnection: X-Private\r\nX-Private: 1\r\nX-Public: 2\r\n\
          Keep-Alive: timeout=5\r\nContent-Length: 2\r\n\r\nok"
+      }
+      "/many" => {
+        static MANY: LazyLock<String> = LazyLock::new(|| {
+          let headers: String = (0..90).map(|number| format!("X-{number}: a\r\n")).collect();
+          format!("HTTP/1.1 200 OK\r\n{headers}Connection: X-5\r\nContent-Length: 2\r\n\r\nok")
+        });
+        &MANY
       }
       "/broken" => "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
       "/nonsense" => "what?\r\n\r\n",
@@ -143,6 +150,9 @@ mod tests {
       unavailable = {{ status = 503, text = "later" }}
       rules = [
         {{ when = "path ~ '^/before/(.*)'", rewrite = "/${{1}}?new=1" }},
+        {{ when = "path starts_with '/find'", rewrite = "/found/${{query.a}}" }},
+        {{ when = "path starts_with '/ask'", rewrite = "/asked?q=${{query.a}}&n=1" }},
+        {{ when = "query.b ~ '(?s)^(.+)$'", rewrite = "/caught/${{1}}" }},
         {{ when = "header.x-refuse != ''", refuse = true }},
         {{ when = "header.x-limited != ''", limit = "none" }},
         {{ when = "header.x-change != ''", headers = {{ set = {{ X-A = "${{host}}", X-Empty = "" }}, add = {{ X-B = "${{header.x-change}}" }}, remove = ["User-Agent"] }} }},
@@ -156,6 +166,11 @@ mod tests {
         {{ path = "/said", rules = [{{ answer = {{ status = 418, text = "tea for ${{client}}" }} }}] }},
         {{ path = "/nothing", rules = [{{ answer = {{ status = 204 }} }}] }},
         {{ path = "/dead", pool = "dead" }},
+        {{ path = "/route", pool = "main", rules = [
+          {{ when = "path starts_with '/route/find'", rewrite = "/found/${{query.a}}" }},
+          {{ when = "path starts_with '/route/ask'", rewrite = "/asked?q=${{query.a}}&n=1" }},
+          {{ when = "query.b ~ '(?s)^(.+)$'", rewrite = "/caught/${{1}}" }},
+        ] }},
         {{ path = "/small", pool = "main", max_request_bytes = 3 }},
       ]
 
@@ -239,7 +254,10 @@ mod tests {
     ("GET /same", "If-None-Match: \"x\"\r\n"),
     ("GET /early", ""),
     ("GET /named", ""),
+    ("GET /many", ""),
     ("GET /broken", ""),
+    ("GET /cookies", "Cookie: a=1\r\nCookie: c=2\r\n"),
+    ("GET /cookies", "Cookie: a=é; c=2\r\n"),
     ("GET /nonsense", ""),
     ("GET /switches", ""),
     ("GET /silent", ""),
@@ -247,6 +265,21 @@ mod tests {
     ("GET /before/x?q=1", ""),
     ("GET /before/said", ""),
     ("GET /before/app/away", ""),
+    ("GET /x#y", ""),
+    ("GET /x?q=1#y", ""),
+    ("GET /find?a=plain", ""),
+    (
+      "GET /find?a=%23%20HTTP/1.1%0d%0aHost:%20a.com%0d%0a%0d%0aGET%20/admin",
+      "",
+    ),
+    ("GET /find?a=x%0d%0aX-Evil:%201", ""),
+    ("GET /find?a=x%23y%20z%25%3Fw%C3%A9", ""),
+    ("GET /find?a=../up", ""),
+    ("GET /ask?a=1%26admin=1%23%20%0d%0aX:1", ""),
+    ("GET /x?b=%23%20HTTP/1.1%0d%0aX-Evil:%201", ""),
+    ("GET /route/find?a=x%23y%20z%25%3Fw%C3%A9", ""),
+    ("GET /route/ask?a=1%26admin=1%23%20%0d%0aX:1", ""),
+    ("GET /route?b=%23%20HTTP/1.1%0d%0aX-Evil:%201", ""),
     ("GET /app", ""),
     ("GET /app/x?q=1", ""),
     ("GET /app/away", ""),
@@ -323,6 +356,32 @@ mod tests {
   #[tokio::test]
   async fn the_same_behind_a_trusted_proxy() {
     compare("trusted", "trusted_proxies = [\"127.0.0.0/8\"]").await;
+  }
+
+  /// What a client puts into a value of the query never ends the first line for the server.
+  #[tokio::test]
+  async fn a_rewrite_can_not_smuggle_a_request() {
+    let mut all = setup("smuggles", "").await;
+    let evil = "%23%20HTTP/1.1%0d%0aHost:%20a.com%0d%0a%0d%0aGET%20/admin";
+    for way in [LONG_WAY, LANE] {
+      for path in [
+        "/find?a=",
+        "/ask?a=",
+        "/x?b=",
+        "/route/find?a=",
+        "/route/ask?a=",
+        "/route?b=",
+      ] {
+        let request = format!("GET {path}{evil} HTTP/1.1\r\nHost: a.com\r\n{way}\r\n");
+        let _ = send(all.address, &request).await;
+        while let Ok(got) = all.backend.got.try_recv() {
+          let first = got.split("\r\n").next().unwrap_or_default();
+          assert_eq!(first.split(' ').count(), 3, "{got}");
+          assert_eq!(got.matches("\r\n\r\n").count(), 1, "{got}");
+          assert!(!got.contains('#'), "{got}");
+        }
+      }
+    }
   }
 
   #[tokio::test]

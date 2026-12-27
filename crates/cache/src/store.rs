@@ -127,7 +127,12 @@ impl Entry {
     let headers = self.headers.iter();
     let headers =
       headers.map(|(name, value)| name.as_str().len() + value.len() + OVERHEAD_OF_HEADER);
+    // A client chooses these values, and each can be nearly as long as a whole head.
+    let vary = self.vary.iter();
+    let vary = vary.map(|(_, value)| value.as_ref().map_or(0, String::len) + OVERHEAD_OF_HEADER);
+    let words = self.tags.iter().chain(&self.names).map(String::len);
     let more = self.key.address.len() + self.key.more.len() + OVERHEAD;
+    let more = more + vary.sum::<usize>() + words.sum::<usize>();
     let more = u64::try_from(headers.sum::<usize>() + more).unwrap_or(u64::MAX);
     let body = self.body.bytes().map_or(0, |bytes| bytes.len());
     more.saturating_add(u64::try_from(body).unwrap_or(u64::MAX))
@@ -155,7 +160,9 @@ struct Shard {
   disk: LruCache<Key, Group<Stored>>,
   /// How many keys an address has, in both.
   addresses: HashMap<Arc<str>, usize>,
-  passing: LruCache<Key, Instant>,
+  /// Only the hashes of the keys, which clients can make as long as they like. Two with the same one
+  /// do no harm: then somebody asks the server themselves.
+  passing: LruCache<u64, Instant>,
 }
 
 impl Shard {
@@ -501,13 +508,13 @@ impl Store {
     let Some(mut shard) = self.shard(&key.address) else {
       return false;
     };
-    let since = shard.passing.get(key).copied();
+    let since = shard.passing.get(&self.hasher.hash_one(key)).copied();
     since.is_some_and(|since| since.elapsed() < PASSING)
   }
 
   pub fn let_pass(&self, key: &Key) {
     if let Some(mut shard) = self.shard(&key.address) {
-      shard.passing.put(key.clone(), Instant::now());
+      shard.passing.put(self.hasher.hash_one(key), Instant::now());
       if shard.passing.len() > MOST_PASSING {
         shard.passing.pop_lru();
       }
@@ -679,5 +686,33 @@ mod tests {
     assert_eq!(files, ["old"]);
     let files = store.put_on_disk(stored("99", "new"), store.now(), true);
     assert!(files.is_empty());
+  }
+
+  /// A client chooses these values, and they are kept with each answer.
+  #[test]
+  fn what_a_client_sent_counts_as_memory() {
+    let store = Store::new(1 << 20, 0);
+    for number in 0..100 {
+      let language = format!("{number}{}", "x".repeat(50_000));
+      store.put(entry(&store, &number.to_string(), Some(&language), "1"));
+    }
+    let kept = store.entries.load(Ordering::Relaxed);
+    assert!(kept <= 20, "{kept} answers with 50 KB each in 1 MiB");
+  }
+
+  /// Or a client could fill the memory with long addresses whose answers nobody may keep.
+  #[test]
+  fn long_addresses_that_pass_are_not_held() {
+    let store = Store::new(1 << 20, 0);
+    let long = key(&"x".repeat(50_000));
+    store.let_pass(&long);
+    assert!(store.is_passing(&long));
+    assert!(!store.is_passing(&key("x")));
+    let more = Key {
+      more: "gzip".into(),
+      ..long.clone()
+    };
+    assert!(!store.is_passing(&more));
+    assert_eq!(Arc::strong_count(&long.address), 2);
   }
 }

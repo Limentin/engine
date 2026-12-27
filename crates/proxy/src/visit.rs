@@ -458,14 +458,8 @@ impl<'a> Visit<'a> {
 
   fn path(&self, to: &Template, found: &Found) -> Result<(String, Option<String>), Failure> {
     let bad = || Failure::bad_request("the path is not valid");
-    let filled = to.fill(&self.known, found);
-    // Only a `?` of the config starts a query. One from the client has to be encoded.
-    let (path, query) = match filled.split_once('?') {
-      Some((path, query)) if to.has_query() => (path, Some(query.to_owned())),
-      Some(_) => return Err(bad()),
-      None => (&*filled, None),
-    };
-    let path = clean_path(path).map_err(|_| bad())?;
+    let (path, query) = to.fill_target(&self.known, found).ok_or_else(bad)?;
+    let path = clean_path(&path).map_err(|_| bad())?;
     let query = query.filter(|query| !query.is_empty());
     join(&path, query.as_deref())?;
     Ok((merge_slashes(&path), query))

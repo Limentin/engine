@@ -30,7 +30,12 @@ pub trait Facts {
 
 /// What the brackets of the last regular expression that matched have found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct Found(pub(crate) Vec<String>);
+pub struct Found {
+  pub(crate) texts: Vec<String>,
+  /// They are from a value whose encoding is gone, such as one of the query. In an address they
+  /// need a new one.
+  pub(crate) is_decoded: bool,
+}
 
 /// Why a text of the config is not a condition or a template.
 #[derive(Clone, Debug, Eq, PartialEq)]
