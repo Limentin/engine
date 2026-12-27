@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use httparse::Header;
+use limentin_workers::Buffer;
 
-use crate::buffer::Buffer;
 use crate::facts::{collect, find};
 use crate::head::Left;
 
@@ -23,10 +23,13 @@ pub struct Head<'a> {
 /// How the client finds the end of the body.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Framing {
-  /// The headers of the server say it already, or there is no body.
+  /// There is none.
+  Nothing,
+  /// The headers of the server say it already.
   Said,
   Length(usize),
-  Chunked,
+  /// Nobody knows how long it will be.
+  Unknown,
 }
 
 /// `X_User` is `X-User` for many programs.
@@ -79,6 +82,16 @@ impl Head<'_> {
     all
   }
 
+  /// All headers with their names and values.
+  pub fn fields(&self) -> impl Iterator<Item = (&str, &[u8])> {
+    let sent = self.sent.iter().enumerate();
+    let sent = sent.filter(|(number, _)| !self.left.has(*number));
+    let own = self.own.iter();
+    sent
+      .map(|(_, header)| (header.name, header.value))
+      .chain(own.map(|(name, value)| (name.as_str(), value.as_bytes())))
+  }
+
   pub fn write(&self, framing: Framing, has_date: bool, is_last: bool, to: &mut Buffer) {
     to.add(b"HTTP/1.1 ");
     let mut number = [0; 3];
@@ -98,12 +111,12 @@ impl Head<'_> {
       write_header(name.as_str(), value.as_bytes(), to);
     }
     match framing {
-      Framing::Said => {}
+      Framing::Nothing | Framing::Said => {}
       Framing::Length(length) => write_header("content-length", length.to_string().as_bytes(), to),
-      Framing::Chunked => to.add(b"transfer-encoding: chunked\r\n"),
+      Framing::Unknown => to.add(b"transfer-encoding: chunked\r\n"),
     }
     if !has_date {
-      write_date(to);
+      with_date(|date| write_header("date", date.as_bytes(), to));
     }
     if is_last {
       to.add(b"connection: close\r\n");
@@ -144,7 +157,8 @@ pub fn write_headers(headers: &[Header<'_>], left: Left, to: &mut Buffer) {
   }
 }
 
-fn write_date(to: &mut Buffer) {
+/// Does something with the time as the headers have it.
+pub fn with_date<T>(work: impl FnOnce(&str) -> T) -> T {
   thread_local! {
     static DATE: RefCell<(u64, String)> = const { RefCell::new((0, String::new())) };
   }
@@ -152,15 +166,13 @@ fn write_date(to: &mut Buffer) {
   let seconds = now
     .duration_since(UNIX_EPOCH)
     .map_or(0, |time| time.as_secs());
-  // While a thread ends, an answer goes without it.
-  let _ = DATE.try_with(|date| {
-    let (at, text) = &mut *date.borrow_mut();
+  DATE.with_borrow_mut(|(at, text)| {
     if *at != seconds {
       *at = seconds;
       *text = httpdate::fmt_http_date(now);
     }
-    write_header("date", text.as_bytes(), to);
-  });
+    work(text)
+  })
 }
 
 #[cfg(test)]
@@ -198,7 +210,7 @@ mod tests {
   #[test]
   fn an_answer_without_a_date_gets_one() {
     let mut to = Buffer::default();
-    Head::own(StatusCode::OK).write(Framing::Chunked, false, false, &mut to);
+    Head::own(StatusCode::OK).write(Framing::Unknown, false, false, &mut to);
     let text = String::from_utf8_lossy(to.bytes()).into_owned();
     let date = text.lines().find_map(|line| line.strip_prefix("date: "));
     let date = httpdate::parse_http_date(date.expect("a date")).expect("a good one");

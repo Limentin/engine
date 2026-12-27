@@ -44,6 +44,8 @@ pub struct Request<'h, 'b> {
   pub host: &'b str,
   /// Of the body.
   pub length: u64,
+  /// The client said how long the body is.
+  pub has_length: bool,
   /// The client wants no other answer on this connection.
   pub is_last: bool,
   /// What ends at the gateway.
@@ -96,6 +98,40 @@ pub fn read_request<'h, 'b>(
   let Ok(method) = Method::from_bytes(method.as_bytes()) else {
     return Read::Unusual;
   };
+  match look(method, target, parsed.headers, size, false) {
+    Some(request) => Read::Whole(request),
+    None => Read::Unusual,
+  }
+}
+
+/// The same for a head of HTTP/2, which was taken apart before.
+pub fn take_apart<'h, 'b>(
+  head: &'b limentin_http2::Head,
+  headers: &'h mut [Header<'b>; MOST_HEADERS],
+) -> Option<Request<'h, 'b>> {
+  let count = 1 + head.fields.len();
+  let used = headers.get_mut(..count)?;
+  let host = ("host".as_bytes(), head.authority.as_bytes());
+  for (header, (name, value)) in used
+    .iter_mut()
+    .zip(std::iter::once(host).chain(head.fields.iter()))
+  {
+    *header = Header {
+      name: std::str::from_utf8(name).ok()?,
+      value,
+    };
+  }
+  look(head.method.clone(), &head.path, used, 0, true)
+}
+
+/// Finds out what the headers mean. `None`: something else than usual.
+fn look<'h, 'b>(
+  method: Method,
+  target: &'b str,
+  headers: &'h [Header<'b>],
+  size: usize,
+  is_http2: bool,
+) -> Option<Request<'h, 'b>> {
   let (path, query) = match target.split_once('?') {
     Some((path, query)) => (path, Some(query)),
     None => (target, None),
@@ -108,7 +144,7 @@ pub fn read_request<'h, 'b>(
         .all(|byte| is_plain(byte) || b"?[]|".contains(&byte))
     });
   if !is_good || method == Method::CONNECT {
-    return Read::Unusual;
+    return None;
   }
   let mut request = Request {
     method,
@@ -117,38 +153,41 @@ pub fn read_request<'h, 'b>(
     query,
     host: "",
     length: 0,
+    has_length: false,
     is_last: false,
-    headers: parsed.headers,
+    headers,
     left: Left::default(),
     has_claims: false,
     size,
   };
-  let (mut has_length, mut has_cookie) = (false, false);
+  let mut has_cookie = false;
   for (number, header) in request.headers.iter().enumerate() {
     let (name, value) = (header.name, header.value);
     // Many backends can't tell `X_User` from `X-User`.
     if name.contains('_') {
-      return Read::Unusual;
+      return None;
     }
     match name.len() {
-      2 if is(name, "te") => return Read::Unusual,
+      // Browsers say it with every request of HTTP/2, and it only counts up to here.
+      2 if is(name, "te") && is_http2 => request.left.leave(number),
+      2 if is(name, "te") => return None,
       4 if is(name, "host") => match std::str::from_utf8(value) {
         Ok(host) if request.host.is_empty() && !host.is_empty() => request.host = host,
-        _ => return Read::Unusual,
+        _ => return None,
       },
-      6 if is(name, "expect") => return Read::Unusual,
+      6 if is(name, "expect") => return None,
       6 if is(name, "cookie") => {
         if std::mem::replace(&mut has_cookie, true) {
-          return Read::Unusual;
+          return None;
         }
       }
-      7 if is(name, "upgrade") || is(name, "trailer") => return Read::Unusual,
+      7 if is(name, "upgrade") || is(name, "trailer") => return None,
       9 if is(name, "forwarded") => request.left.leave(number),
       10 if is(name, "connection") => {
         if value.eq_ignore_ascii_case(b"close") {
           request.is_last = true;
         } else if !value.eq_ignore_ascii_case(b"keep-alive") {
-          return Read::Unusual;
+          return None;
         }
         request.left.leave(number);
       }
@@ -157,12 +196,14 @@ pub fn read_request<'h, 'b>(
       12 if is(name, "content-type") => {
         let start = value.get(..16);
         if start.is_some_and(|start| start.eq_ignore_ascii_case(b"application/grpc")) {
-          return Read::Unusual;
+          return None;
         }
       }
       14 if is(name, "content-length") => match read_length(value) {
-        Some(length) if !std::mem::replace(&mut has_length, true) => request.length = length,
-        _ => return Read::Unusual,
+        Some(length) if !std::mem::replace(&mut request.has_length, true) => {
+          request.length = length
+        }
+        _ => return None,
       },
       15 if is(name, "x-forwarded-for") => request.has_claims = true,
       16 if is(name, "x-forwarded-host") => request.has_claims = true,
@@ -170,16 +211,16 @@ pub fn read_request<'h, 'b>(
         request.has_claims = true;
       }
       16 if is(name, "proxy-connection") => request.left.leave(number),
-      17 if is(name, "transfer-encoding") => return Read::Unusual,
+      17 if is(name, "transfer-encoding") => return None,
       18 if is(name, "proxy-authenticate") => request.left.leave(number),
       19 if is(name, "proxy-authorization") => request.left.leave(number),
       _ => {}
     }
   }
   if request.host.is_empty() {
-    return Read::Unusual;
+    return None;
   }
-  Read::Whole(request)
+  Some(request)
 }
 
 /// How the body of an answer ends.

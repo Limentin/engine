@@ -3,19 +3,14 @@
 use std::time::Duration;
 
 use limentin_upstream::Wires;
-use tokio::io::{AsyncRead, AsyncWrite};
+use limentin_workers::Buffer;
 
 use crate::Client;
 use crate::ask::{Event, Got};
-use crate::buffer::Buffer;
 use crate::chunks::Chunks;
 use crate::facts::Known;
 use crate::head::Ends;
-use crate::io::send;
-
-/// Pieces up to this size are copied behind what comes before them, which is cheaper than to hand
-/// them to the system one by one.
-const SMALL: usize = 4 * 1024;
+use crate::way::Way;
 
 pub struct Limits {
   /// How long the server may stay silent.
@@ -67,10 +62,7 @@ impl Rest {
   }
 }
 
-impl<S> Client<'_, S>
-where
-  S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<W: Way> Client<'_, W> {
   /// Sends the head in `out` and the body after it. `false`: something broke off, and nobody can
   /// use the connection any more.
   pub async fn pass_on(
@@ -102,7 +94,7 @@ where
     loop {
       let Ok(piece) = rest.take(&mut buffer) else {
         // What was good before still reaches the client.
-        let _ = self.send(&limits.client, [out.bytes(), &[], &[]]).await;
+        let _ = self.send(limits.client, &mut out, &[], false).await;
         return false;
       };
       let is_last = piece.is_last || is_over;
@@ -115,30 +107,11 @@ where
         drop(taken);
       }
       let data = buffer.bytes().get(..piece.length).unwrap_or_default();
-      let mut end: &[u8] = b"";
-      if is_chunked {
-        if !data.is_empty() {
-          out.add(format!("{:x}\r\n", data.len()).as_bytes());
-        }
-        end = match (data.is_empty(), is_last) {
-          (false, false) => b"\r\n",
-          (false, true) => b"\r\n0\r\n\r\n",
-          (true, true) => b"0\r\n\r\n",
-          (true, false) => b"",
-        };
-      }
-      let sent = if data.len() <= SMALL {
-        out.add(data);
-        out.add(end);
-        self.send(&limits.client, [out.bytes(), &[], &[]]).await
-      } else {
-        self.send(&limits.client, [out.bytes(), data, end]).await
-      };
+      let sent = self.send(limits.client, &mut out, data, is_last).await;
       if sent.is_err() {
         return false;
       }
       known.bytes = known.bytes.map(|bytes| bytes + piece.length as u64);
-      out.used(usize::MAX);
       buffer.used(usize::MAX);
       if is_last {
         known.finished = true;
@@ -156,7 +129,14 @@ where
     }
   }
 
-  pub async fn send(&mut self, limit: &Duration, pieces: [&[u8]; 3]) -> std::io::Result<()> {
-    send(self.stream, self.clock, *limit, pieces).await
+  pub async fn send(
+    &mut self,
+    limit: Duration,
+    out: &mut Buffer,
+    data: &[u8],
+    is_last: bool,
+  ) -> std::io::Result<()> {
+    let send = self.way.send(self.clock, limit, out, data, is_last);
+    send.await
   }
 }

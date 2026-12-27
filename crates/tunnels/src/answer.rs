@@ -190,7 +190,7 @@ impl Client {
   where
     F: Future<Output = ()> + Send + 'static,
   {
-    let mut response = if self.version == Version::HTTP_3 {
+    let mut response = if matches!(self.version, Version::HTTP_2 | Version::HTTP_3) {
       let (stream, answer) = tunnel(body);
       tokio::spawn(carry(Box::new(stream)));
       Response::new(answer)

@@ -324,7 +324,8 @@ mod tests {
   #[tokio::test]
   async fn a_tunnel_goes_through_http2() {
     let port = echo().await.port();
-    let (_gateway, proxy) = proxy("", port).await;
+    let listener = "[[listeners]]\naddress = \"127.0.0.1:0\"\nhttp2 = true\n";
+    let (_gateway, proxy) = gateway(&(listener.to_owned() + &config("", port))).await;
     let stream = TcpStream::connect(proxy).await.expect("a connection");
     let (mut client, connection) = h2::client::handshake(stream).await.expect("HTTP/2");
     tokio::spawn(connection);

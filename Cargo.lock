@@ -2204,6 +2204,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "limentin-http2"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "h2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "httpdate",
+ "limentin-base",
+ "limentin-workers",
+ "tokio",
+]
+
+[[package]]
 name = "limentin-lane"
 version = "0.1.0"
 dependencies = [
@@ -2216,11 +2232,13 @@ dependencies = [
  "limentin-config",
  "limentin-expression",
  "limentin-http",
+ "limentin-http2",
  "limentin-limits",
  "limentin-observe",
  "limentin-request",
  "limentin-rules",
  "limentin-upstream",
+ "limentin-workers",
  "tokio",
 ]
 
@@ -2338,6 +2356,7 @@ dependencies = [
  "limentin-fastcgi",
  "limentin-files",
  "limentin-http",
+ "limentin-http2",
  "limentin-lane",
  "limentin-limits",
  "limentin-models",

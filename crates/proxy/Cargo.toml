@@ -30,6 +30,7 @@ limentin-dns.workspace = true
 limentin-models.workspace = true
 limentin-mqtt.workspace = true
 limentin-expression.workspace = true
+limentin-http2.workspace = true
 limentin-lane.workspace = true
 limentin-limits.workspace = true
 limentin-observe.workspace = true

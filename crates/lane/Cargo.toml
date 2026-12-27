@@ -15,11 +15,13 @@ limentin-client.workspace = true
 limentin-config.workspace = true
 limentin-expression.workspace = true
 limentin-http.workspace = true
+limentin-http2.workspace = true
 limentin-limits.workspace = true
 limentin-observe.workspace = true
 limentin-request.workspace = true
 limentin-rules.workspace = true
 limentin-upstream.workspace = true
+limentin-workers.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

@@ -1,12 +1,17 @@
 //! What the lane for ordinary requests gets from the gateway.
 
 use std::borrow::Cow;
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use http_body_util::BodyExt;
 use limentin_base::Name;
 use limentin_config::{Config, Field};
-use limentin_lane::{Again, Between, House, Known, Limits, Outcome, Plan, Rooms, serve};
+use limentin_http2::{Head, Stream, WantsWebSocket};
+use limentin_lane::{
+  Again, Between, House, Known, Limits, Outcome, Plan, Rooms, serve, serve_http2,
+};
 use limentin_limits::{Limiters, caps};
 use limentin_observe::{Logs, Requests};
 use limentin_upstream::{Pool, Wires};
@@ -15,6 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::facts::look_up;
 use crate::forward::Ends;
 use crate::gateway::Gateway;
+use crate::listen::respond;
+use crate::reply::{Failure, Silence};
 use crate::snapshot::Snapshot;
 
 impl House for Gateway {
@@ -69,13 +76,9 @@ impl Rooms for Snapshot {
   }
 }
 
-/// Answers the requests of a connection until one isn't ordinary. That one comes back.
-pub async fn go<S>(stream: S, limits: Limits, gateway: &Gateway, ends: &Ends) -> Option<Again<S>>
-where
-  S: AsyncRead + AsyncWrite + Unpin,
-{
+fn between(ends: &Ends) -> Between<'_> {
   let client = ends.client.ip().to_canonical();
-  let between = Between {
+  Between {
     listen: ends.listen,
     local: ends.local,
     client: SocketAddr::new(client, ends.client.port()),
@@ -83,9 +86,65 @@ where
     private_link: ends.private_link.as_deref(),
     tls: ends.tls.as_ref(),
     alt_svc: ends.alt_svc.as_ref(),
-  };
-  match serve(stream, gateway, &between, limits, ends.have_to_leave()).await {
+  }
+}
+
+/// Answers the requests of a connection until one isn't ordinary. That one comes back.
+pub async fn go<S>(stream: S, limits: Limits, gateway: &Gateway, ends: &Ends) -> Option<Again<S>>
+where
+  S: AsyncRead + AsyncWrite + Send + Unpin,
+{
+  let leave = ends.have_to_leave();
+  match serve(stream, gateway, &between(ends), limits, leave).await {
     Outcome::Over => None,
     Outcome::Unusual(again) => Some(again),
   }
+}
+
+/// Answers all requests of an HTTP/2 connection. Those that aren't ordinary leave the lane one by
+/// one.
+pub async fn go_http2<S>(
+  stream: S,
+  limits: &limentin_config::Limits,
+  gateway: Arc<Gateway>,
+  ends: Ends,
+) where
+  S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+  let ends = Arc::new(ends);
+  let limits = limentin_http2::Limits {
+    head: limits.header_timeout,
+    idle: limits.idle_timeout,
+  };
+  let other = async |head: Head, stream: Stream| {
+    let (method, body) = (head.method.clone(), stream.body());
+    if head.expects_go_ahead() && stream.go_ahead().is_err() {
+      return;
+    }
+    let Ok(mut request) = head.into_request(body.boxed_unsync()) else {
+      let refused = Failure::bad_request("the request is not valid").into_reply(false);
+      let _ = stream.answer(refused.response, &method, limits.idle).await;
+      return;
+    };
+    if request
+      .extensions_mut()
+      .remove::<WantsWebSocket>()
+      .is_some()
+    {
+      let websocket = hyper::ext::Protocol::from_static("websocket");
+      request.extensions_mut().insert(websocket);
+    }
+    let response = respond(&gateway, Arc::clone(&ends), request, Arc::new(()));
+    let response = tokio::select! {
+      response = response => response,
+      () = poll_fn(|cx| stream.poll_left(cx)) => return,
+    };
+    if response.extensions().get::<Silence>().is_none() {
+      // A client that is gone is no trouble.
+      let _ = stream.answer(response, &method, limits.idle).await;
+    }
+  };
+  let leave = ends.have_to_leave();
+  let between = between(&ends);
+  serve_http2(stream, &*gateway, &between, limits, leave, other).await;
 }

@@ -4,23 +4,25 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use limentin_base::Name;
 use limentin_client::resolve;
 use limentin_config::{Config, Route, VirtualServer};
 use limentin_limits::caps;
 use limentin_request::{clean_path, merge_slashes, read_host};
 use limentin_rules::{path_for_backend, select_route, select_virtual_server};
+use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::answer::{Framing, Head, take_out};
 use crate::ask::{Failure, Question, finish};
-use crate::buffer::Buffer;
 use crate::facts::{Known, find};
-use crate::head::{Read, Request, read_request, room};
+use crate::head::{MOST_HEADERS, Read, Request, read_request, room, take_apart};
+use crate::io::Clock;
 use crate::relay::Limits;
 use crate::rules::{Next, Own, Visit, join};
-use crate::{Between, Client, House, Rooms};
+use crate::way::{Alone, Among, Way};
+use crate::{BODY_TIMEOUT, Between, Client, House, Rooms};
 
 /// The longest request, with its head and its body. We have all of it before a server hears of it,
 /// so it can go to another one if the first one fails.
@@ -77,14 +79,14 @@ fn paths_of<'a>(path: &'a str) -> Option<(Cow<'a, str>, Cow<'a, str>)> {
 
 /// Answers the request at the start of `bytes`.
 pub async fn pass<S>(
-  mut client: Client<'_, S>,
+  way: Alone<'_, S>,
+  clock: &mut Clock,
   bytes: &[u8],
   house: &dyn House,
   between: &Between<'_>,
-  is_last: bool,
 ) -> Step
 where
-  S: AsyncRead + AsyncWrite + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin,
 {
   let mut headers = room();
   let request = match read_request(bytes, &mut headers) {
@@ -93,48 +95,129 @@ where
     Read::Whole(request) => request,
   };
   let rooms = house.rooms();
-  let rooms = &*rooms;
-  let config = rooms.config();
-  if rooms.is_closed(between.listen) || request.path.starts_with(CHALLENGES) {
-    return Step::Unusual;
-  }
-  let (Some(host), Some((path, sent_path))) = (host_of(request.host), paths_of(request.path))
-  else {
+  let Some(ready) = prepare(&request, &*rooms, between) else {
     return Step::Unusual;
   };
-  if between.tls.is_some_and(|tls| !tls.is_for(&host)) {
-    return Step::Unusual;
-  }
-  let Some(server) = select_virtual_server(&config.virtual_servers, between.listen, &host) else {
-    return Step::Unusual;
-  };
-  let route = select_route(server, &path);
-  if !rooms.plan().takes(config, server, route) {
-    return Step::Unusual;
-  }
-  let Some(length) = usize::try_from(request.length)
-    .ok()
-    .filter(|length| *length <= LONGEST && request.size + length <= LONGEST)
-  else {
+  let length = usize::try_from(request.length).ok();
+  let length = length.filter(|length| *length <= LONGEST && request.size + length <= LONGEST);
+  let Some(length) = length else {
     return Step::Unusual;
   };
   let size = request.size + length;
   let Some(body) = bytes.get(request.size..size) else {
     return Step::Body(size);
   };
+  let mut client = Client { way, clock };
+  client.way.is_watched = bytes.len() == size;
+  client.way.is_last |= request.is_last;
+  let done = answer(&mut client, &request, ready, body).await;
+  match done {
+    Done::Good if client.way.is_last => Step::Close,
+    Done::Good => Step::Next(size),
+    Done::Broken => Step::Broken,
+  }
+}
 
-  client.is_watched = bytes.len() == size;
-  let is_last = is_last || request.is_last;
+/// Answers one request of HTTP/2. If it isn't an ordinary one, it comes back, and nothing has
+/// happened to it.
+pub async fn pass_one(
+  head: limentin_http2::Head,
+  stream: limentin_http2::Stream,
+  house: &dyn House,
+  between: &Between<'_>,
+) -> Option<(limentin_http2::Head, limentin_http2::Stream)> {
+  {
+    let mut headers = [httparse::EMPTY_HEADER; MOST_HEADERS];
+    let request = take_apart(&head, &mut headers);
+    let rooms = house.rooms();
+    let ready = request.as_ref();
+    let ready = ready.and_then(|request| prepare(request, &*rooms, between));
+    let mut clock = Clock::default();
+    if let (Some(request), Some(ready)) = (&request, ready)
+      && request.length <= LONGEST as u64
+    {
+      let whole = clock.within(BODY_TIMEOUT, |cx| stream.poll_whole(cx, LONGEST));
+      if let Some(Some(body)) = whole.await {
+        let way = Among {
+          stream,
+          is_over: false,
+        };
+        let mut client = Client {
+          way,
+          clock: &mut clock,
+        };
+        answer(&mut client, request, ready, &body).await;
+        return None;
+      }
+    }
+  }
+  Some((head, stream))
+}
+
+/// An ordinary request, and what we found out about it.
+struct Ready<'a> {
+  rooms: &'a dyn Rooms,
+  between: &'a Between<'a>,
+  host: Cow<'a, str>,
+  path: Cow<'a, str>,
+  sent_path: Cow<'a, str>,
+  server: &'a VirtualServer,
+  /// The one for the path as it came.
+  route: Option<&'a Route>,
+}
+
+/// `None`: the request isn't for the lane.
+fn prepare<'a>(
+  request: &'a Request<'a, 'a>,
+  rooms: &'a dyn Rooms,
+  between: &'a Between<'a>,
+) -> Option<Ready<'a>> {
+  let config = rooms.config();
+  if rooms.is_closed(between.listen) || request.path.starts_with(CHALLENGES) {
+    return None;
+  }
+  let host = host_of(request.host)?;
+  let (path, sent_path) = paths_of(request.path)?;
+  if between.tls.is_some_and(|tls| !tls.is_for(&host)) {
+    return None;
+  }
+  let server = select_virtual_server(&config.virtual_servers, between.listen, &host)?;
+  let route = select_route(server, &path);
+  rooms.plan().takes(config, server, route).then_some(Ready {
+    rooms,
+    between,
+    host,
+    path,
+    sent_path,
+    server,
+    route,
+  })
+}
+
+async fn answer<'a, W: Way>(
+  client: &mut Client<'_, W>,
+  request: &'a Request<'a, 'a>,
+  ready: Ready<'a>,
+  body: &'a [u8],
+) -> Done {
+  let Ready {
+    rooms,
+    between,
+    server,
+    route,
+    ..
+  } = ready;
   let mut visit = Visit::new(Known {
     rooms,
     between,
     started: Instant::now(),
-    request: &request,
+    version: W::VERSION,
+    request,
     headers: request.headers,
-    host,
-    path,
+    host: ready.host,
+    path: ready.path,
     query: request.query.map(Cow::Borrowed),
-    sent_path,
+    sent_path: ready.sent_path,
     virtual_server: &server.name,
     route: None,
     client: between.client.ip(),
@@ -154,23 +237,19 @@ where
     request_id: OnceLock::new(),
     random: OnceLock::new(),
   });
-  introduce(&mut visit, config, &request);
+  introduce(&mut visit, rooms.config(), request);
+  if !request.has_length && !body.is_empty() {
+    let length = Cow::Owned(body.len().to_string());
+    visit.own.push((header::CONTENT_LENGTH, length));
+  }
   let mut trip = Trip {
     rooms,
     server,
     route: None,
     body,
-    is_last,
     inside: None,
   };
-  let done = trip.go(&mut visit, &mut client, route).await;
-  drop(visit);
-  match done {
-    Done::Good if is_last => Step::Close,
-    Done::Good => Step::Next(size),
-    Done::Last => Step::Close,
-    Done::Broken => Step::Broken,
-  }
+  trip.go(&mut visit, client, route).await
 }
 
 /// Tells the server who the client is. What a stranger says about itself is thrown away.
@@ -180,9 +259,9 @@ fn introduce<'a>(visit: &mut Visit<'a>, config: &Config, request: &'a Request<'a
   let mut chain = None;
   if !config.trusted_proxies.is_empty() {
     let mut said = HeaderMap::new();
-    for header in known.headers {
-      if header.name.eq_ignore_ascii_case(FORWARDED_FOR.as_str())
-        && let Ok(value) = HeaderValue::from_bytes(header.value)
+    for sent in known.headers {
+      if sent.name.eq_ignore_ascii_case(FORWARDED_FOR.as_str())
+        && let Ok(value) = HeaderValue::from_bytes(sent.value)
       {
         said.append(FORWARDED_FOR, value);
       }
@@ -214,7 +293,7 @@ fn introduce<'a>(visit: &mut Visit<'a>, config: &Config, request: &'a Request<'a
   ];
   visit.own.reserve(4);
   for (name, value, may_stay) in ours {
-    let is_it = |header: &&httparse::Header| header.name.eq_ignore_ascii_case(name.as_str());
+    let is_it = |other: &&httparse::Header| other.name.eq_ignore_ascii_case(name.as_str());
     if may_stay && known.headers.iter().filter(is_it).count() == 1 {
       continue;
     }
@@ -237,8 +316,6 @@ fn introduce<'a>(visit: &mut Visit<'a>, config: &Config, request: &'a Request<'a
 enum Done {
   /// The client has its answer.
   Good,
-  /// The same, but nothing may follow it.
-  Last,
   Broken,
 }
 
@@ -247,7 +324,6 @@ struct Trip<'a> {
   server: &'a VirtualServer,
   route: Option<&'a Route>,
   body: &'a [u8],
-  is_last: bool,
   /// The request counts until its answer is through.
   inside: Option<caps::Inside>,
 }
@@ -264,15 +340,12 @@ fn nothing() -> Own {
 }
 
 impl<'a> Trip<'a> {
-  async fn go<S>(
+  async fn go<W: Way>(
     &mut self,
     visit: &mut Visit<'a>,
-    client: &mut Client<'_, S>,
+    client: &mut Client<'_, W>,
     route: Option<&'a Route>,
-  ) -> Done
-  where
-    S: AsyncRead + AsyncWrite + Unpin,
-  {
+  ) -> Done {
     let goal = match self.choose(visit, route) {
       Ok(goal) => goal,
       Err(own) => return self.answer(visit, client, own).await,
@@ -290,7 +363,6 @@ impl<'a> Trip<'a> {
       path: &goal.path,
       body: self.body,
       idle: goal.idle,
-      is_last: self.is_last,
       since: Instant::now(),
     };
     let mut out = Buffer::default();
@@ -376,10 +448,12 @@ impl<'a> Trip<'a> {
   }
 
   /// The gateway answers itself.
-  async fn answer<S>(&self, visit: &mut Visit<'a>, client: &mut Client<'_, S>, own: Own) -> Done
-  where
-    S: AsyncRead + AsyncWrite + Unpin,
-  {
+  async fn answer<W: Way>(
+    &self,
+    visit: &mut Visit<'a>,
+    client: &mut Client<'_, W>,
+    own: Own,
+  ) -> Done {
     let mut head = Head::own(own.status);
     head.own = own.headers;
     let lists = [
@@ -393,24 +467,33 @@ impl<'a> Trip<'a> {
     }
     let is_empty = matches!(own.status.as_u16(), 204 | 304);
     let framing = if is_empty {
-      Framing::Said
+      Framing::Nothing
     } else {
       Framing::Length(own.body.len())
     };
-    let is_last = self.is_last || own.is_last;
     let mut out = Buffer::default();
-    head.write(framing, head.has(&http::header::DATE), is_last, &mut out);
-    if !is_empty && visit.known.request.method != Method::HEAD {
-      out.add(own.body.as_bytes());
-      visit.known.bytes = Some(own.body.len() as u64);
-    } else {
-      visit.known.bytes = Some(0);
+    if own.is_last {
+      client.way.end();
     }
+    let has_date = head.has(&header::DATE);
+    if client
+      .way
+      .begin(&head, framing, has_date, &mut out)
+      .is_err()
+    {
+      return Done::Broken;
+    }
+    let body = if is_empty || visit.known.request.method == Method::HEAD {
+      &[][..]
+    } else {
+      own.body.as_bytes()
+    };
+    visit.known.bytes = Some(body.len() as u64);
     let limit = self.rooms.config().limits.idle_timeout;
-    if client.send(&limit, [out.bytes(), &[], &[]]).await.is_err() {
+    if client.send(limit, &mut out, body, true).await.is_err() {
       return Done::Broken;
     }
     visit.known.finished = true;
-    if is_last { Done::Last } else { Done::Good }
+    Done::Good
   }
 }

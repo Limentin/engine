@@ -1,4 +1,4 @@
-//! The lane for ordinary requests: HTTP/1 with a short body, for servers that speak HTTP/1 too.
+//! The lane for ordinary requests with a short body, for servers that speak HTTP/1.
 //! Most requests are like that, and here one costs less than half of what it costs elsewhere
 //! (`bench/README.md`). One task does everything for a connection, on one thread, and what goes
 //! through stays the bytes that it was.
@@ -9,7 +9,6 @@
 mod again;
 mod answer;
 mod ask;
-mod buffer;
 mod chunks;
 mod facts;
 mod head;
@@ -18,6 +17,7 @@ mod plan;
 mod relay;
 mod rules;
 mod visit;
+mod way;
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
@@ -33,15 +33,16 @@ use limentin_config::{Config, Field};
 use limentin_limits::{Limiters, caps};
 use limentin_observe::{Logs, Requests};
 use limentin_upstream::{Pool, Wires};
+use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub use again::Again;
 pub use facts::Known;
 pub use plan::Plan;
 
-use buffer::Buffer;
 use io::{Clock, after, poll_read};
 use visit::Step;
+use way::Alone;
 
 /// How long a client that sends its body slowly may stay. Then somebody else goes on, who passes on
 /// what is there.
@@ -106,14 +107,10 @@ pub enum Outcome<S> {
   Unusual(Again<S>),
 }
 
-/// The connection of a client while one of its requests is on the way.
-struct Client<'a, S> {
-  stream: &'a mut S,
+/// The client while one of its requests is on the way.
+struct Client<'a, W> {
+  way: W,
   clock: &'a mut Clock,
-  /// What it sent before it had its answer.
-  early: &'a mut Vec<u8>,
-  /// Whether we look if it is still there.
-  is_watched: bool,
 }
 
 enum Heard {
@@ -131,7 +128,7 @@ pub async fn serve<S>(
   leave: impl Future<Output = ()>,
 ) -> Outcome<S>
 where
-  S: AsyncRead + AsyncWrite + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin,
 {
   let mut leave = pin!(leave);
   let (mut buffer, mut clock, mut early) = (Buffer::default(), Clock::default(), Vec::new());
@@ -143,14 +140,15 @@ where
     loop {
       if buffer.bytes().len() >= wanted {
         let is_last = is_ending || house.is_leaving();
-        let client = Client {
+        let way = Alone {
           stream: &mut stream,
-          clock: &mut clock,
           early: &mut early,
           is_watched: true,
+          is_last,
+          is_chunked: false,
         };
         // A connection that only waits is much smaller without it.
-        let step = Box::pin(visit::pass(client, buffer.bytes(), house, between, is_last)).await;
+        let step = Box::pin(visit::pass(way, &mut clock, buffer.bytes(), house, between)).await;
         match step {
           Step::Head => {
             if buffer.bytes().len() >= head::LARGEST_HEAD {
@@ -209,4 +207,26 @@ where
 
 fn unusual<S>(stream: S, buffer: Buffer) -> Outcome<S> {
   Outcome::Unusual(Again::new(buffer.bytes().to_vec(), stream))
+}
+
+/// The same for a connection of HTTP/2. `other` answers what isn't ordinary.
+pub async fn serve_http2<S, H, F>(
+  stream: S,
+  house: &dyn House,
+  between: &Between<'_>,
+  limits: limentin_http2::Limits,
+  leave: impl Future<Output = ()>,
+  other: H,
+) where
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+  H: Fn(limentin_http2::Head, limentin_http2::Stream) -> F + Sync,
+  F: Future<Output = ()> + Send,
+{
+  let other = &other;
+  let answer = async move |head, stream| {
+    if let Some((head, stream)) = visit::pass_one(head, stream, house, between).await {
+      Box::pin(other(head, stream)).await;
+    }
+  };
+  limentin_http2::serve(stream, limits, leave, |head, stream| answer(head, stream)).await;
 }

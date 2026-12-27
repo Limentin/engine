@@ -6,10 +6,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use limentin_workers::Buffer;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep, sleep_until};
-
-use crate::buffer::Buffer;
 
 /// Longer than anybody waits.
 const FOR_EVER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
@@ -136,6 +135,7 @@ where
 
 #[cfg(test)]
 mod tests {
+
   use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
   use super::*;

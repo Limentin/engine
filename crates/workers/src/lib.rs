@@ -5,6 +5,8 @@
 //! processor. The threads of tokio's usual runtime take work from each other instead, which costs
 //! more than it brings for work as short as passing on a request (`bench/README.md`).
 
+mod buffer;
+
 use std::cell::Cell;
 use std::future::pending;
 use std::sync::OnceLock;
@@ -13,6 +15,8 @@ use std::thread;
 
 use tokio::runtime::{Builder, Handle};
 use tokio::task::JoinHandle;
+
+pub use buffer::Buffer;
 
 /// One of the threads.
 pub struct Worker {

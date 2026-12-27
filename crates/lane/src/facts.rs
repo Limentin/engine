@@ -24,6 +24,8 @@ pub struct Known<'a> {
   pub rooms: &'a dyn Rooms,
   pub between: &'a Between<'a>,
   pub started: Instant,
+  /// Of the protocol.
+  pub version: &'static str,
   pub request: &'a Request<'a, 'a>,
   /// As they came.
   pub headers: &'a [Header<'a>],
@@ -165,7 +167,7 @@ impl Facts for Known<'_> {
       Field::SentTarget => Cow::Borrowed(self.request.target),
       Field::Scheme => Cow::Borrowed(self.scheme),
       Field::Protocol => Cow::Borrowed("http"),
-      Field::Version => Cow::Borrowed("1.1"),
+      Field::Version => Cow::Borrowed(self.version),
       Field::Client => self.client_text(),
       Field::Port => Cow::Owned(self.between.local.port().to_string()),
       Field::RequestId => Cow::Borrowed(self.request_id()),

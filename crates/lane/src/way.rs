@@ -1,0 +1,194 @@
+//! The way back to a client. Rules, servers and logs are the same for every protocol, and only this is
+//! different.
+
+use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use http::header;
+use limentin_http2::Stream;
+use limentin_workers::Buffer;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+use crate::answer::{Framing, Head, with_date};
+use crate::io::{Clock, send};
+
+/// What a client may send while it waits for an answer, before we stop to look.
+const EARLY: usize = 256;
+/// Pieces up to this size are copied behind what comes before them, which is cheaper than to hand
+/// them to the system one by one.
+const SMALL: usize = 4 * 1024;
+
+pub trait Way {
+  /// The version of the protocol, as the logs have it.
+  const VERSION: &'static str;
+
+  /// Says how the answer begins. What it leaves in `out` belongs in front of the body.
+  fn begin(
+    &mut self,
+    head: &Head<'_>,
+    framing: Framing,
+    has_date: bool,
+    out: &mut Buffer,
+  ) -> io::Result<()>;
+
+  /// Sends what is in `out` and a piece of the body. A client that takes nothing for `limit` is
+  /// given up.
+  fn send(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    data: &[u8],
+    is_last: bool,
+  ) -> impl Future<Output = io::Result<()>> + Send;
+
+  /// Ready when nobody waits for the answer any more.
+  fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()>;
+
+  /// The client shall go after this answer, because it asks for too much.
+  fn end(&mut self) {}
+}
+
+/// HTTP/1: a connection has one request at a time.
+pub struct Alone<'a, S> {
+  pub stream: &'a mut S,
+  /// What the client sent before it had its answer.
+  pub early: &'a mut Vec<u8>,
+  /// Whether we look if it is still there.
+  pub is_watched: bool,
+  /// Whether it gets no other answer on its connection.
+  pub is_last: bool,
+  pub is_chunked: bool,
+}
+
+impl<S> Way for Alone<'_, S>
+where
+  S: AsyncRead + AsyncWrite + Send + Unpin,
+{
+  const VERSION: &'static str = "1.1";
+
+  fn begin(
+    &mut self,
+    head: &Head<'_>,
+    framing: Framing,
+    has_date: bool,
+    out: &mut Buffer,
+  ) -> io::Result<()> {
+    self.is_chunked = framing == Framing::Unknown;
+    head.write(framing, has_date, self.is_last, out);
+    Ok(())
+  }
+
+  async fn send(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    out: &mut Buffer,
+    data: &[u8],
+    is_last: bool,
+  ) -> io::Result<()> {
+    let mut end: &[u8] = b"";
+    if self.is_chunked {
+      if !data.is_empty() {
+        out.add(format!("{:x}\r\n", data.len()).as_bytes());
+      }
+      end = match (data.is_empty(), is_last) {
+        (false, false) => b"\r\n",
+        (false, true) => b"\r\n0\r\n\r\n",
+        (true, true) => b"0\r\n\r\n",
+        (true, false) => b"",
+      };
+    }
+    if data.len() <= SMALL {
+      out.add(data);
+      out.add(end);
+      send(self.stream, clock, limit, [out.bytes(), &[], &[]]).await?;
+    } else {
+      send(self.stream, clock, limit, [out.bytes(), data, end]).await?;
+    }
+    out.used(usize::MAX);
+    Ok(())
+  }
+
+  fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    if self.is_watched {
+      let mut bytes = [0; EARLY];
+      let mut bytes = ReadBuf::new(&mut bytes);
+      if let Poll::Ready(result) = Pin::new(&mut *self.stream).poll_read(cx, &mut bytes) {
+        if result.is_err() || bytes.filled().is_empty() {
+          return Poll::Ready(());
+        }
+        // Its next request. It has to wait.
+        self.early.extend_from_slice(bytes.filled());
+        self.is_watched = false;
+      }
+    }
+    Poll::Pending
+  }
+
+  fn end(&mut self) {
+    self.is_last = true;
+  }
+}
+
+/// HTTP/2: a connection has many requests at the same time.
+pub struct Among {
+  pub stream: Stream,
+  /// The client knows that nothing more comes.
+  pub is_over: bool,
+}
+
+impl Way for Among {
+  const VERSION: &'static str = "2";
+
+  fn begin(
+    &mut self,
+    head: &Head<'_>,
+    framing: Framing,
+    has_date: bool,
+    _: &mut Buffer,
+  ) -> io::Result<()> {
+    self.is_over = framing == Framing::Nothing;
+    let length = match framing {
+      Framing::Length(length) => Some(length.to_string()),
+      _ => None,
+    };
+    let length = length.as_ref();
+    let length = length.map(|text| (header::CONTENT_LENGTH.as_str(), text.as_bytes()));
+    with_date(|date| {
+      let date = (!has_date).then_some((header::DATE.as_str(), date.as_bytes()));
+      let fields = head.fields().chain(length).chain(date);
+      self.stream.head(head.status.as_u16(), fields, self.is_over)
+    })
+  }
+
+  async fn send(
+    &mut self,
+    clock: &mut Clock,
+    limit: Duration,
+    _: &mut Buffer,
+    data: &[u8],
+    is_last: bool,
+  ) -> io::Result<()> {
+    if self.is_over || data.is_empty() && !is_last {
+      return Ok(());
+    }
+    let mut left = data;
+    loop {
+      let stream = &self.stream;
+      let sent = clock.within(limit, |cx| stream.poll_data(cx, left, is_last));
+      let sent = sent.await.ok_or(io::ErrorKind::TimedOut)??;
+      left = left.get(sent..).unwrap_or_default();
+      if left.is_empty() {
+        self.is_over = is_last;
+        return Ok(());
+      }
+    }
+  }
+
+  fn poll_left(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    self.stream.poll_left(cx)
+  }
+}

@@ -2,19 +2,18 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use hyper_util::server::conn::auto::Builder;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::{QuietLog, log};
 use limentin_client::{end_tls, is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
-use limentin_http::{Body, hold};
+use limentin_http::Body;
 use limentin_workers::Worker;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -30,19 +29,6 @@ use crate::{devices, lane, streams, tunnels};
 
 /// The largest head of a request, in bytes.
 const LARGEST_HEAD: usize = 64 * 1024;
-const LARGEST_HEAD_HTTP2: u32 = 64 * 1024;
-/// For each HTTP/2 connection.
-const MOST_STREAMS: u32 = 128;
-const MOST_CANCELLED: usize = 20;
-const MOST_ERRORS: usize = 100;
-/// What a client may send before the backend has taken it, in bytes.
-const STREAM_WINDOW: u32 = 256 * 1024;
-const CONNECTION_WINDOW: u32 = 1024 * 1024;
-/// What we keep of an answer that the client doesn't take yet, for each request.
-const SEND_BUFFER: usize = 128 * 1024;
-/// Finds clients that are gone without a goodbye.
-const PING_EVERY: Duration = Duration::from_secs(20);
-const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long an HTTP/1 client without a request may still send its next one when a listener stops.
 /// The answer tells it to leave. Without this, the request could meet a closing connection.
 const LAST_REQUEST: Duration = Duration::from_secs(2);
@@ -409,90 +395,57 @@ where
   Box::pin(stream)
 }
 
-/// The requests of one connection, to notice when it has nothing to do.
-#[derive(Default)]
-struct Work {
-  active: AtomicUsize,
-  since_last_look: AtomicBool,
-  is_ending: AtomicBool,
-}
-
-/// One request. Dropping it ends it.
-struct Busy(Arc<Work>);
-
-impl Busy {
-  fn new(work: &Arc<Work>) -> Self {
-    work.active.fetch_add(1, Ordering::AcqRel);
-    work.since_last_look.store(true, Ordering::Release);
-    Self(Arc::clone(work))
-  }
-}
-
-impl Drop for Busy {
-  fn drop(&mut self) {
-    self.0.since_last_look.store(true, Ordering::Release);
-    self.0.active.fetch_sub(1, Ordering::AcqRel);
-  }
-}
-
-impl Work {
-  fn is_idle(&self) -> bool {
-    !self.since_last_look.swap(false, Ordering::AcqRel) && self.active.load(Ordering::Acquire) == 0
-  }
-}
-
 async fn speak_http<S>(stream: S, http2: bool, limits: &Limits, gateway: Arc<Gateway>, ends: Ends)
 where
   S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+  if http2 {
+    return lane::go_http2(stream, limits, gateway, ends).await;
+  }
   let have_to_leave = ends.have_to_leave();
-  let (ends, work) = (Arc::new(ends), Arc::new(Work::default()));
+  let (ends, is_ending) = (Arc::new(ends), Arc::new(AtomicBool::new(false)));
   let service = {
-    let work = Arc::clone(&work);
+    let is_ending = Arc::clone(&is_ending);
     service_fn(move |request: Request<Incoming>| {
       let (gateway, ends) = (Arc::clone(&gateway), Arc::clone(&ends));
-      let busy = Arc::new(Busy::new(&work));
+      let is_ending = Arc::clone(&is_ending);
       async move {
         let request = request.map(|body| body.map_err(Into::into).boxed_unsync());
         // hyper moves this future around, and in a box that is cheap.
-        let response = respond(&gateway, ends, request, Arc::clone(&busy) as Arc<_>);
+        let response = respond(&gateway, ends, request, Arc::new(()));
         let mut response = Box::pin(response).await;
-        let is_last = busy.0.is_ending.load(Ordering::Acquire) || gateway.is_leaving();
+        let is_last = is_ending.load(Ordering::Acquire) || gateway.is_leaving();
         if is_last && response.status() != StatusCode::SWITCHING_PROTOCOLS {
           let headers = response.headers_mut();
           headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
         }
-        // An error ends the connection, or the stream of HTTP/2.
+        // An error ends the connection.
         match response.extensions().get::<Silence>() {
           Some(silence) => Err(*silence),
-          None => Ok(response.map(|body| hold(body, busy))),
+          None => Ok(response),
         }
       }
     })
   };
-  let builder = http_builder(http2, limits);
-  let mut connection = pin!(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
-  let mut have_to_leave = pin!(async {
+  let connection = hyper::server::conn::http1::Builder::new()
+    .timer(TokioTimer::new())
+    .header_read_timeout(limits.header_timeout)
+    .max_buf_size(LARGEST_HEAD)
+    .serve_connection(TokioIo::new(stream), service)
+    .with_upgrades();
+  let mut connection = pin!(connection);
+  let have_to_leave = async {
     have_to_leave.await;
-    // HTTP/2 has words for this.
-    if !http2 {
-      work.is_ending.store(true, Ordering::Release);
-      sleep(LAST_REQUEST.min(limits.shutdown_timeout / 3)).await;
-    }
-  });
-  let mut leaving = false;
-  loop {
-    tokio::select! {
-      // Errors here are clients that leave or send nonsense, which isn't worth a line each.
-      _ = connection.as_mut() => return,
-      () = have_to_leave.as_mut(), if !leaving => leaving = true,
-      // HTTP/1 has its own limit for the next request.
-      () = sleep(limits.idle_timeout), if http2 && !leaving => leaving = work.is_idle(),
-    }
-    if leaving {
-      connection.as_mut().graceful_shutdown();
-    }
+    is_ending.store(true, Ordering::Release);
+    sleep(LAST_REQUEST.min(limits.shutdown_timeout / 3)).await;
+  };
+  // Errors here are clients that leave or send nonsense, which isn't worth a line each.
+  tokio::select! {
+    _ = connection.as_mut() => return,
+    () = have_to_leave => {}
   }
+  connection.as_mut().graceful_shutdown();
+  let _ = connection.await;
 }
 
 /// Answers one request, whatever protocol it came with.
@@ -516,32 +469,4 @@ pub async fn respond(
     headers.entry(header::ALT_SVC).or_insert(alt_svc);
   }
   response
-}
-
-fn http_builder(http2: bool, limits: &Limits) -> Builder<TokioExecutor> {
-  let mut builder = Builder::new(TokioExecutor::new());
-  builder
-    .http1()
-    .timer(TokioTimer::new())
-    .header_read_timeout(limits.header_timeout)
-    .max_buf_size(LARGEST_HEAD);
-  builder
-    .http2()
-    .timer(TokioTimer::new())
-    .max_header_list_size(LARGEST_HEAD_HTTP2)
-    .max_concurrent_streams(MOST_STREAMS)
-    // Clients that open requests only to cancel them again.
-    .max_pending_accept_reset_streams(MOST_CANCELLED)
-    .max_local_error_reset_streams(MOST_ERRORS)
-    .initial_stream_window_size(STREAM_WINDOW)
-    .initial_connection_window_size(CONNECTION_WINDOW)
-    .max_send_buf_size(SEND_BUFFER)
-    .keep_alive_interval(PING_EVERY)
-    .keep_alive_timeout(PING_TIMEOUT)
-    .enable_connect_protocol();
-  if http2 {
-    builder.http2_only()
-  } else {
-    builder.http1_only()
-  }
 }

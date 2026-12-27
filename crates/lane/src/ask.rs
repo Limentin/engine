@@ -1,7 +1,6 @@
 //! A request on its way to the servers of a pool, until one of them answers.
 
 use std::io;
-use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -9,22 +8,20 @@ use http::{HeaderMap, StatusCode, header};
 use limentin_base::Place;
 use limentin_config::{Retry, Route, VirtualServer};
 use limentin_upstream::{Ask, Pool, SendError, Stream, Taken, Wires};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use limentin_workers::Buffer;
 use tokio::time::sleep;
 
 use crate::answer::{Framing, Head, write_header, write_headers};
-use crate::buffer::Buffer;
 use crate::head::{Ends, LARGEST_HEAD, read_answer, room};
 use crate::io::{poll_read, send};
 use crate::rules::{Own, Visit, unavailable};
+use crate::way::Way;
 use crate::{Client, Rooms};
 
 /// Open connections to try for one request, before a new one is opened.
 const MOST_REUSED: usize = 3;
 /// The longest pause between two tries.
 const LONGEST_PAUSE: Duration = Duration::from_secs(10);
-/// What a client may send while it waits for an answer, before we stop to look.
-const EARLY: usize = 256;
 /// Answers that only say that another one follows.
 const MOST_PRELIMINARY: usize = 16;
 
@@ -68,8 +65,6 @@ pub struct Question<'a, 'q> {
   pub body: &'a [u8],
   /// How long a server may stay silent.
   pub idle: Duration,
-  /// Whether the client gets no other answer on its connection.
-  pub is_last: bool,
   /// When it went on its way.
   pub since: Instant,
 }
@@ -86,15 +81,12 @@ fn pause(first: Duration, tries: u32) -> Duration {
 
 impl<'a> Question<'a, '_> {
   /// Asks one server after the other. Once one has answered, `out` has the head for the client.
-  pub async fn ask<S>(
+  pub async fn ask<W: Way>(
     &self,
     visit: &mut Visit<'a>,
-    client: &mut Client<'_, S>,
+    client: &mut Client<'_, W>,
     out: &mut Buffer,
-  ) -> Result<Got, Failure>
-  where
-    S: AsyncRead + AsyncWrite + Unpin,
-  {
+  ) -> Result<Got, Failure> {
     let mut request = Buffer::default();
     self.write_request(visit, &mut request);
     let retry: &Retry = self.pool.retry();
@@ -185,17 +177,14 @@ impl<'a> Question<'a, '_> {
     to.add(self.body);
   }
 
-  async fn try_once<S>(
+  async fn try_once<W: Way>(
     &self,
     visit: &mut Visit<'a>,
-    client: &mut Client<'_, S>,
+    client: &mut Client<'_, W>,
     request: &Buffer,
     taken: &Taken,
     out: &mut Buffer,
-  ) -> Result<(Stream, Buffer, Ends, bool), Trouble>
-  where
-    S: AsyncRead + AsyncWrite + Unpin,
-  {
+  ) -> Result<(Stream, Buffer, Ends, bool), Trouble> {
     let is_idempotent = visit.known.request.method.is_idempotent();
     let mut reused = 0;
     loop {
@@ -223,21 +212,18 @@ impl<'a> Question<'a, '_> {
   }
 
   /// Waits for the head of the answer and writes the one for the client.
-  async fn read_head<S>(
+  async fn read_head<W: Way>(
     &self,
     visit: &mut Visit<'a>,
-    client: &mut Client<'_, S>,
+    client: &mut Client<'_, W>,
     stream: &mut Stream,
     taken: &Taken,
     out: &mut Buffer,
-  ) -> Result<(Buffer, Ends, bool), Trouble>
-  where
-    S: AsyncRead + AsyncWrite + Unpin,
-  {
+  ) -> Result<(Buffer, Ends, bool), Trouble> {
     let mut buffer = Buffer::large();
     let mut preliminary = 0;
     loop {
-      match self.look(visit, taken, &mut buffer, out)? {
+      match self.look(visit, client, taken, &mut buffer, out)? {
         Look::More => {}
         Look::Preliminary => {
           preliminary += 1;
@@ -270,9 +256,10 @@ impl<'a> Question<'a, '_> {
     }
   }
 
-  fn look(
+  fn look<W: Way>(
     &self,
     visit: &mut Visit<'a>,
+    client: &mut Client<'_, W>,
     taken: &Taken,
     buffer: &mut Buffer,
     out: &mut Buffer,
@@ -306,10 +293,12 @@ impl<'a> Question<'a, '_> {
     };
     self.finish(visit, taken, &mut head);
     let framing = match answer.ends {
-      Ends::Chunked | Ends::WithTheConnection => Framing::Chunked,
-      Ends::AtOnce | Ends::After(_) => Framing::Said,
+      Ends::Chunked | Ends::WithTheConnection => Framing::Unknown,
+      Ends::AtOnce | Ends::After(0) => Framing::Nothing,
+      Ends::After(_) => Framing::Said,
     };
-    head.write(framing, answer.has_date, self.is_last, out);
+    let begun = client.way.begin(&head, framing, answer.has_date, out);
+    begun.map_err(|_| Trouble::ClientLeft)?;
     let ends = answer.ends;
     let is_reusable = !answer.is_last && ends != Ends::WithTheConnection;
     buffer.used(size);
@@ -368,10 +357,7 @@ pub enum Event {
   ClientLeft,
 }
 
-impl<S> Client<'_, S>
-where
-  S: AsyncRead + AsyncWrite + Unpin,
-{
+impl<W: Way> Client<'_, W> {
   /// Reads from a server, and notices when the client doesn't wait any more.
   pub async fn read_from(
     &mut self,
@@ -379,24 +365,12 @@ where
     limit: Duration,
     buffer: &mut Buffer,
   ) -> Event {
-    let (stream, early, is_watched) = (&mut *self.stream, &mut *self.early, &mut self.is_watched);
+    let way = &mut self.way;
     let read = self.clock.within(limit, |cx| {
       if let Poll::Ready(result) = poll_read(server, cx, buffer) {
         return Poll::Ready(Event::Came(result));
       }
-      if *is_watched {
-        let mut bytes = [0; EARLY];
-        let mut bytes = ReadBuf::new(&mut bytes);
-        if let Poll::Ready(result) = Pin::new(&mut *stream).poll_read(cx, &mut bytes) {
-          if result.is_err() || bytes.filled().is_empty() {
-            return Poll::Ready(Event::ClientLeft);
-          }
-          // Its next request. It has to wait.
-          early.extend_from_slice(bytes.filled());
-          *is_watched = false;
-        }
-      }
-      Poll::Pending
+      way.poll_left(cx).map(|()| Event::ClientLeft)
     });
     read.await.unwrap_or(Event::Late)
   }

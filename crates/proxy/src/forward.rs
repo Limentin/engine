@@ -78,7 +78,7 @@ pub async fn answer(
   let upgrade = hyper::upgrade::on(&mut request);
   let (mut parts, mut body) = request.into_parts();
   let websocket = asks_for_websocket(&mut parts).map(|asked| {
-    let client = if parts.version == Version::HTTP_3 {
+    let client = if matches!(parts.version, Version::HTTP_2 | Version::HTTP_3) {
       ClientOfWebSocket::Bodies(std::mem::replace(&mut body, full("")))
     } else {
       ClientOfWebSocket::Upgrade(upgrade)

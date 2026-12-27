@@ -35,6 +35,7 @@ mimalloc = { version = "3", default-features = false }
 maxminddb = "0.34"
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem", "x509-parser"] }
 futures-core = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.4"
 h2 = "0.4"
 lru = { version = "0.19", default-features = false }
@@ -100,6 +101,7 @@ limentin-fastcgi = { path = "crates/fastcgi" }
 limentin-nginx-import = { path = "crates/nginx-import" }
 limentin-files = { path = "crates/files" }
 limentin-http = { path = "crates/http" }
+limentin-http2 = { path = "crates/http2" }
 limentin-lane = { path = "crates/lane" }
 limentin-limits = { path = "crates/limits" }
 limentin-models = { path = "crates/models" }

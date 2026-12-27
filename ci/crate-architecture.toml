@@ -402,10 +402,17 @@ allowed_internal_dependencies = ["limentin-ai", "limentin-base", "limentin-confi
 allowed_external_dependencies = ["bytes", "fastrand", "http", "http-body", "http-body-util", "serde", "serde_json", "tokio"]
 
 [[packages]]
+name = "limentin-http2"
+path = "crates/http2"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-workers"]
+allowed_external_dependencies = ["bytes", "futures-util", "http", "http-body", "httpdate", "tokio"]
+
+[[packages]]
 name = "limentin-lane"
 path = "crates/lane"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-limits", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream"]
+allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-http2", "limentin-limits", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
 allowed_external_dependencies = ["fastrand", "http", "httparse", "httpdate", "tokio"]
 
 [[packages]]
@@ -496,6 +503,7 @@ allowed_internal_dependencies = [
   "limentin-fastcgi",
   "limentin-files",
   "limentin-http",
+  "limentin-http2",
   "limentin-lane",
   "limentin-limits",
   "limentin-models",
