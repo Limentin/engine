@@ -449,6 +449,8 @@ mod tests {
     let servers = [udp_server("one ").await, udp_server("two ").await];
     let (gateway, address) = udp(&stream(HERE, UDP, &servers, "")).await;
     let mut seen = Vec::new();
+    // They stay, or the system may give the port of one to the next, which is then the same client.
+    let mut clients = Vec::new();
     for _ in 0..4 {
       let client = visitor(address).await;
       let first = ask_udp(&client, b"x").await.expect("an answer");
@@ -456,6 +458,7 @@ mod tests {
         assert_eq!(ask_udp(&client, b"x").await.expect("an answer"), first);
       }
       seen.push(first);
+      clients.push(client);
     }
     seen.sort_unstable();
     seen.dedup();
