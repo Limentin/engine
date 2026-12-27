@@ -81,6 +81,13 @@ impl Template {
     &self.text
   }
 
+  /// All of it, if nothing in it depends on a request.
+  #[must_use]
+  pub fn as_fixed(&self) -> Option<&str> {
+    let is_fixed = self.fields().next().is_none() && !self.uses_found();
+    is_fixed.then(|| self.text())
+  }
+
   /// The value that this is, if there is nothing around it.
   #[must_use]
   pub fn only_field(&self) -> Option<&Field> {

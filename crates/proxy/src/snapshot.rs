@@ -15,7 +15,9 @@ use limentin_files::Folder;
 use limentin_limits::Limiters;
 use limentin_models::Models;
 use limentin_plugin_host::Plugins;
+use limentin_quic::PeerNumbers;
 use limentin_rules::Tables;
+use limentin_streams::Dns;
 use limentin_tls::Tls;
 use limentin_tunnels::ForwardProxies;
 use limentin_upstream::Pools;
@@ -49,6 +51,7 @@ pub struct Snapshot {
   pub models: Arc<Models>,
   pub access: Arc<Access>,
   pub waf: Arc<Waf>,
+  pub dns: Arc<Dns>,
   /// Long requests that filters may look at, at the same time.
   pub filtering: Arc<Semaphore>,
   /// How often something happened, for rules.
@@ -174,7 +177,7 @@ impl Snapshot {
   /// # Errors
   /// When something outside the config can't be used, such as the file of a secret.
   pub async fn new(config: Config, before: Option<&Self>) -> Result<Self, String> {
-    let (tls, files, plugins, access, waf, models, secrets) = {
+    let (tls, files, plugins, access, waf, models, dns, secrets) = {
       let config = config.clone();
       let plugins = before.map(|before| Arc::clone(&before.plugins));
       let before = before.map(|before| {
@@ -184,6 +187,7 @@ impl Snapshot {
           Arc::clone(&before.access),
           Arc::clone(&before.waf),
           Arc::clone(&before.models),
+          Arc::clone(&before.dns),
         )
       });
       // It reads files.
@@ -194,8 +198,9 @@ impl Snapshot {
         let tls = before.map(|(tls, ..)| &**tls);
         let files = before.map(|(_, files, ..)| &**files);
         let access = before.map(|(_, _, access, ..)| &**access);
-        let waf = before.map(|(.., waf, _)| &**waf);
-        let models = before.map(|(.., models)| &**models);
+        let waf = before.map(|(.., waf, _, _)| &**waf);
+        let models = before.map(|(.., models, _)| &**models);
+        let dns = before.map(|(.., dns)| &**dns);
         // Several gateways make the same keys of what they all know.
         let secrets = config.cluster.as_ref();
         let secrets = secrets.map(|cluster| Secrets::load(&cluster.secret_file));
@@ -208,6 +213,7 @@ impl Snapshot {
           Access::load(&config, access, key("sign-ins"), outside)?,
           Waf::load(&config, waf, key("riddles"))?,
           Models::new(&config, models)?,
+          Dns::load(&config, dns)?,
           secrets,
         ))
       })
@@ -302,6 +308,7 @@ impl Snapshot {
       plugins: Arc::new(plugins),
       access: Arc::new(access),
       waf: Arc::new(waf),
+      dns: Arc::new(dns),
       filtering: before.map_or_else(
         || Arc::new(Semaphore::new(processors())),
         |before| Arc::clone(&before.filtering),
@@ -335,6 +342,7 @@ impl Snapshot {
       || self.plugins.have_new_files()
       || self.access.have_new_files()
       || self.waf.have_new_files()
+      || self.dns.servers.have_new_files()
   }
 
   pub fn tables(&self) -> &Tables {
@@ -374,6 +382,16 @@ impl Snapshot {
 
   pub fn backend(&self, pool: &Name) -> Option<&Backend> {
     self.backends.get(pool)
+  }
+
+  /// The connections of pools that are asked over HTTP/3.
+  pub fn http3_pools(&self) -> Vec<(&str, PeerNumbers)> {
+    let pools = self.config.pools.iter();
+    let all = pools.filter_map(|pool| {
+      let quic = self.backend(&pool.name)?.quic.as_ref()?;
+      Some((pool.name.as_str(), quic.peers.numbers()))
+    });
+    all.collect()
   }
 
   /// Of a virtual server or a stream.

@@ -15,12 +15,13 @@ use limentin_stream::{Datagram, Room, Sessions, Socket};
 use limentin_upstream::{Pool, Taken};
 use tokio::sync::mpsc::{Receiver, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::House;
+use crate::dns::{self, Client, Here, MOST_WAITING, Step};
 use crate::talk::{Between, Passes, Talk, Verdict, may_try_again};
 use crate::tcp::address_of;
+use crate::{House, Rooms};
 
 /// Clients whose datagrams are read with one call.
 const BATCHES: usize = 32;
@@ -173,9 +174,13 @@ impl Session {
       .nearest(Protocol::Udp, self.between.listen, self.between.local);
     self.between.listen = listen;
     let streams = &rooms.config().streams;
-    let Some(stream) = select_stream(streams, Protocol::Udp, listen, None).cloned() else {
+    let Some(stream) = select_stream(streams, Protocol::Udp, listen, None) else {
       return;
     };
+    if stream.dns {
+      return self.answer_questions(house, &rooms, stream).await;
+    }
+    let stream = stream.clone();
     let mut talk = Talk::new(Some(house), &stream, self.between.clone());
     let Some(_inside) = talk.enter(&*rooms, &stream) else {
       return;
@@ -197,6 +202,63 @@ impl Session {
     drop(rooms);
     if let Some(pool) = pool {
       self.talk_with(&pool, &stream, &mut talk, &passes).await;
+    }
+  }
+
+  /// Most clients send one question and go. Some send several before the first answer.
+  async fn answer_questions(
+    mut self,
+    house: Arc<dyn House>,
+    rooms: &Arc<dyn Rooms>,
+    stream: &Stream,
+  ) {
+    let mut talk = Talk::new(Some(Arc::clone(&house)), stream, self.between.clone());
+    let Some(_inside) = talk.enter(&**rooms, stream) else {
+      return;
+    };
+    // From here on, each question speaks for itself.
+    talk.house = None;
+    let Some(here) = Here::find(rooms, &stream.name, stream.protocol) else {
+      return;
+    };
+    let client = Client {
+      between: self.between.clone(),
+      tls: None,
+      is_datagram: true,
+    };
+    let mut waiting = JoinSet::new();
+    loop {
+      let answers: Vec<Vec<u8>> = tokio::select! {
+        datagram = self.receiver.recv(), if !self.is_closed && waiting.len() < MOST_WAITING => {
+          let Some(datagram) = datagram else {
+            self.is_closed = true;
+            continue;
+          };
+          let mut answers = Vec::new();
+          for question in datagram.iter() {
+            match dns::ask(&here, &house, &client, question) {
+              Step::Done(answer) => answers.extend(answer),
+              Step::Wait(wait) => {
+                waiting.spawn(wait);
+              }
+            }
+          }
+          answers
+        }
+        Some(answer) = waiting.join_next(), if !waiting.is_empty() => {
+          answer.unwrap_or_default().into_iter().collect()
+        }
+        else => return,
+      };
+      for answer in answers {
+        self
+          .answer(&mut talk, &Datagram::single(answer.into()))
+          .await;
+      }
+      if waiting.is_empty() {
+        // What came until now still belongs to this session, and the rest to the next one.
+        self.receiver.close();
+      }
     }
   }
 

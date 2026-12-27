@@ -3,7 +3,8 @@
 use std::fmt::Write;
 
 use limentin_proxy::{
-  AiStatus, CacheStatus, ForwardProxyStatus, McpStatus, MqttStatus, Status, Sum, WebRtcStatus,
+  AiStatus, CacheStatus, DnsStatus, ForwardProxyStatus, McpStatus, MqttStatus, SiteStatus, Status,
+  Sum, WebRtcStatus,
 };
 use limentin_share::ShareStatus;
 
@@ -156,6 +157,8 @@ pub fn text(status: &Status, version: u64, others: Option<&ShareStatus>) -> Stri
   devices(&mut out, &status.mqtt);
   models(&mut out, &status.ai);
   tools(&mut out, &status.mcp);
+  dns(&mut out, &status.dns);
+  sites(&mut out, &status.sites);
 
   let mut rows = vec![
     [
@@ -236,6 +239,45 @@ fn devices(out: &mut String, all: &[MqttStatus]) {
       row.extend(vec![String::new(); 3]);
       rows.push(row);
     }
+  }
+  out.push('\n');
+  table(out, &rows);
+}
+
+/// Where the answers to DNS questions came from.
+fn dns(out: &mut String, all: &[DnsStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let head = ["DNS", "ANSWERS FROM", "QUESTIONS"];
+  let mut rows = vec![head.map(str::to_owned).to_vec()];
+  for one in all {
+    for (from, count) in &one.questions {
+      let row = [&one.name, *from, &count.to_string()];
+      rows.push(row.map(str::to_owned).to_vec());
+    }
+    if one.same_refused > 0 {
+      let row = [
+        &one.name,
+        "refused: the same too often",
+        &one.same_refused.to_string(),
+      ];
+      rows.push(row.map(str::to_owned).to_vec());
+    }
+  }
+  out.push('\n');
+  table(out, &rows);
+}
+
+fn sites(out: &mut String, all: &[SiteStatus]) {
+  if all.is_empty() {
+    return;
+  }
+  let mut rows = vec![["SITE", "STATE", "ADDRESSES"].map(str::to_owned).to_vec()];
+  for site in all {
+    let addresses: Vec<String> = site.addresses.iter().map(ToString::to_string).collect();
+    let row = [&site.name, site.state, &addresses.join(" ")];
+    rows.push(row.map(str::to_owned).to_vec());
   }
   out.push('\n');
   table(out, &rows);

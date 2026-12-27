@@ -107,6 +107,7 @@ pub fn check_stream(stream: file::Stream, known: &Names) -> Result<Stream> {
         stream.answer_timeout_ms.unwrap_or(1000),
       )?)),
     },
+    dns: false,
     name,
   })
 }
@@ -240,6 +241,10 @@ pub fn check_pools(
       _ => None,
     });
     for pool in stream.pool.iter().chain(chosen).filter_map(find) {
+      // Whatever way a client asks, the way to the servers is UDP or TLS.
+      if stream.dns && (stream.protocol == Protocol::Tcp) != pool.tls.is_some() {
+        continue;
+      }
       check_stream_pool(stream, pool)?;
     }
   }

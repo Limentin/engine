@@ -22,6 +22,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "server-auto", "tokio"] }
+domain = { version = "0.13.1", default-features = false, features = ["std", "bytes", "zonefile"] }
 fastrand = "2"
 bcrypt = "0.19"
 base64 = "0.22"
@@ -86,8 +87,10 @@ limentin-address = { path = "crates/address" }
 limentin-cluster = { path = "crates/cluster" }
 limentin-client = { path = "crates/client" }
 limentin-config-file = { path = "crates/config-file" }
+limentin-config-rules = { path = "crates/config-rules" }
 limentin-config = { path = "crates/config" }
 limentin-devices = { path = "crates/devices" }
+limentin-dns = { path = "crates/dns" }
 limentin-expression = { path = "crates/expression" }
 limentin-forward = { path = "crates/forward" }
 limentin-files = { path = "crates/files" }
@@ -102,6 +105,7 @@ limentin-quic = { path = "crates/quic" }
 limentin-request = { path = "crates/request" }
 limentin-rules = { path = "crates/rules" }
 limentin-share = { path = "crates/share" }
+limentin-status = { path = "crates/status" }
 limentin-stream = { path = "crates/stream" }
 limentin-streams = { path = "crates/streams" }
 limentin-tls = { path = "crates/tls" }

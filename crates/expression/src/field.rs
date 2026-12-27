@@ -126,6 +126,14 @@ pub enum Field {
   /// Of a message to an MCP server, and of its tool, prompt or resource.
   McpMethod,
   McpName,
+  /// Of a DNS question: the name in small letters, the kind of record, and whom it is for, which is
+  /// the client or the network that a resolver names. Then the code of the answer, and where the
+  /// answer came from.
+  DnsName,
+  DnsType,
+  DnsClient,
+  DnsAnswer,
+  DnsFrom,
   /// Of a `WebRTC` call: which one it was, the media packets that came, didn't come, or came after
   /// a later one, the most uneven stream, the way there and back to the client and to the server,
   /// and why it ended.
@@ -166,7 +174,7 @@ pub enum Moment {
 }
 
 /// Those that need nothing more than their name.
-const PLAIN: [(&str, Field); 71] = [
+const PLAIN: [(&str, Field); 76] = [
   ("bot", Field::Bot),
   ("filter.result", Field::FilterResult),
   ("filter.score", Field::FilterScore),
@@ -208,6 +216,11 @@ const PLAIN: [(&str, Field); 71] = [
   ("ai.first_word_ms", Field::AiFirstWord),
   ("mcp.method", Field::McpMethod),
   ("mcp.name", Field::McpName),
+  ("dns.name", Field::DnsName),
+  ("dns.type", Field::DnsType),
+  ("dns.client", Field::DnsClient),
+  ("dns.answer", Field::DnsAnswer),
+  ("dns.from", Field::DnsFrom),
   ("call.id", Field::CallId),
   ("call.packets", Field::CallPackets),
   ("call.lost", Field::CallLost),
@@ -241,7 +254,7 @@ const PLAIN: [(&str, Field); 71] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, virtual_server, route, query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
+visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, dns.name, dns.type, dns.client, dns.answer, dns.from, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, tls.client_name, time.hour, \
 time.minute, time.weekday, time.date and time.stamp";
 
@@ -384,6 +397,21 @@ impl Field {
       )
   }
 
+  /// Whether it is compared with networks, not with words.
+  pub(crate) fn is_address(&self) -> bool {
+    matches!(self, Self::Client | Self::DnsClient)
+  }
+
+  /// The same for a DNS question.
+  #[must_use]
+  pub fn is_for_dns(&self) -> bool {
+    self.is_for_streams()
+      || matches!(
+        self,
+        Self::DnsName | Self::DnsType | Self::DnsClient | Self::DnsAnswer | Self::DnsFrom
+      )
+  }
+
   /// When its value is known. Tables, splits and counters have a key of their own, which the config
   /// keeps to what is known from the start.
   #[must_use]
@@ -402,6 +430,8 @@ impl Field {
       | Self::AiProvider
       | Self::McpMethod
       | Self::McpName
+      | Self::DnsAnswer
+      | Self::DnsFrom
       | Self::FilterRules => Moment::Answer,
       Self::Duration
       | Self::BytesSent

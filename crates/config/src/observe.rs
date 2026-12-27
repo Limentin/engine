@@ -1,11 +1,9 @@
-use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use limentin_base::Name;
 use limentin_expression::{Condition, Template};
 
-use crate::Share;
+use crate::{LogTarget, Share};
 
 /// Where a line about each request goes.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -21,17 +19,6 @@ pub struct AccessLog {
   pub mask: Vec<String>,
   /// One line for each session, instead of one for each request.
   pub sessions: Option<Sessions>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum LogTarget {
-  /// The error output, like everything else that the gateway says.
-  Console,
-  File(PathBuf),
-  /// Over UDP.
-  Syslog(SocketAddr),
-  /// Such as `/dev/log`.
-  SyslogSocket(PathBuf),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

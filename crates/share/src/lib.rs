@@ -425,6 +425,7 @@ impl Share {
           }
         }
         Some(News::Has(all)) => self.addresses.hear(from, all),
+        Some(News::Sites(sites)) => parts.dns().sites.hear(from.as_str(), sites),
         Some(News::BackSoon) => {
           let until = Instant::now() + open.config.silence;
           self.addresses.wait_for(from, until);
@@ -496,6 +497,12 @@ impl Share {
     };
     if let Some(config) = self.config_for_all(&open) {
       self.tell(&open, &[News::Uses(config.number)]);
+    }
+    if let Some(gateway) = self.gateway.upgrade() {
+      let sites = exchange::sites(&gateway.parts(), open.cluster.name(), true);
+      sites
+        .into_iter()
+        .for_each(|sites| self.tell(&open, &[sites]));
     }
   }
 }
@@ -706,6 +713,10 @@ async fn tell_again_and_again(share: Weak<Share>) {
       }
     }
     if let Some(open) = share.open() {
+      if let Some(gateway) = share.gateway.upgrade() {
+        let here = share.addresses.present(&open);
+        gateway.parts().dns().sites.are_here(&here);
+      }
       share.tell_news(&open);
       if share.addresses.look(&open) || all {
         share.tell(&open, &[News::Has(share.addresses.mine())]);

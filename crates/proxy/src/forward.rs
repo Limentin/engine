@@ -360,6 +360,9 @@ impl<'a> Trip<'a> {
     {
       return Box::pin(crate::models::call(visit, name, &path)).await;
     }
+    if let Some(name) = route.dns.as_ref().filter(|_| visit.pool.is_none()) {
+      return Box::pin(crate::dns::ask(visit, name, &path)).await;
+    }
     let pool = visit.pool.or(route.pool.as_ref()).ok_or_else(nothing)?;
     if let Some(name) = &route.webrtc {
       self.door = Some(snapshot.doors.get(name).ok_or_else(nothing)?);

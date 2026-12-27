@@ -52,8 +52,15 @@ allowed_external_dependencies = ["aws-lc-rs", "bytes", "http", "rustls", "serde"
 name = "limentin-config"
 path = "crates/config"
 layer = "foundation"
-allowed_internal_dependencies = ["limentin-base", "limentin-config-file", "limentin-expression"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config-file", "limentin-config-rules", "limentin-expression"]
 allowed_external_dependencies = ["http", "serde", "serde_json", "toml"]
+
+[[packages]]
+name = "limentin-config-rules"
+path = "crates/config-rules"
+layer = "foundation"
+allowed_internal_dependencies = ["limentin-base", "limentin-config-file", "limentin-expression"]
+allowed_external_dependencies = ["http", "serde_json"]
 
 [[packages]]
 name = "limentin-tls"
@@ -247,6 +254,13 @@ allowed_internal_dependencies = []
 allowed_external_dependencies = ["bytes", "tokio"]
 
 [[packages]]
+name = "limentin-dns"
+path = "crates/dns"
+layer = "part"
+allowed_internal_dependencies = ["limentin-base", "limentin-config"]
+allowed_external_dependencies = ["bytes", "domain", "serde", "tokio"]
+
+[[packages]]
 name = "limentin-observe"
 path = "crates/observe"
 layer = "part"
@@ -345,8 +359,8 @@ allowed_external_dependencies = ["bytes", "fastrand", "http", "http-body", "http
 name = "limentin-streams"
 path = "crates/streams"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-limits", "limentin-plugin-host", "limentin-rules", "limentin-stream", "limentin-tls", "limentin-upstream"]
-allowed_external_dependencies = ["bytes", "fastrand", "http", "serde_json", "tokio"]
+allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-dns", "limentin-expression", "limentin-limits", "limentin-plugin-host", "limentin-rules", "limentin-stream", "limentin-tls", "limentin-upstream"]
+allowed_external_dependencies = ["base64", "bytes", "fastrand", "getrandom", "http", "serde_json", "tokio"]
 
 [[packages]]
 name = "limentin-tunnels"
@@ -383,6 +397,33 @@ allowed_external_dependencies = [
 ]
 
 [[packages]]
+name = "limentin-status"
+path = "crates/status"
+layer = "assembly"
+allowed_internal_dependencies = [
+  "limentin-access",
+  "limentin-base",
+  "limentin-cache",
+  "limentin-calls",
+  "limentin-config",
+  "limentin-devices",
+  "limentin-dns",
+  "limentin-http",
+  "limentin-limits",
+  "limentin-models",
+  "limentin-observe",
+  "limentin-plugin-host",
+  "limentin-quic",
+  "limentin-stream",
+  "limentin-streams",
+  "limentin-tls",
+  "limentin-tunnels",
+  "limentin-upstream",
+  "limentin-waf",
+]
+allowed_external_dependencies = ["http", "hyper", "hyper-util", "serde", "tokio"]
+
+[[packages]]
 name = "limentin-proxy"
 path = "crates/proxy"
 layer = "assembly"
@@ -397,6 +438,7 @@ allowed_internal_dependencies = [
   "limentin-cluster",
   "limentin-config",
   "limentin-devices",
+  "limentin-dns",
   "limentin-expression",
   "limentin-files",
   "limentin-http",
@@ -408,6 +450,7 @@ allowed_internal_dependencies = [
   "limentin-quic",
   "limentin-request",
   "limentin-rules",
+  "limentin-status",
   "limentin-stream",
   "limentin-streams",
   "limentin-tls",
@@ -488,5 +531,6 @@ allowed_internal_dependencies = [
   "limentin-authority",
   "limentin-base",
   "limentin-config",
+  "limentin-dns",
 ]
 allowed_external_dependencies = ["http", "mimalloc", "nix", "serde_json", "tokio"]

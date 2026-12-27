@@ -1,26 +1,19 @@
 //! The config: its file format, and the checks that turn it into something the gateway can trust.
 //! A [`Config`] that exists is valid.
 
-mod access;
 mod admin;
 mod ai;
-mod cache;
 mod check;
 mod check_health;
 mod check_observe;
-mod check_plugin;
 mod check_quic;
-mod check_rule;
 mod check_stream;
 mod check_webrtc;
 mod cluster;
-mod files;
-mod filter;
+mod dns;
 mod forward;
 mod mqtt;
 mod observe;
-mod plugin;
-mod rule;
 mod stream;
 mod webrtc;
 
@@ -32,37 +25,32 @@ use std::time::Duration;
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
+use limentin_config_rules::{access, cache, check_plugin, check_rule, files, filter, rule};
 
 pub use limentin_config_file::SECRETS;
 use limentin_config_file::{
   self as file, access as file_access, admin as file_admin, ai as file_ai, cluster as file_cluster,
-  filter as file_filter, forward as file_forward, mqtt as file_mqtt, rule as file_rule,
+  dns as file_dns, filter as file_filter, forward as file_forward, mqtt as file_mqtt,
+  rule as file_rule,
 };
 
-pub use access::{
-  Algorithm, ApiKeys, Cors, CredentialKind, Credentials, Issuer, Origin, Period, Quota,
-  SecurityHeaders, SignIn, SignedLink, TokenKeys, Tokens,
-};
 pub use admin::{Admin, Role};
 pub use ai::{Ai, Budget, Mcp, McpTools, Model, Most, Pattern, Picker, Price, Provider, Target};
-pub use cache::{Cache, Caching, Disk};
 pub use check::ConfigError;
 pub use cluster::{Cluster, Members, SharedAddress};
-pub use files::Files;
-pub use filter::{
-  AnswerCheck, Api, Attacks, Bots, Challenge, Exception, Filter, FilterField, FilterMode, KnownBot,
-  Longer, RuleChoice,
-};
+pub use dns::{Dns, DnsAnswer, DnsCache, DnsCode, DnsName, DnsSite, DnsZone, Site};
 pub use forward::{Allow, ForwardProxy, NextProxy, ProxySignIn, Transparent};
+pub use limentin_config_rules::{
+  Action, Algorithm, Answer, AnswerBody, AnswerCheck, Api, ApiKeys, Ask, Attacks, Bots, Buffering,
+  Cache, Caching, Challenge, Coding, Compression, CookieChange, Copy, Cors, Counter,
+  CredentialKind, Credentials, Disk, Exception, Fault, Fetch, Files, Filter, FilterField,
+  FilterMode, HeaderChange, Issuer, KnownBot, Limiter, LogTarget, Longer, Origin, Password, Period,
+  Plugin, PluginFile, PluginKind, PluginService, Quota, Rate, Rule, RuleChoice, SecurityHeaders,
+  Share, SignIn, SignedLink, Split, Table, TableKind, Timeouts, TokenKeys, Tokens, read_range,
+};
 pub use limentin_expression::{Condition, Field, Moment, Network, Template, is_public};
 pub use mqtt::{BrokerLogin, Mqtt, MqttGroup, SameBrokerBy};
-pub use observe::{AccessLog, LogFormat, LogTarget, Sessions, Traces};
-pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
-pub use rule::{
-  Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
-  Fault, Fetch, HeaderChange, Limiter, Password, Rate, Rule, Share, Split, Table, TableKind,
-  Timeouts, read_range,
-};
+pub use observe::{AccessLog, LogFormat, Sessions, Traces};
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 pub use webrtc::{Relay, WebRtc};
 
@@ -73,6 +61,9 @@ pub struct Config {
   pub streams: Vec<Stream>,
   pub forward_proxies: Vec<ForwardProxy>,
   pub mqtt: Vec<Mqtt>,
+  pub dns: Vec<Dns>,
+  pub dns_zones: Vec<DnsZone>,
+  pub sites: Vec<Site>,
   pub ai_providers: Vec<Provider>,
   pub ai: Vec<Ai>,
   pub mcp: Vec<Mcp>,
@@ -317,6 +308,8 @@ pub struct Route {
   pub ai: Option<Name>,
   /// Which [`Mcp`] looks at the calls of tools.
   pub mcp: Option<Name>,
+  /// Which [`Dns`] answers the questions that come here (RFC 8484).
+  pub dns: Option<Name>,
   /// Whether the config API answers here.
   pub admin: bool,
 }

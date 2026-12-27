@@ -1,0 +1,16 @@
+[package]
+name = "limentin-config-rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+http.workspace = true
+limentin-base.workspace = true
+limentin-config-file.workspace = true
+limentin-expression.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

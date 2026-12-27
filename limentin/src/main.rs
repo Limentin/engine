@@ -138,6 +138,8 @@ fn explain(words: &[&str]) -> Result<Value, String> {
     if *word == "--from" {
       let address = words.next().ok_or_else(|| USAGE.to_owned())?;
       question.insert("client".to_owned(), json!(address));
+    } else if word.starts_with("--") {
+      return Err(format!("explain has no option {word}"));
     } else if word.contains("://") {
       question.insert("url".to_owned(), json!(word));
     } else if let Some((name, value)) = word.split_once(':') {
@@ -200,7 +202,8 @@ fn own_name() -> String {
 
 fn check(path: &str, name: &str) -> Result<(), String> {
   let text = std::fs::read_to_string(path).map_err(|error| format!("{path}: {error}"))?;
-  Config::parse_for(&text, name).map_err(|error| format!("{path}: {error}"))?;
+  let config = Config::parse_for(&text, name).map_err(|error| format!("{path}: {error}"))?;
+  limentin_dns::check(&config).map_err(|error| format!("{path}: {error}"))?;
   say("the config is good")
 }
 

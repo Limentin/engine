@@ -518,6 +518,17 @@ impl Pool {
     members.map(about).collect()
   }
 
+  /// Whether somebody new could go to one of its servers now.
+  #[must_use]
+  pub fn takes_clients(&self) -> bool {
+    let (members, now) = (self.members(), Instant::now());
+    members.iter().any(|member| {
+      member.server.state == ServerState::Enabled
+        && !member.state.report().is_leaving()
+        && self.readiness(member, now) < Readiness::Down
+    })
+  }
+
   /// Whether nothing new may go to a server, so that long connections should look for another one.
   #[must_use]
   pub fn is_leaving(&self, server: SocketAddr) -> bool {

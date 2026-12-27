@@ -27,6 +27,7 @@ first = "left"                     # it gets it back. Without this, the address 
 address = "192.0.2.11/24"
 interface = "eth0"
 first = "right"
+# gateways = ["right", "third"]    # only these can have it, such as all in one place
 
 # --- The config API ---
 

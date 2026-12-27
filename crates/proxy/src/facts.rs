@@ -254,7 +254,7 @@ impl Facts for Known {
       Field::SessionDatagrams => number(&self.session.as_ref()?.numbers.datagrams),
       Field::SessionLost => number(&self.session.as_ref()?.numbers.lost_datagrams),
       Field::SessionEnd => Cow::Borrowed(self.session.as_ref()?.reason()),
-      // They come with the end of a call, or are about forward proxies and devices.
+      // They come with the end of a call, or are about forward proxies, devices and DNS.
       Field::CallId
       | Field::CallPackets
       | Field::CallLost
@@ -268,7 +268,12 @@ impl Facts for Known {
       | Field::MqttClient
       | Field::MqttVersion
       | Field::MqttGroup
-      | Field::MqttEnd => return None,
+      | Field::MqttEnd
+      | Field::DnsName
+      | Field::DnsType
+      | Field::DnsClient
+      | Field::DnsAnswer
+      | Field::DnsFrom => return None,
       Field::Version => Cow::Borrowed(match self.version {
         Version::HTTP_3 => "3",
         Version::HTTP_2 => "2",

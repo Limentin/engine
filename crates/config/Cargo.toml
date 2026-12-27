@@ -9,6 +9,7 @@ publish.workspace = true
 http.workspace = true
 limentin-base.workspace = true
 limentin-config-file.workspace = true
+limentin-config-rules.workspace = true
 limentin-expression.workspace = true
 serde.workspace = true
 serde_json.workspace = true

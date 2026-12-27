@@ -26,6 +26,8 @@ pub struct SharedAddress {
   pub address: String,
   pub interface: String,
   pub first: Option<String>,
+  #[serde(default)]
+  pub gateways: Vec<String>,
 }
 
 #[derive(Deserialize)]

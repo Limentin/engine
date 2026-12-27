@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -8,6 +7,10 @@ use http::uri::Authority;
 use http::{HeaderName, StatusCode};
 use limentin_base::Name;
 use limentin_expression::{Field, Template};
+
+pub use limentin_config_rules::basics::{
+  ConfigError, Result, above_zero, check_name, count, seconds, wrong,
+};
 
 use crate::access::{check_api_keys, check_credentials, check_sign_in, check_tokens};
 use crate::ai::{
@@ -26,6 +29,9 @@ use crate::check_stream::{
 };
 use crate::check_webrtc::check_webrtc;
 use crate::cluster::check_cluster;
+use crate::dns::{
+  check_dns, check_dns_pools, check_gateways, check_sites, check_zones, streams_of,
+};
 use crate::files::check_files;
 use crate::filter::{check_bots, check_filter};
 use crate::forward::{check_forward_proxy, check_places};
@@ -48,32 +54,15 @@ const BACKLOG: u32 = 1024;
 /// Each address needs a socket of its own.
 const MOST_PORTS: u16 = 1000;
 
-/// What is wrong with a config.
-#[derive(Debug, Eq, PartialEq)]
-pub struct ConfigError(pub(crate) String);
-
-impl fmt::Display for ConfigError {
-  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-
-impl std::error::Error for ConfigError {}
-
-pub type Result<T> = std::result::Result<T, ConfigError>;
-
-pub fn wrong<T>(message: String) -> Result<T> {
-  Err(ConfigError(message))
-}
-
 pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   let has_nothing = file.virtual_servers.is_empty()
     && file.streams.is_empty()
     && file.forward_proxies.is_empty()
-    && file.mqtt.is_empty();
+    && file.mqtt.is_empty()
+    && file.dns.is_empty();
   if has_nothing {
     return wrong(
-      "the config needs at least one virtual server, stream, forward proxy or mqtt".to_owned(),
+      "the config needs at least one virtual server, stream, forward proxy, mqtt or dns".to_owned(),
     );
   }
 
@@ -154,14 +143,36 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   }
   let mut udp_used = HashSet::new();
   let mut streams = Vec::new();
+  let mut all_streams = Vec::new();
   for stream in file.streams {
     let stream = check_stream(stream, &known)?;
-    let what = format!("stream {}", stream.name);
     if !names.insert(stream.name.clone()) {
       return wrong(format!(
-        "{what}: another stream or a virtual server has this name"
+        "stream {}: another stream or a virtual server has this name",
+        stream.name
       ));
     }
+    all_streams.push(stream);
+  }
+  let sites = check_sites(file.sites, &known)?;
+  let dns_zones = check_zones(file.dns_zones, &sites, &known)?;
+  let with_tls = file.listeners.iter().filter(|one| one.tls.is_some());
+  let with_tls = with_tls
+    .filter_map(|one| one.address.parse().ok())
+    .collect();
+  let mut dns = Vec::new();
+  for one in file.dns {
+    let (idle, connections) = (one.idle_seconds, one.connections);
+    let (one, rules) = check_dns(one, &dns_zones, &known)?;
+    if !names.insert(one.name.clone()) {
+      return wrong(format!("dns {}: something else has this name", one.name));
+    }
+    all_streams.extend(streams_of(&one, &rules, idle, connections, &with_tls)?);
+    dns.push(one);
+  }
+  for stream in all_streams {
+    let kind = if stream.dns { "dns" } else { "stream" };
+    let what = format!("{kind} {}", stream.name);
     let mut hosts: Vec<Option<HostPattern>> = stream.hosts.iter().cloned().map(Some).collect();
     if hosts.is_empty() {
       hosts.push(None);
@@ -220,6 +231,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
           ai.iter().map(|one| &one.name).collect::<Vec<_>>(),
         ),
         ("mcp", &route.mcp, mcp.iter().map(|one| &one.name).collect()),
+        ("dns", &route.dns, dns.iter().map(|one| &one.name).collect()),
       ];
       for (what, name, all) in ways {
         if let Some(name) = name.as_ref().filter(|name| !all.contains(name)) {
@@ -330,6 +342,10 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   check_sessions(&virtual_servers, &listeners, &pools)?;
   let webrtc = check_webrtc(file.webrtc, &virtual_servers, &listeners, &udp_listeners)?;
   check_pools(&streams, &virtual_servers, traces.as_ref(), &pools)?;
+  check_dns_pools(&streams, &pools)?;
+  let cluster = file.cluster.map(|cluster| check_cluster(cluster, gateway));
+  let cluster = cluster.transpose()?;
+  check_gateways(&sites, cluster.as_ref())?;
   let metrics = file
     .metrics
     .map(|metrics| match metrics.listen.parse::<SocketAddr>() {
@@ -351,6 +367,9 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     streams,
     forward_proxies,
     mqtt,
+    dns,
+    dns_zones,
+    sites,
     ai_providers,
     ai,
     mcp,
@@ -375,10 +394,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     admin_socket,
     admin,
     cookie_secret_file: file.cookie_secret_file.map(PathBuf::from),
-    cluster: file
-      .cluster
-      .map(|cluster| check_cluster(cluster, gateway))
-      .transpose()?,
+    cluster,
   })
 }
 
@@ -598,6 +614,7 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
   let mut only_http = lacking(Field::is_for_streams);
   names.not_for_forward_proxies = lacking(Field::is_for_forward_proxies);
   names.not_for_mqtt = lacking(Field::is_for_mqtt);
+  names.not_for_dns = lacking(Field::is_for_dns);
   // A service is asked about requests and answers, never about bytes.
   let services = plugins.iter();
   let services = services.filter(|one| matches!(one.kind, PluginKind::Service(_)));
@@ -618,26 +635,6 @@ fn check_names(pools: HashSet<Name>, parts: Parts) -> Result<Named> {
     filters,
     bots,
   })
-}
-
-pub fn check_name(what: &str, text: &str) -> Result<Name> {
-  Name::try_from(text).or_else(|error| wrong(format!("{what} {text:?}: {error}")))
-}
-
-pub fn above_zero(name: &str, value: u32) -> Result<u32> {
-  if value == 0 {
-    wrong(format!("{name} must be above 0"))
-  } else {
-    Ok(value)
-  }
-}
-
-pub fn seconds(name: &str, value: u32) -> Result<Duration> {
-  above_zero(name, value).map(|value| Duration::from_secs(u64::from(value)))
-}
-
-pub fn count(name: &str, value: u32) -> Result<usize> {
-  usize::try_from(above_zero(name, value)?).or_else(|_| wrong(format!("{name} is too large")))
 }
 
 /// The options written down, and the usual ones for every other address in use.
@@ -1410,11 +1407,11 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
     };
     let files = route.files.map(|files| check_files(&place, files));
     let files = files.transpose()?;
-    let ways = [&route.mqtt, &route.ai, &route.mcp];
+    let ways = [&route.mqtt, &route.ai, &route.mcp, &route.dns];
     let ways = ways.iter().filter(|way| way.is_some()).count() + usize::from(route.admin);
     if ways > 1 {
       return wrong(format!(
-        "{place}: it can have only one of mqtt, ai, mcp and admin"
+        "{place}: it can have only one of mqtt, ai, mcp, dns and admin"
       ));
     }
     let has_way = pool.is_some() || files.is_some() || ways > 0;
@@ -1457,6 +1454,10 @@ fn check_routes(server: &Name, written: Vec<file::Route>, known: &Names) -> Resu
       mcp: match &route.mcp {
         None => None,
         Some(name) => Some(check_name("mcp", name)?),
+      },
+      dns: match &route.dns {
+        None => None,
+        Some(name) => Some(check_name("dns", name)?),
       },
       admin: route.admin,
     });

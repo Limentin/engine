@@ -46,6 +46,8 @@ pub enum News {
   Has(Vec<(IpAddr, u64)>),
   /// It leaves, but it is back at once, so nobody has to take its addresses.
   BackSoon,
+  /// The sites that it speaks for, and whether each is up.
+  Sites(Vec<(String, bool)>),
   /// What stands in the ids of its QUIC connections.
   ServerId(Vec<u8>),
 }

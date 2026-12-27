@@ -8,8 +8,8 @@ use limentin_base::Name;
 use limentin_expression::{Condition, Field, Moment, Template};
 
 use crate::access::{check_cors, check_csrf, check_security_headers, check_signed_link};
+use crate::basics::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::cache::check_caching;
-use crate::check::{Result, above_zero, check_name, count, seconds, wrong};
 use crate::file::TextOr;
 use crate::filter::check_mode;
 use crate::{
@@ -56,6 +56,8 @@ pub struct Names {
   pub not_for_forward_proxies: HashSet<(&'static str, Name)>,
   /// And for a device, which has a name.
   pub not_for_mqtt: HashSet<(&'static str, Name)>,
+  /// And for a DNS question.
+  pub not_for_dns: HashSet<(&'static str, Name)>,
 }
 
 impl Names {

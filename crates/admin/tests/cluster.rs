@@ -264,4 +264,83 @@ sticky = {{ by = "header:x-client", seconds = 60 }}
     let file = fs::read_to_string(folder.0.join("b.toml"));
     assert_eq!(file.expect("a file"), more);
   }
+
+  /// The states of the first two sites, in the eyes of this gateway.
+  async fn sites(running: &Running) -> [String; 2] {
+    let status = running.ask(Method::GET, "/status", "").await;
+    let status: Value = serde_json::from_str(&status.expect("a status")).expect("JSON");
+    [0, 1].map(|place| {
+      let state = status.pointer(&format!("/sites/{place}/state"));
+      state.and_then(Value::as_str).expect("a state").to_owned()
+    })
+  }
+
+  async fn become_like(running: &Running, wanted: [&str; 2]) {
+    for _ in 0..250 {
+      if sites(running).await == wanted {
+        return;
+      }
+      sleep(Duration::from_millis(20)).await;
+    }
+    panic!("not {wanted:?}, but {:?}", sites(running).await);
+  }
+
+  #[tokio::test]
+  async fn a_site_is_down_everywhere_when_its_own_gateway_says_so_or_is_gone() {
+    let folder = Folder::new("sites");
+    let [a, b] = ports().await;
+    let [closed, _] = ports().await;
+    let (one, two) = (backend("one").await, backend("two").await);
+    let config = format!(
+      r#"
+[cluster]
+secret_file = "{}/secret"
+silence_seconds = 1
+members = [
+  {{ name = "a", address = "127.0.0.1:{a}", values = {{ shop = "{one}" }} }},
+  {{ name = "b", address = "127.0.0.1:{b}", values = {{ shop = "{two}" }} }},
+]
+[[virtual_servers]]
+name = "web"
+listen = "127.0.0.1:0"
+routes = [{{ path = "/", pool = "shop" }}]
+[[sites]]
+name = "paris"
+addresses = ["192.0.2.1"]
+gateways = ["a"]
+pools = ["shop"]
+[[sites]]
+name = "london"
+addresses = ["192.0.2.2"]
+gateways = ["b"]
+pools = ["shop"]
+[[pools]]
+name = "shop"
+servers = ["${{gateway.shop}}"]
+health = {{ path = "/", interval_seconds = 1, rise = 1, fall = 1 }}
+"#,
+      folder.0.display()
+    );
+    for name in ["a", "b"] {
+      fs::write(folder.0.join(format!("{name}.toml")), &config).expect("a file");
+    }
+    let a = Running::start(&folder, "a").await;
+    let b = Running::start(&folder, "b").await;
+    become_like(&a, ["up", "up"]).await;
+    become_like(&b, ["up", "up"]).await;
+
+    // The server of a is another one now, and that one isn't there.
+    let worse = config.replace(&one.to_string(), &format!("127.0.0.1:{closed}"));
+    let done = b.ask(Method::PUT, "/config", &worse).await;
+    done.expect("a change");
+    become_like(&b, ["down", "up"]).await;
+    become_like(&a, ["down", "up"]).await;
+
+    let done = a.ask(Method::PUT, "/config", &config).await;
+    done.expect("a change");
+    become_like(&b, ["up", "up"]).await;
+    a.admin.stop().await;
+    drop(a);
+    become_like(&b, ["down", "up"]).await;
+  }
 }

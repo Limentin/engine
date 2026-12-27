@@ -225,7 +225,7 @@ impl Parser {
 
   fn is(&mut self, field: Field) -> Result<Test, ExpressionError> {
     let value = self.value()?;
-    if field == Field::Client {
+    if field.is_address() {
       return Ok(Test::Within(field, vec![network(&value)?]));
     }
     Ok(Test::Is(field, value))
@@ -244,7 +244,7 @@ impl Parser {
     if values.is_empty() {
       return wrong("a list needs at least one value");
     }
-    if field == Field::Client {
+    if field.is_address() {
       let networks = values.iter().map(|text| network(text));
       return Ok(Test::Within(field, networks.collect::<Result<_, _>>()?));
     }

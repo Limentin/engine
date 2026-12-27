@@ -16,10 +16,10 @@ use limentin_http::Body;
 use limentin_observe::{
   Captures, Connections, Fact, Kind, Logs, Requests, Span, Spans, mask_header, mask_query,
 };
+use limentin_status::SessionTotals;
 use serde_json::{Map, Value, json};
 
 use crate::facts::{End, Known};
-use crate::session::Totals;
 
 /// The most of a body that a capture shows.
 pub const CAPTURED_BODY: usize = 4096;
@@ -35,7 +35,7 @@ pub struct Observer {
   requests: HashMap<Name, Arc<Requests>>,
   /// For requests that no virtual server took.
   others: Arc<Requests>,
-  pub sessions: Arc<Totals>,
+  pub sessions: Arc<SessionTotals>,
   pub connections: HashMap<Name, Arc<Connections>>,
 }
 

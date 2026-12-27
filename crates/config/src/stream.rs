@@ -34,6 +34,8 @@ pub struct Stream {
   pub connections: Option<usize>,
   pub connections_per_second: Option<u32>,
   pub datagrams: Datagrams,
+  /// Its clients ask DNS questions, and the entry of `Config::dns` with its name says more.
+  pub dns: bool,
 }
 
 /// Whether another address of the list already takes everything for this one: `0.0.0.0:80` also

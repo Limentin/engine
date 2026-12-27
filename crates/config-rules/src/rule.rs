@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -323,4 +324,16 @@ impl HeaderChange {
       Self::Remove(_) => None,
     }
   }
+}
+
+/// Where lines go.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum LogTarget {
+  /// The error output, like everything else that the gateway says.
+  Console,
+  File(PathBuf),
+  /// Over UDP.
+  Syslog(SocketAddr),
+  /// Such as `/dev/log`.
+  SyslogSocket(PathBuf),
 }

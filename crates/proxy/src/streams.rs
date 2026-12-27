@@ -12,7 +12,7 @@ use limentin_config::{Config, Field};
 use limentin_limits::caps::Counters;
 use limentin_limits::{Limiters, Places};
 use limentin_plugin_host::Visit as OfPlugin;
-use limentin_streams::{Between, House, Rooms, Seen, Talk};
+use limentin_streams::{Between, Dns, House, Rooms, Seen, Talk};
 use limentin_tls::Tls;
 use limentin_upstream::Pools;
 
@@ -45,6 +45,10 @@ impl Rooms for Snapshot {
 
   fn counters(&self, stream: &Name) -> Option<&Arc<Counters>> {
     self.counters(stream)
+  }
+
+  fn dns(&self) -> &Dns {
+    &self.dns
   }
 
   fn answer_file(&self, file: &Path) -> Option<Bytes> {

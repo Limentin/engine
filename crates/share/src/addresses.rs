@@ -56,6 +56,16 @@ impl Addresses {
     lock(&self.keeper).take();
   }
 
+  /// The others who are here, or were a moment ago and said that they come back.
+  pub fn present(&self, open: &Open) -> Vec<Name> {
+    let mut here = open.cluster.here();
+    let mut away = lock(&self.away);
+    let now = Instant::now();
+    away.retain(|name, until| *until > now && !here.contains(name));
+    here.extend(away.keys().cloned());
+    here
+  }
+
   /// Takes and gives back what it has to. `true` when something changed.
   pub fn look(&self, open: &Open) -> bool {
     let wanted = &open.config.addresses;
@@ -67,13 +77,7 @@ impl Addresses {
       return false;
     }
     let me = open.cluster.name();
-    let mut here = open.cluster.here();
-    {
-      let mut away = lock(&self.away);
-      let now = Instant::now();
-      away.retain(|name, until| *until > now && !here.contains(name));
-      here.extend(away.keys().cloned());
-    }
+    let mut here = self.present(open);
     here.push(me.clone());
     let all: Vec<&Name> = match &open.config.members {
       Members::Listed(all) => {
@@ -105,7 +109,9 @@ impl Addresses {
       let own = mine.get(&one.address).copied();
       let own = own.map(|since| Claim { name: me, since });
       let claims: Vec<_> = claims.chain(own).collect();
-      let has = has_it(me, one.first.as_ref(), &all, &claims);
+      let may = |name: &Name| one.gateways.is_empty() || one.gateways.contains(name);
+      let able: Vec<&Name> = all.iter().copied().filter(|name| may(name)).collect();
+      let has = may(me) && has_it(me, one.first.as_ref(), &able, &claims);
       if !has {
         mine.remove(&one.address);
       } else if own.is_none() && knows_enough {

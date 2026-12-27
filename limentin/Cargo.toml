@@ -12,6 +12,7 @@ limentin-admin.workspace = true
 limentin-authority.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
+limentin-dns.workspace = true
 mimalloc.workspace = true
 nix.workspace = true
 serde_json.workspace = true

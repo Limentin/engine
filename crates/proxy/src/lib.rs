@@ -6,6 +6,7 @@ mod cached;
 mod calls;
 mod content;
 mod devices;
+mod dns;
 mod entry;
 mod exchange;
 mod explain;
@@ -32,15 +33,16 @@ mod web;
 
 pub use api::{Answering as ApiAnswering, Api, User};
 pub use explain::Question;
-pub use gateway::{
-  Before, CertificateStatus, FilterStatus, Gateway, SignInStatus, Status, TlsStatus,
-  VirtualServerStatus,
-};
+pub use gateway::{Before, Gateway};
 pub use limentin_cache::{CacheStatus, Purge, address as address_in_cache};
 pub use limentin_calls::{CallStatus, StreamStatus, Sum, WebRtcStatus};
 pub use limentin_devices::MqttStatus;
+pub use limentin_dns::{DnsStatus, SiteStatus};
 pub use limentin_models::{AiStatus, McpStatus};
 pub use limentin_quic::{Elsewhere, Moved};
+pub use limentin_status::{
+  CertificateStatus, FilterStatus, SignInStatus, Status, TlsStatus, VirtualServerStatus,
+};
 pub use limentin_stream::{Place, Purpose, Sockets};
 pub use limentin_tunnels::ForwardProxyStatus;
 pub use limentin_webrtc::CallNews;

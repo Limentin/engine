@@ -30,10 +30,18 @@ pub fn collect(parts: &Parts, me: &Name, everything: bool) -> Vec<News> {
   news.extend(calls.map(|(door, call)| News::Call(door.to_string(), call)));
   let keys = parts.tls().ticket_keys(everything).into_iter();
   news.extend(keys.map(|TicketKey { id, key, made }| News::TicketKey { id, key, made }));
+  news.extend(sites(parts, me, everything));
   if everything {
     news.extend(parts.tables().changes().into_iter().map(News::Table));
   }
   news
+}
+
+/// How the sites are that this gateway speaks for, if somebody doesn't know it yet.
+pub fn sites(parts: &Parts, me: &Name, everything: bool) -> Option<News> {
+  let (dns, config) = (parts.dns(), parts.config());
+  let sites = dns.news(config, parts.pools(), me, everything)?;
+  (!sites.is_empty()).then_some(News::Sites(sites))
 }
 
 /// From now on, the parts remember what `collect` has to say.

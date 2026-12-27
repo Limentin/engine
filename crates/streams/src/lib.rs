@@ -1,7 +1,9 @@
 //! TCP connections and UDP sessions that aren't about HTTP, from the first byte to the log line.
 //! `stream` carries their bytes, this crate decides with the config in its hands.
 
+mod dns;
 mod explain;
+mod https;
 mod talk;
 mod tcp;
 mod udp;
@@ -22,7 +24,9 @@ use limentin_plugin_host::{Change, From, Visit};
 use limentin_tls::Tls;
 use limentin_upstream::Pools;
 
-pub use explain::explain;
+pub use dns::Dns;
+pub use explain::{explain, explain_dns};
+pub use https::{LARGEST_QUESTION, answer as answer_https};
 pub use talk::{Between, Seen, Talk};
 pub use tcp::{Door, let_in};
 pub use udp::Running;
@@ -36,6 +40,7 @@ pub trait Rooms: Send + Sync {
   fn counts(&self) -> &limentin_limits::Counters;
   /// Of one stream.
   fn counters(&self, stream: &Name) -> Option<&Arc<Counters>>;
+  fn dns(&self) -> &Dns;
   /// The content of a file that a rule answers with.
   fn answer_file(&self, file: &Path) -> Option<Bytes>;
   /// Of a table, a counter and other things that aren't about one connection.

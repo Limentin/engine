@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::dns::{self, Client, Here};
 use crate::talk::{Between, Talk, Verdict, may_try_again};
 use crate::{House, Rooms, change_bytes};
 
@@ -127,6 +128,20 @@ async fn run<S>(
 ) where
   S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+  if stream.dns {
+    // From here on, each question speaks for itself.
+    let here = Here::find(&rooms, &stream.name, stream.protocol);
+    let Some((here, house)) = here.zip(talk.house.take()) else {
+      return;
+    };
+    drop(rooms);
+    let about = Client {
+      between: talk.between.clone(),
+      tls: talk.tls.take(),
+      is_datagram: false,
+    };
+    return Box::pin(dns::serve(client, about, here, house, outdated)).await;
+  }
   let (verdict, passes) = talk.decide(&*rooms, stream);
   let pool = match verdict {
     Verdict::Refuse => return,

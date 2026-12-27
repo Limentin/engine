@@ -1,25 +1,18 @@
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
 use limentin_base::{Name, log};
-use limentin_cache::CacheStatus;
-use limentin_calls::{Gate, Source, WebRtcStatus};
-use limentin_config::{
-  Condition, Config, FilterMode, Http3, Listener, UdpListener, WebRtc, is_behind,
-};
-use limentin_devices::MqttStatus;
-use limentin_models::{AiStatus, McpStatus};
+use limentin_calls::{Gate, Source};
+use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::{Endpoint, Ports};
+use limentin_status::{Http3Counts, Metrics, Status, View};
 use limentin_stream::{Place, Purpose, Sockets};
-use limentin_tunnels::ForwardProxyStatus;
-use limentin_upstream::PoolStatus;
 use limentin_waf::Suggestion;
-use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -31,7 +24,7 @@ use crate::explain::{Question, explain};
 use crate::listen::Running;
 use crate::quic;
 use crate::snapshot::Snapshot;
-use crate::tell::{Metrics, send_spans, tell_again_and_again};
+use crate::tell::{send_spans, tell_again_and_again};
 use limentin_limits::Places;
 
 const LOOK_FOR_FILES: Duration = Duration::from_secs(5);
@@ -49,7 +42,7 @@ pub struct Gateway {
   /// of connections.
   pub(crate) udp_places: Places,
   pub(crate) challenges: Challenges,
-  pub(crate) quic: quic::Counts,
+  pub(crate) quic: Http3Counts,
   quic_traces: limentin_quic::Traces,
   pub(crate) sockets: Sockets,
   pub(crate) api: OnceLock<Arc<dyn Api>>,
@@ -94,85 +87,6 @@ impl Addresses {
   }
 }
 
-#[derive(Debug, Serialize)]
-pub struct Status {
-  pub certificates: Vec<CertificateStatus>,
-  /// Addresses with TLS.
-  pub tls: Vec<TlsStatus>,
-  pub virtual_servers: Vec<VirtualServerStatus>,
-  pub pools: Vec<PoolStatus>,
-  pub caches: Vec<CacheStatus>,
-  pub sign_ins: Vec<SignInStatus>,
-  pub filters: Vec<FilterStatus>,
-  /// Addresses for calls.
-  pub webrtc: Vec<WebRtcStatus>,
-  pub forward_proxies: Vec<ForwardProxyStatus>,
-  /// Connected devices.
-  pub mqtt: Vec<MqttStatus>,
-  /// Models, and servers with tools.
-  pub ai: Vec<AiStatus>,
-  pub mcp: Vec<McpStatus>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SignInStatus {
-  pub name: String,
-  pub issuer: String,
-  /// How many people are signed in, counting each browser.
-  pub sessions: usize,
-}
-
-/// A filter for attacks, with its requests so far.
-#[derive(Debug, Serialize)]
-pub struct FilterStatus {
-  pub name: String,
-  pub mode: &'static str,
-  pub rules: usize,
-  /// Of its API.
-  pub operations: usize,
-  pub clean: u64,
-  pub found: u64,
-  pub refused: u64,
-  pub unread: u64,
-  /// Those that waited too long.
-  pub late: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct CertificateStatus {
-  pub name: String,
-  pub hosts: Vec<String>,
-  pub issuer: String,
-  /// Such as `ML-DSA-65` or `P-256`.
-  pub key: String,
-  pub post_quantum: bool,
-  pub days_left: u64,
-  pub ends_soon: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct TlsStatus {
-  pub address: SocketAddr,
-  pub connections: u64,
-  /// Those whose keys a quantum computer can't find.
-  pub post_quantum: u64,
-  /// Whether clients can use HTTP/3 here.
-  pub http3: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct VirtualServerStatus {
-  pub name: String,
-  /// `http`, or `tcp` and `udp` for streams.
-  pub protocol: &'static str,
-  pub listen: Vec<SocketAddr>,
-  /// `up`, `off`, or `down` when a pool it needs has no server.
-  pub state: &'static str,
-  pub active: usize,
-  pub requests: u64,
-  pub refused: u64,
-}
-
 impl Gateway {
   /// Opens every address of the config, or none.
   ///
@@ -202,7 +116,7 @@ impl Gateway {
       places,
       udp_places,
       challenges: Challenges::default(),
-      quic: quic::Counts::default(),
+      quic: Http3Counts::default(),
       quic_traces: limentin_quic::Traces::default(),
       sockets: before.sockets,
       api: OnceLock::new(),
@@ -389,8 +303,10 @@ impl Gateway {
     // The old one stays open if the address is the same.
     let metrics = match new.config.metrics {
       Some(address) if addresses.metrics.as_ref().map(|open| open.address) != Some(address) => {
+        let gateway = Arc::downgrade(self);
+        let page = move || Some(gateway.upgrade()?.page());
         Some(Some(
-          Metrics::open(address, &self.sockets, Arc::downgrade(self)).await?,
+          Metrics::open(address, &self.sockets, Arc::new(page)).await?,
         ))
       }
       Some(_) => None,
@@ -711,131 +627,43 @@ impl Gateway {
 
   #[must_use]
   pub fn status(&self) -> Status {
+    self.look(|view| view.status())
+  }
+
+  /// All numbers as Prometheus reads them.
+  fn page(&self) -> String {
+    self.look(|view| view.page())
+  }
+
+  fn look<T>(&self, how: impl FnOnce(&View<'_>) -> T) -> T {
     let snapshot = self.snapshot();
-    let pools = snapshot.pools.status();
-    let certificates = snapshot
-      .tls
-      .status()
-      .into_iter()
-      .map(|one| CertificateStatus {
-        name: one.name,
-        hosts: one.hosts,
-        issuer: one.issuer,
-        key: one.key,
-        post_quantum: one.post_quantum,
-        days_left: one.days_left,
-        ends_soon: one.ends_soon,
-      });
-    let tls = snapshot.config.listeners.iter().filter_map(|listener| {
-      let numbers = snapshot.tls.get(listener.address)?.counts.numbers();
-      Some(TlsStatus {
-        address: listener.address,
-        connections: numbers.all,
-        post_quantum: numbers.post_quantum,
-        http3: self.alt_svc(listener.address).is_some(),
-      })
-    });
-    let has_server = |name: &str| {
-      pools.iter().any(|pool| {
-        pool.name == name
-          && pool
-            .servers
-            .iter()
-            .any(|server| !matches!(server.state, "down" | "offline"))
-      })
-    };
-    let numbers = |name: &Name| {
-      let counters = snapshot.counters(name);
-      counters
-        .map(|counters| counters.numbers())
-        .unwrap_or_default()
-    };
-    let streams = snapshot.config.streams.iter().map(|stream| {
-      let (active, requests, refused) = numbers(&stream.name);
-      let pool = stream.pool.as_ref();
-      VirtualServerStatus {
-        name: stream.name.to_string(),
-        protocol: stream.protocol.name(),
-        listen: stream.listen.clone(),
-        state: match (stream.enabled, pool.map(|pool| has_server(pool.as_str()))) {
-          (false, _) => "off",
-          (true, Some(false)) => "down",
-          _ => "up",
-        },
-        active,
-        requests,
-        refused,
-      }
-    });
-    let virtual_servers = snapshot
-      .config
-      .virtual_servers
-      .iter()
-      .map(|server| {
-        let (active, requests, refused) = numbers(&server.name);
-        VirtualServerStatus {
-          name: server.name.to_string(),
-          protocol: "http",
-          listen: server.listen.clone(),
-          state: if !server.enabled {
-            "off"
-          } else if server
-            .routes
-            .iter()
-            .filter_map(|route| route.pool.as_ref())
-            .all(|pool| has_server(pool.as_str()))
-          {
-            "up"
-          } else {
-            "down"
-          },
-          active,
-          requests,
-          refused,
-        }
-      })
-      .chain(streams)
-      .collect();
-    let sign_ins = snapshot.config.sign_ins.iter().filter_map(|one| {
-      Some(SignInStatus {
-        name: one.name.to_string(),
-        issuer: one.issuer.address.clone(),
-        sessions: snapshot.access.sign_ins.get(&one.name)?.it.count(),
-      })
-    });
-    let filters = snapshot.config.filters.iter().filter_map(|one| {
-      let part = snapshot.waf.filters.get(&one.name)?;
-      let (rules, operations) = part.it.size();
-      let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
-      Some(FilterStatus {
-        name: one.name.to_string(),
-        mode: match one.mode {
-          FilterMode::Watch => "watch",
-          FilterMode::Block => "block",
-        },
-        rules,
-        operations,
-        clean: read(&part.counts.clean),
-        found: read(&part.counts.found),
-        refused: read(&part.counts.refused),
-        unread: read(&part.counts.unread),
-        late: read(&part.counts.late),
-      })
-    });
-    Status {
-      filters: filters.collect(),
-      sign_ins: sign_ins.collect(),
+    let others = snapshot.others.get();
+    how(&View {
+      config: &snapshot.config,
+      tls: &snapshot.tls,
+      pools: &snapshot.pools,
+      http3_pools: snapshot.http3_pools(),
+      counters: &|name| Some(snapshot.counters(name)?.numbers()),
       caches: snapshot.caches().map(|cache| cache.status()).collect(),
-      webrtc: snapshot.doors.status(),
-      forward_proxies: snapshot.proxies.status(),
-      mqtt: snapshot.devices.status(),
-      ai: snapshot.models.status(),
-      mcp: snapshot.models.status_of_tools(),
-      certificates: certificates.collect(),
-      tls: tls.collect(),
-      virtual_servers,
-      pools,
-    }
+      access: &snapshot.access,
+      waf: &snapshot.waf,
+      plugins: &snapshot.plugins,
+      limiters: &snapshot.limiters,
+      doors: &snapshot.doors,
+      proxies: &snapshot.proxies,
+      devices: &snapshot.devices,
+      models: &snapshot.models,
+      dns: &snapshot.dns,
+      logs: &snapshot.observer.logs,
+      spans: &snapshot.observer.spans,
+      requests: snapshot.observer.requests(),
+      connections: snapshot.observer.connections(),
+      sessions: &snapshot.observer.sessions,
+      http3: &self.quic,
+      has_http3: &|address| self.alt_svc(address).is_some(),
+      udp_refused: self.udp_places.refused(),
+      members: others.map(|all| all.members()).unwrap_or_default(),
+    })
   }
 }
 

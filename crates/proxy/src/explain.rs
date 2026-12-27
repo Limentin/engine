@@ -41,8 +41,12 @@ pub fn explain(snapshot: &Arc<Snapshot>, question: Question) -> Result<Vec<Strin
     Some("http") => false,
     Some("tcp") => return explain_stream(&question, Protocol::Tcp),
     Some("udp") => return explain_stream(&question, Protocol::Udp),
+    Some("dns") => {
+      return limentin_streams::explain_dns(&**snapshot, &question.url, question.client);
+    }
     _ => {
-      let text = "write the whole address, such as https://example.com/path or tcp://db.test:5432";
+      let text = "write the whole address, such as https://example.com/path, tcp://db.test:5432 or \
+                  dns://127.0.0.1:53/www.example.com?type=AAAA";
       return Err(text.to_owned());
     }
   };

@@ -4,6 +4,7 @@ pub mod access;
 pub mod admin;
 pub mod ai;
 pub mod cluster;
+pub mod dns;
 pub mod filter;
 pub mod forward;
 pub mod mqtt;
@@ -18,6 +19,7 @@ use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::ai::{Ai, Mcp, Provider};
+use crate::dns::{Dns, DnsZone, Site};
 use crate::forward::ForwardProxy;
 use crate::mqtt::Mqtt;
 use crate::rule::{Cache, Counter, Limiter, Plugin, Policy, Rule, Split, Table};
@@ -61,6 +63,12 @@ pub struct File {
   pub forward_proxies: Vec<ForwardProxy>,
   #[serde(default)]
   pub mqtt: Vec<Mqtt>,
+  #[serde(default)]
+  pub dns: Vec<Dns>,
+  #[serde(default)]
+  pub dns_zones: Vec<DnsZone>,
+  #[serde(default)]
+  pub sites: Vec<Site>,
   #[serde(default)]
   pub ai_providers: Vec<Provider>,
   #[serde(default)]
@@ -356,6 +364,7 @@ pub struct Route {
   pub mqtt: Option<String>,
   pub ai: Option<String>,
   pub mcp: Option<String>,
+  pub dns: Option<String>,
   #[serde(default)]
   pub admin: bool,
 }

@@ -2,7 +2,7 @@
 //! the rules make of it.
 
 use std::borrow::Cow;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use http::{HeaderMap, StatusCode};
 use limentin_base::{Name, QuietLog};
 use limentin_client::TlsFacts;
 use limentin_config::{Action, AnswerBody, Field, Protocol, Stream};
+use limentin_dns::Asked;
 use limentin_expression::{Facts, Found};
 use limentin_limits::caps::{Full, Inside};
 use limentin_stream::Hello;
@@ -28,6 +29,32 @@ pub struct Between {
   pub local: SocketAddr,
   pub client: SocketAddr,
   pub private_link: Option<String>,
+}
+
+/// What rules and logs know about a DNS question.
+#[derive(Clone, Debug)]
+pub struct DnsFacts {
+  /// In small letters and without the dot at the end.
+  pub name: String,
+  /// Such as `AAAA`.
+  pub kind: String,
+  /// The network that a resolver asks for, or whoever sent the question.
+  pub client: IpAddr,
+  /// The code of the answer.
+  pub answer: Option<String>,
+  pub from: Option<&'static str>,
+}
+
+impl DnsFacts {
+  pub fn of(asked: &Asked, client: IpAddr) -> Self {
+    Self {
+      name: asked.host(),
+      kind: asked.rtype.to_string(),
+      client: asked.subnet().unwrap_or(client),
+      answer: None,
+      from: None,
+    }
+  }
 }
 
 /// When it goes, the connection is over, and the logs hear about it.
@@ -50,6 +77,8 @@ pub struct Talk {
   pub received: u64,
   pub sent: u64,
   pub finished: bool,
+  /// For a question to `[[dns]]`.
+  pub dns: Option<DnsFacts>,
   request_id: OnceLock<String>,
   random: OnceLock<u32>,
 }
@@ -76,7 +105,13 @@ impl Facts for Seen<'_> {
     let tls = talk.tls.as_ref();
     let identity = tls.and_then(|tls| tls.identity.as_ref());
     let hello = talk.hello.as_ref();
+    let dns = talk.dns.as_ref();
     Some(match field {
+      Field::DnsName => Cow::Borrowed(dns?.name.as_str()),
+      Field::DnsType => Cow::Borrowed(dns?.kind.as_str()),
+      Field::DnsClient => Cow::Owned(dns?.client.to_canonical().to_string()),
+      Field::DnsAnswer => Cow::Borrowed(dns?.answer.as_deref()?),
+      Field::DnsFrom => Cow::Borrowed(dns?.from?),
       Field::VirtualServer => Cow::Borrowed(talk.stream.as_str()),
       Field::Protocol => Cow::Borrowed(talk.protocol.name()),
       Field::Client => Cow::Owned(talk.between.client.ip().to_canonical().to_string()),
@@ -144,6 +179,7 @@ impl Talk {
       received: 0,
       sent: 0,
       finished: false,
+      dns: None,
       request_id: OnceLock::new(),
       random: OnceLock::new(),
     }
@@ -160,7 +196,18 @@ impl Talk {
     let talk = self;
     let host = talk.tls.as_ref().and_then(|tls| tls.host.as_deref());
     let hello = talk.hello.as_ref();
+    let dns = talk.dns.as_ref();
+    let dns = dns.map(|dns| {
+      json!({
+        "name": dns.name,
+        "type": dns.kind,
+        "client": dns.client.to_string(),
+        "answer": dns.answer,
+        "from": dns.from,
+      })
+    });
     json!({
+      "dns": dns,
       "id": talk.id(),
       "client": talk.between.client.to_string(),
       "stream": talk.stream.as_str(),

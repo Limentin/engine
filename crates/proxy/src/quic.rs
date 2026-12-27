@@ -104,23 +104,6 @@ pub fn announcements(
   all.filter_map(announce).collect()
 }
 
-/// What all HTTP/3 connections did since the start.
-#[derive(Default)]
-pub struct Counts {
-  pub active: AtomicU64,
-  pub connections: AtomicU64,
-  /// Because of a limit.
-  pub refused: AtomicU64,
-  /// Those that had to show their address first.
-  pub checked: AtomicU64,
-  /// Requests that came with the first packet.
-  pub early_requests: AtomicU64,
-  /// Changes to another network.
-  pub moves: AtomicU64,
-  pub sent_packets: AtomicU64,
-  pub lost_packets: AtomicU64,
-}
-
 fn count(number: &AtomicU64) {
   number.fetch_add(1, Ordering::Relaxed);
 }

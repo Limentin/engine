@@ -42,6 +42,8 @@ pub struct SharedAddress {
   pub interface: String,
   /// The gateway that has it whenever it is there. Otherwise it stays where it is.
   pub first: Option<Name>,
+  /// Those that can have it, such as all of one site. None means all.
+  pub gateways: Vec<Name>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,16 +201,29 @@ fn check_addresses(all: Vec<file::SharedAddress>, members: &Members) -> Result<V
     let first = one.first.as_deref();
     let first = first.map(|first| check_name("cluster: first", first));
     let first = first.transpose()?;
-    if let (Some(first), Members::Listed(members)) = (&first, members)
-      && members.iter().all(|(name, _)| name != first)
+    let gateways = one.gateways.iter();
+    let gateways = gateways.map(|name| check_name("cluster: gateways", name));
+    let gateways = gateways.collect::<Result<Vec<_>>>()?;
+    if let Members::Listed(members) = members {
+      let is_member = |name: &Name| members.iter().any(|(member, _)| member == name);
+      if let Some(stranger) = first.iter().chain(&gateways).find(|name| !is_member(name)) {
+        return wrong(format!("cluster: {address}: {stranger} is no member"));
+      }
+    }
+    if let Some(first) = &first
+      && !gateways.is_empty()
+      && !gateways.contains(first)
     {
-      return wrong(format!("cluster: {address}: {first} is no member"));
+      return wrong(format!(
+        "cluster: {address}: {first} is first, but not one of its gateways"
+      ));
     }
     checked.push(SharedAddress {
       address,
       prefix,
       interface: one.interface,
       first,
+      gateways,
     });
   }
   Ok(checked)
@@ -281,6 +296,14 @@ mod tests {
       ("192.0.2.1", "size of its network"),
       ("192.0.2.1/33", "size of its network"),
       ("192.0.2.1/24\", first = \"c", "c is no member"),
+      (
+        "192.0.2.1/24\", gateways = [\"c\"], first = \"a",
+        "c is no member",
+      ),
+      (
+        "192.0.2.1/24\", gateways = [\"b\"], first = \"a",
+        "not one of its gateways",
+      ),
     ] {
       let more = format!("addresses = [{{ interface = \"eth0\", address = \"{address}\" }}]");
       let text = TEXT.replace("[admin]", &format!("{more}\n[admin]"));

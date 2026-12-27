@@ -13,6 +13,7 @@ use limentin_models::Models;
 use limentin_quic::{Elsewhere, Moved, Ports};
 use limentin_rules::{TableChange, Tables};
 use limentin_stream::Sockets;
+use limentin_streams::Dns;
 use limentin_tls::Tls;
 use limentin_upstream::Pools;
 use limentin_webrtc::CallNews;
@@ -97,6 +98,11 @@ impl Parts {
   #[must_use]
   pub fn tls(&self) -> &Tls {
     &self.0.tls
+  }
+
+  #[must_use]
+  pub fn dns(&self) -> &Dns {
+    &self.0.dns
   }
 
   #[must_use]

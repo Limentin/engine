@@ -289,6 +289,7 @@ pub(crate) mod tests {
       ("path ~ 5", "a text in quotes"),
       ("status > 'many'", "a number"),
       ("client in ['10.0.0.1/8']", "address"),
+      ("dns.client in ['10.0.0.1/8']", "address"),
       ("client in []", "at least one"),
       ("header.", "a name after the dot"),
       ("method & path", "'&'"),

@@ -209,6 +209,7 @@ mod tests {
       prefix: 24,
       interface: "eth0".to_owned(),
       first: None,
+      gateways: Vec::new(),
     }
   }
 

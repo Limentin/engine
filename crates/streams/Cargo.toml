@@ -6,12 +6,15 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 fastrand.workspace = true
+getrandom.workspace = true
 http.workspace = true
 limentin-base.workspace = true
 limentin-client.workspace = true
 limentin-config.workspace = true
+limentin-dns.workspace = true
 limentin-expression.workspace = true
 limentin-limits.workspace = true
 limentin-plugin-host.workspace = true

@@ -1,7 +1,7 @@
 //! `WebTransport` sessions: from the request that asks for one to the line in the log at its end.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use http::request::Parts;
@@ -13,6 +13,7 @@ use limentin_http::{hold, limit_idle};
 use limentin_quic::{
   Meter, Offer, Opened, Session, SessionEnd, SessionLimits, SessionNumbers, carry,
 };
+use limentin_status::SessionTotals;
 use limentin_upstream::{Ask, Taken, shape_http2};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
@@ -22,19 +23,11 @@ use crate::exchange::Way;
 use crate::reply::{Failure, From, Reply};
 use crate::visit::Visit;
 
-/// All sessions since the start.
-#[derive(Default)]
-pub struct Totals {
-  pub active: AtomicU64,
-  pub sessions: AtomicU64,
-  pub numbers: Arc<SessionNumbers>,
-}
-
 /// One that is open.
-struct Active(Arc<Totals>);
+struct Active(Arc<SessionTotals>);
 
 impl Active {
-  fn new(totals: Arc<Totals>) -> Self {
+  fn new(totals: Arc<SessionTotals>) -> Self {
     totals.active.fetch_add(1, Ordering::Relaxed);
     totals.sessions.fetch_add(1, Ordering::Relaxed);
     Self(totals)

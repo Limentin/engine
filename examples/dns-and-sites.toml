@@ -1,0 +1,142 @@
+# Answers DNS questions: for a zone of our own, with names that lead to one of two sites, and for
+# all other names by asking other servers. The file is the same on both gateways:
+#   limentin run dns-and-sites.toml --name paris-1
+
+# --- The gateways know from each other whether their site works ---
+
+[cluster]
+secret_file = "/etc/limentin/cluster-secret"
+members = [
+  { name = "paris-1", address = "192.0.2.1:7946", values = { public = "192.0.2.1", inside = "10.33.0.1", shop = "10.33.0.10:8080" } },
+  { name = "montreal-1", address = "198.51.100.1:7946", values = { public = "198.51.100.1", inside = "10.1.0.1", shop = "10.1.0.10:8080" } },
+]
+
+# A place where the service runs. It is up while one of its gateways is here and has a server in all
+# of these pools. Without `gateways`, this gateway checks the pools by itself.
+[[sites]]
+name = "paris"
+addresses = ["192.0.2.1", "2001:db8:33::1"]
+gateways = ["paris-1"]
+pools = ["shop"]
+# enabled = false                  # nobody is sent there any more, such as before a repair
+
+[[sites]]
+name = "montreal"
+addresses = ["198.51.100.1", "2001:db8:1::1"]
+gateways = ["montreal-1"]
+pools = ["shop"]
+
+# --- A zone that these gateways answer for ---
+
+[[dns_zones]]
+name = "shop.example"
+name_servers = ["ns1.shop.example", "ns2.shop.example"]
+contact = "hostmaster@shop.example"
+# As in a zone file. `file` takes the path of one instead. It is read again when it changes.
+records = '''
+ns1   A     192.0.2.1
+ns2   A     198.51.100.1
+@     MX    10 mail.example.net.
+@     TXT   "v=spf1 -all"
+www   CNAME shop.example.
+'''
+# Names that lead to sites. Of those that are up, the ones win whose condition holds, then those
+# without one. Of these, the smallest `group`, and then clients are shared out by `weight`.
+names = [
+  { name = "@", seconds = 30, https = ["h3", "h2"], sites = [
+    { site = "paris", when = "table.continent == 'EU'" },
+    { site = "paris", weight = 3 },
+    { site = "montreal", weight = 1 },
+  ] },
+  { name = "api", seconds = 10, stay = true, answers = 2, sites = [
+    "paris",
+    { site = "montreal", group = 1 },
+  ] },
+]
+
+# Where a network is, from a MaxMind file. `dns.client` is the network of the client if its resolver
+# says so, and otherwise the resolver.
+[[tables]]
+name = "continent"
+kind = "place"
+by = "${dns.client}"
+file = "/etc/limentin/GeoLite2-Country.mmdb"
+value = "continent.code"
+
+# --- Who answers questions, and where ---
+
+[[dns]]
+name = "public"
+listen = "${gateway.public}:53"    # UDP and TCP
+zones = ["shop.example"]
+# The same answer over UDP to one network. More than that gets "ask over TCP", so that nobody can
+# send us questions in the name of a victim.
+same_answers_per_second = 20
+
+[[dns]]
+name = "office"
+listen = ["${gateway.inside}:53", "${gateway.inside}:853"]
+pool = "resolvers"
+# Who may ask for names that aren't ours. Without this: all addresses that aren't public.
+clients = ["10.0.0.0/8"]
+answer_timeout_ms = 800
+cache = { memory_mb = 64, least_seconds = 5, most_seconds = 3600, stale_seconds = 86400 }
+rules = [
+  { when = "dns.name == 'printer.office.example'", answer = { text = "10.33.0.77" } },
+  { when = "dns.name ends_with '.ads.example'", answer = { text = "NXDOMAIN" } },
+  { when = "dns.name ends_with '.lab.example'", pool = "lab" },
+  { limit = "questions" },
+]
+
+[[limiters]]
+name = "questions"
+by = "client"
+requests = 50
+burst = 200
+
+# With `tls`, they are asked over TLS. Without it, over UDP, and over TCP when that is too short.
+[[pools]]
+name = "resolvers"
+servers = ["9.9.9.9:853", "149.112.112.112:853"]
+tls = { name = "dns.quad9.net" }
+
+[[pools]]
+name = "lab"
+servers = ["10.33.9.53:53"]
+health = { dns = "lab.example" }
+
+# --- DNS over TLS at port 853, and over HTTPS at /dns-query ---
+
+[[listeners]]
+address = "${gateway.inside}:853"
+tls = { certificates = ["shop"] }
+
+[[listeners]]
+address = "${gateway.public}:443"
+tls = { certificates = ["shop"] }
+
+[[certificates]]
+name = "shop"
+certificate = "/etc/limentin/shop.pem"
+key = "/etc/limentin/shop.key"
+
+[[virtual_servers]]
+name = "shop"
+listen = "${gateway.public}:443"
+hosts = ["shop.example"]
+routes = [
+  { path = "/", pool = "shop" },
+  { path = "/dns-query", dns = "public" },
+]
+
+[[pools]]
+name = "shop"
+servers = ["${gateway.shop}"]
+health = { path = "/health", interval_seconds = 1, timeout_seconds = 1, fall = 2 }
+
+# --- What was asked ---
+
+[[access_logs]]
+virtual_servers = ["public", "office"]
+file = "/var/log/limentin/dns.log"
+fields = { time = "${time.stamp}", client = "${dns.client}", name = "${dns.name}", type = "${dns.type}", answer = "${dns.answer}", from = "${dns.from}", ms = "${duration_ms}" }
