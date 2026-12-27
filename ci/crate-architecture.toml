@@ -32,7 +32,7 @@ name = "limentin-config-file"
 path = "crates/config-file"
 layer = "foundation"
 allowed_internal_dependencies = []
-allowed_external_dependencies = ["serde", "toml"]
+allowed_external_dependencies = ["schemars", "serde", "serde_json", "toml"]
 
 [[packages]]
 name = "limentin-address"
@@ -273,6 +273,13 @@ path = "crates/nginx-import"
 layer = "part"
 allowed_internal_dependencies = ["limentin-config"]
 allowed_external_dependencies = ["toml"]
+
+[[packages]]
+name = "limentin-templates"
+path = "crates/templates"
+layer = "part"
+allowed_internal_dependencies = ["limentin-config"]
+allowed_external_dependencies = []
 
 [[packages]]
 name = "limentin-compare"
@@ -538,12 +545,19 @@ allowed_external_dependencies = ["bytes", "rustix", "serde", "serde_json", "toki
 name = "limentin-admin"
 path = "crates/admin"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-proxy", "limentin-share"]
+allowed_internal_dependencies = [
+  "limentin-base",
+  "limentin-config",
+  "limentin-proxy",
+  "limentin-request",
+  "limentin-share",
+]
 allowed_external_dependencies = [
   "aws-lc-rs",
   "base64",
   "bytes",
   "fastrand",
+  "getrandom",
   "http",
   "http-body-util",
   "hyper",
@@ -567,5 +581,6 @@ allowed_internal_dependencies = [
   "limentin-config",
   "limentin-dns",
   "limentin-nginx-import",
+  "limentin-templates",
 ]
 allowed_external_dependencies = ["http", "mimalloc", "nix", "serde_json", "tokio"]

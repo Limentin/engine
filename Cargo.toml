@@ -54,6 +54,7 @@ quinn-udp = { version = "0.6", default-features = false }
 regex = "1"
 pnet_datalink = "0.35"
 rustix = { version = "1", features = ["fs", "net"] }
+schemars = { version = "1", features = ["preserve_order"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 serde_json = { version = "1", features = ["raw_value"] }
@@ -111,6 +112,7 @@ limentin-share = { path = "crates/share" }
 limentin-status = { path = "crates/status" }
 limentin-stream = { path = "crates/stream" }
 limentin-streams = { path = "crates/streams" }
+limentin-templates = { path = "crates/templates" }
 limentin-tls = { path = "crates/tls" }
 limentin-tunnels = { path = "crates/tunnels" }
 limentin-upstream = { path = "crates/upstream" }

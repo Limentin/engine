@@ -7,6 +7,8 @@ Limentin, the gateway: one Rust workspace, one program.
 ```bash
 cargo test -p limentin-base name          # while you work: the narrowest test
 python3 scripts/check_crates.py          # after a change to a Cargo.toml or the manifest
+guide/options.py                         # after a change to an option or its description
+LIMENTIN=target/debug/limentin guide/test/pages.py   # after a change to the guide
 ./check.sh                               # once, before you push: CI runs the same
 ```
 
@@ -17,7 +19,7 @@ python3 scripts/check_crates.py          # after a change to a Cargo.toml or the
 | Layer | Crates, once their code exists | Holds |
 |---|---|---|
 | Foundation | `base`, `request`, `expression`, `config-file`, `config-rules`, `config`, `tls` | Names and errors, the request model, the language of the rules, the config as it is written, the rules with what they use, the config model, certificates |
-| Part | `http`, `client`, `upstream`, `rules`, `limits`, `access`, `observe`, `acme`, `authority`, `stream`, `quic`, `webrtc`, `plugin-host`, `cache`, `files`, `waf`, `forward`, `mqtt`, `ai`, `cluster`, `address`, `dns`, `fastcgi`, `nginx-import`, `compare` | Protocols, the real address of a client, pools and health checks, matching and tables, limits and counters, who may come in (passwords, sign-in, tokens, keys, links) and credentials for backends, logs with metrics and traces, certificates that the gateway gets by itself, a private authority for the command line, TCP and UDP that isn't HTTP, QUIC with HTTP/3, WebRTC packets and sessions, the sandbox for plugins, answers that are kept, files from disk, attacks and bots, who may go out where, the packets of MQTT, what is said to AI models and their tools, the talk between gateways, addresses of this computer that come and go, DNS questions with zones, answers and sites, servers for scripts, the config of NGINX as one of ours, the answers of two gateways side by side |
+| Part | `http`, `client`, `upstream`, `rules`, `limits`, `access`, `observe`, `acme`, `authority`, `stream`, `quic`, `webrtc`, `plugin-host`, `cache`, `files`, `waf`, `forward`, `mqtt`, `ai`, `cluster`, `address`, `dns`, `fastcgi`, `nginx-import`, `compare`, `templates` | Protocols, the real address of a client, pools and health checks, matching and tables, limits and counters, who may come in (passwords, sign-in, tokens, keys, links) and credentials for backends, logs with metrics and traces, certificates that the gateway gets by itself, a private authority for the command line, TCP and UDP that isn't HTTP, QUIC with HTTP/3, WebRTC packets and sessions, the sandbox for plugins, answers that are kept, files from disk, attacks and bots, who may go out where, the packets of MQTT, what is said to AI models and their tools, the talk between gateways, addresses of this computer that come and go, DNS questions with zones, answers and sites, servers for scripts, the config of NGINX as one of ours, the answers of two gateways side by side, configs to begin with |
 | Assembly | `calls`, `tunnels`, `devices`, `streams`, `models`, `share`, `status`, `proxy`, `admin` | The packets of WebRTC calls, the connections of forward proxies, connected devices with their brokers, connections and sessions that aren't HTTP, who answers for a model, what gateways tell each other and hand over, the status and the metrics, the request path and the listeners, the config API |
 | Composition | `limentin` | The command line. Wiring only |
 
@@ -58,6 +60,13 @@ A part never uses another part. An outside library is listed in the manifest for
 - Unit tests are in one `mod tests` at the end of each source file. Each test checks one rule and its name says which.
 - Everything that reads bytes from the network also gets tests with cut, oversized and malformed input.
 - A test of something that must be refused also shows that the same input gets through without the check.
+
+- After a change to what reads bytes of strangers, run `fuzz/run.sh <target>`. What it finds becomes a unit test.
+- After a change to the guide's first three chapters or to `packaging/`, run `guide/test/walk.sh` or `packaging/try.sh`. Both need Docker and a package (`packaging/program.sh`, then `packaging/package.sh`).
+
+## Guide
+
+`guide/` is for people who use Limentin and don't know its code. Every config in it is checked, so it is a whole file or a part that `guide/test/pages.py` can fit into one. The pages in `guide/options` are made from the descriptions in `config-file`: write those for the same people.
 
 ## Commits
 

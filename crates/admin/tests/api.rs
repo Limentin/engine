@@ -102,6 +102,68 @@ servers = ["127.0.0.1:1", "127.0.0.1:2"]
   }
 
   #[tokio::test]
+  async fn a_part_can_be_read_written_and_removed() {
+    let folder = Folder::new("parts");
+    let socket = folder.socket();
+    let _api = open(start(&folder).await, &socket).await.expect("an API");
+    let there = ask(&socket, "GET", "/config/pools/web", "").await;
+    assert!(there.expect("the pool").contains("127.0.0.1:2"));
+
+    let pool = r#"{ "servers": ["127.0.0.1:3"], "balance": "random" }"#;
+    let done = ask(&socket, "PUT", "/config/pools/spare", pool).await;
+    assert!(done.expect("a change").contains("\"version\":2"));
+    let there = ask(&socket, "GET", "/config/pools/spare", "").await;
+    assert!(there.expect("the pool").contains("random"));
+    let status = ask(&socket, "GET", "/status", "").await.expect("a status");
+    assert!(
+      status.contains("spare") && status.contains("\"saved\":false"),
+      "{status}"
+    );
+
+    let all = ask(&socket, "GET", "/config?format=json", "").await;
+    let all: serde_json::Value = serde_json::from_str(&all.expect("a config")).expect("JSON");
+    assert_eq!(all["pools"][1]["balance"], "random");
+
+    let tried = ask(&socket, "PUT", "/config/pools/other?try", pool).await;
+    assert!(tried.expect("a config").contains("\"other\""));
+    ask(&socket, "GET", "/config/pools/other", "")
+      .await
+      .expect_err("it was only a try");
+    let refused = ask(&socket, "DELETE", "/config/pools/web?try", "").await;
+    assert!(refused.expect_err("it is in use").contains("web"));
+    let me = ask(&socket, "GET", "/me", "").await.expect("an answer");
+    assert!(me.contains("\"role\":\"admin\""), "{me}");
+
+    // The address of a listener needs an encoding in a path.
+    let options = r#"{ "backlog": 100 }"#;
+    let path = "/config/listeners/%5B::1%5D:18999";
+    ask(&socket, "PUT", path, options)
+      .await
+      .expect_err("nobody listens there");
+    ask(&socket, "PUT", "/config/limits", r#"{ "connections": 50 }"#)
+      .await
+      .expect("a change");
+    let config = ask(&socket, "GET", "/config", "")
+      .await
+      .expect("the config");
+    assert!(config.starts_with("# The shop.\n"), "{config}");
+    assert!(config.contains("connections = 50"), "{config}");
+
+    let refused = ask(&socket, "DELETE", "/config/pools/web", "").await;
+    assert!(refused.expect_err("it is in use").contains("web"));
+    ask(&socket, "DELETE", "/config/pools/spare", "")
+      .await
+      .expect("a change");
+    ask(&socket, "GET", "/config/pools/spare", "")
+      .await
+      .expect_err("it is gone");
+    let schema = ask(&socket, "GET", "/schema", "")
+      .await
+      .expect("the schema");
+    assert!(schema.contains("virtual_servers"));
+  }
+
+  #[tokio::test]
   async fn a_wrong_config_changes_nothing() {
     let folder = Folder::new("wrong");
     let socket = folder.socket();

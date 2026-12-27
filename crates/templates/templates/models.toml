@@ -1,0 +1,46 @@
+#: AI models on your own servers, for programs that talk as they would to OpenAI.
+#: to...: servers with vLLM, SGLang or llama.cpp, such as 10.0.0.11:8000
+#: model: the name that the model has there, such as qwen3-32b
+#: listen = 127.0.0.1:18473: where the gateway listens. Put TLS on it before others can reach it
+#: keys = /etc/limentin/model-keys: the file with the lines that `limentin key <name>` writes
+
+[[virtual_servers]]
+name = "models"
+listen = "<listen>"
+rules = [{ api_key = "programs" }]
+routes = [{ path = "/v1", ai = "models" }]
+
+[[api_keys]]
+name = "programs"
+file = "<keys>"
+# Where programs for OpenAI put their key.
+from = "${header.authorization}"
+
+[[ai]]
+name = "models"
+usage_file = "/var/lib/limentin/model-usage.json"
+
+# Programs ask for `chat`, so that another model can take its place without a change there.
+[[ai.models]]
+name = "chat"
+aliases = ["gpt-*"]
+to = [{ provider = "own", model = "<model>" }]
+
+[[ai.budgets]]
+name = "each-day"
+by = "${user}"
+tokens = 2_000_000
+per = "day"
+
+# The gateway asks there how busy each server is, and chooses the one that will be done first.
+[[ai_providers]]
+name = "own"
+pool = "models"
+load_path = "/metrics"
+
+[[pools]]
+name = "models"
+servers = ["<to...>"]
+
+[admin]
+socket = "/run/limentin/admin.sock"

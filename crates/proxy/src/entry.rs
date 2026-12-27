@@ -15,7 +15,7 @@ use limentin_config::{
   Cors, Field, Origin, Period, SecurityHeaders, SignedLink, Template, VirtualServer,
 };
 use limentin_expression::Found;
-use limentin_http::full;
+use limentin_http::{full, take_out};
 
 use crate::reply::{Failure, Reply, plain_answer};
 use crate::visit::Visit;
@@ -589,6 +589,7 @@ pub async fn add_credentials(
     let text = "the gateway can't get in at the backend now";
     Failure::new(StatusCode::BAD_GATEWAY, text)
   })?;
+  take_out(headers, &part.it.config.header);
   headers.insert(&part.it.config.header, value);
   Ok(())
 }

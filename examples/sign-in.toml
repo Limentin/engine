@@ -6,55 +6,70 @@
 name = "wiki"
 hosts = ["wiki.example.com"]
 listen = "127.0.0.1:18473"
-rules = [
-  # Headers that every page should have. An answer that has one already keeps its own.
-  { security_headers = {
-    https_only_days = 365,                        # 0: leaves it out
-    frames = "SAMEORIGIN",                        # who may show the page in a frame
-    referrer = "strict-origin-when-cross-origin",
-    content = "default-src 'self'",               # Content-Security-Policy, left out by itself
-    features = "camera=()",                       # Permissions-Policy, left out by itself
-  } },
-  # Refuses forms and WebSockets of other websites.
-  { csrf = { trusted = ["https://shop.example.com"] } },
-  # The name of the sign-in is enough. An application behind it needs no sign-in of its own.
-  { sign_in = "staff", headers = { set = {
-    X-User = "${user}",
-    X-Team = "${identity.team}",                  # any value that the provider sends
-  } } },
-  { when = "path starts_with '/admin' and identity.team != 'it'",
-    answer = { status = 403, text = "only for the IT team" } },
-  # Looks who it is, but lets everybody in:
-  # { sign_in = { in = "staff", optional = true } },
-  { credentials = "wiki" },
-]
 routes = [{ path = "/", pool = "wiki" }]
+
+# Headers that every page should have. An answer that has one already keeps its own.
+[[virtual_servers.rules]]
+[virtual_servers.rules.security_headers]
+https_only_days = 365                             # 0: leaves it out
+frames = "SAMEORIGIN"                             # who may show the page in a frame
+referrer = "strict-origin-when-cross-origin"
+content = "default-src 'self'"                    # Content-Security-Policy, left out by itself
+features = "camera=()"                            # Permissions-Policy, left out by itself
+
+# Refuses forms and WebSockets of other websites.
+[[virtual_servers.rules]]
+csrf = { trusted = ["https://shop.example.com"] }
+
+# The name of the sign-in is enough. An application behind it needs no sign-in of its own.
+[[virtual_servers.rules]]
+sign_in = "staff"
+# sign_in = { in = "staff", optional = true }     # looks who it is, but lets everybody in
+[virtual_servers.rules.headers.set]
+X-User = "${user}"
+X-Team = "${identity.team}"                       # any value that the provider sends
+
+[[virtual_servers.rules]]
+when = "path starts_with '/admin' and identity.team != 'it'"
+answer = { status = 403, text = "only for the IT team" }
+
+[[virtual_servers.rules]]
+credentials = "wiki"
 
 [[virtual_servers]]
 name = "api"
 hosts = ["api.example.com"]
 listen = "127.0.0.1:18473"
-rules = [
-  # Which websites may read the answers in a browser. It comes before everything that asks who it is.
-  { cors = {
-    origins = ["https://app.example.com", "https://*.example.org"],
-    methods = ["GET", "POST", "PUT", "PATCH", "DELETE"],
-    headers = ["Authorization", "Content-Type"],
-    show_headers = ["RateLimit"],
-    credentials = false,                          # true: with the cookies of the visitor
-    seconds = 600,                                # how long a browser remembers it
-  } },
-  { when = "path starts_with '/partners/'", api_key = "partners" },
-  { when = "path starts_with '/v1/'", token = "api" },
-  { when = "path starts_with '/v1/orders' and token.role != 'buyer'",
-    answer = { status = 403, text = "only for buyers" } },
-  # `limentin sign <secret file> <address> <minutes>` makes a link.
-  { when = "path starts_with '/files/'", signed_link = {
-    secret_file = "/etc/limentin/links",
-    # for = "${client}",                          # only good from one address
-  } },
-]
 routes = [{ path = "/", pool = "wiki" }]
+
+# Which websites may read the answers in a browser. It comes before everything that asks who it is.
+[[virtual_servers.rules]]
+[virtual_servers.rules.cors]
+origins = ["https://app.example.com", "https://*.example.org"]
+methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+headers = ["Authorization", "Content-Type"]
+show_headers = ["RateLimit"]
+credentials = false                               # true: with the cookies of the visitor
+seconds = 600                                     # how long a browser remembers it
+
+[[virtual_servers.rules]]
+when = "path starts_with '/partners/'"
+api_key = "partners"
+
+[[virtual_servers.rules]]
+when = "path starts_with '/v1/'"
+token = "api"
+
+[[virtual_servers.rules]]
+when = "path starts_with '/v1/orders' and token.role != 'buyer'"
+answer = { status = 403, text = "only for buyers" }
+
+# `limentin sign <secret file> <address> <minutes>` makes a link.
+[[virtual_servers.rules]]
+when = "path starts_with '/files/'"
+[virtual_servers.rules.signed_link]
+secret_file = "/etc/limentin/links"
+# for = "${client}"                               # only good from one address
 
 [[pools]]
 name = "wiki"

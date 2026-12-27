@@ -1,3 +1,4 @@
+use std::io::{Error, ErrorKind};
 use std::path::Path;
 
 use bytes::Bytes;
@@ -6,6 +7,17 @@ use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use tokio::net::UnixStream;
+
+fn no_gateway(socket: &Path, error: &Error) -> String {
+  let hint = match error.kind() {
+    ErrorKind::PermissionDenied => "only root and the user of the gateway may, so try it with sudo",
+    ErrorKind::NotFound | ErrorKind::ConnectionRefused => {
+      "no gateway runs here, or its config names another socket under [admin]"
+    }
+    _ => return format!("{}: {error}", socket.display()),
+  };
+  format!("{}: {error}\n{hint}", socket.display())
+}
 
 /// Sends one request to the config API of a running gateway and returns its answer.
 ///
@@ -19,7 +31,7 @@ pub async fn call(
 ) -> Result<String, String> {
   let stream = UnixStream::connect(socket)
     .await
-    .map_err(|error| format!("{}: {error}", socket.display()))?;
+    .map_err(|error| no_gateway(socket, &error))?;
   let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
     .await
     .map_err(|error| error.to_string())?;

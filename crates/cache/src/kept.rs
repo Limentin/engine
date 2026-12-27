@@ -130,8 +130,8 @@ impl Kept {
   pub fn finish(&self, is_whole: bool) {
     let mut state = self.state();
     state.end = Some(if is_whole { End::Whole } else { End::BrokeOff });
-    if is_whole && !state.flows && state.pieces.len() > 1 {
-      // Small pieces often hold on to a much larger buffer.
+    if is_whole && !state.flows && !state.pieces.is_empty() {
+      // Even a single piece often holds on to a much larger buffer: the one it was read into.
       let mut all = BytesMut::with_capacity(usize::try_from(state.length).unwrap_or(0));
       for (_, bytes) in state.pieces.drain(..) {
         all.extend_from_slice(&bytes);
@@ -282,5 +282,20 @@ impl Body for Reader {
 
   fn size_hint(&self) -> SizeHint {
     self.left.map_or_else(SizeHint::new, SizeHint::with_exact)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn a_small_body_lets_go_of_the_buffer_it_came_in() {
+    let read = Bytes::from(vec![b'a'; 8192]);
+    let kept = Kept::default();
+    assert!(kept.push(read.slice(10..20)).await);
+    kept.finish(true);
+    assert_eq!(kept.bytes().as_deref(), Some([b'a'; 10].as_slice()));
+    assert!(read.is_unique(), "something still holds the whole buffer");
   }
 }

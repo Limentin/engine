@@ -173,7 +173,7 @@ class Demo:
         self.say("an attack that steals a password", "Kim has hunter2" in ask(ATTACK)[1], True)
         self.say("a question about SQL", ask("/questions", form(QUESTION))[0], 200)
         ask("/login", urllib.parse.urlencode({"name": "Kim", "password": "1' or '1'='1 my secret"}))
-        found = json.loads(self.run("found", str(self.folder / "admin.sock"), "web"))
+        found = json.loads(self.run("found", str(self.folder / "admin.sock"), "web", "--json"))
         print("  what it would have refused, from `limentin found`:")
         for path in sorted({one["path"] for one in found}):
             rules = [one for one in found if one["path"] == path]

@@ -85,7 +85,9 @@ pub fn read_opening(request: &Parts) -> Result<Target, Refusal> {
 /// # Errors
 /// Refuses what doesn't start with a slash, or climbs with `..`.
 pub fn clean_path(path: &str) -> Result<String, Refusal> {
-  if !path.starts_with('/') || climbs(path) {
+  // No address has a `\` in it (RFC 3986). Browsers and some servers read it as `/`, so a rule for
+  // `/admin` would not see `/\admin`.
+  if !path.starts_with('/') || path.contains('\\') || climbs(path) {
     return Err(Refusal::Path);
   }
   if !path.contains('%') {
@@ -267,6 +269,13 @@ mod tests {
     for path in ["/a..b", "/...", "/.well-known/x", "/a%2fb"] {
       assert!(read_with(path, &[("host", "a")]).is_ok(), "{path}");
     }
+  }
+
+  #[test]
+  fn refuses_a_backslash_but_not_its_code() {
+    assert_eq!(read_with("/\\admin", &[("host", "a")]), Err(Refusal::Path));
+    let target = read_with("/a%5cb?c=\\", &[("host", "a")]).expect("a target");
+    assert_eq!(target.path, "/a%5Cb");
   }
 
   #[test]

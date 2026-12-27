@@ -1,0 +1,96 @@
+# Builds a version for all systems, tries the packages, signs them and prepares a release as a draft.
+# Nothing is public until somebody publishes the draft.
+#
+# The signatures say which commit and which workflow made a file. GitHub has them for repositories
+# that are public, and for private ones only with GitHub Enterprise Cloud.
+name: release
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  NFPM: v2.49.2
+  IMAGE: ghcr.io/limentin/limentin
+
+jobs:
+  console:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      # Fails when the tag and the version of the program differ.
+      - run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - uses: actions/checkout@v7
+        with:
+          repository: Limentin/ui
+          path: ui
+          ssh-key: ${{ secrets.UI_DEPLOY_KEY }}
+      - uses: actions/setup-node@v7
+        with: { node-version: 22 }
+      - run: corepack enable && pnpm install --frozen-lockfile && pnpm build
+        working-directory: ui
+      - uses: actions/upload-artifact@v7
+        with: { name: console, path: ui/dist, retention-days: 3 }
+
+  packages:
+    needs: console
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { name: console, path: console }
+      - uses: actions/setup-go@v7
+        if: runner.os == 'Linux'
+        with: { go-version: stable, cache: false }
+      - run: go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@$NFPM"
+        if: runner.os == 'Linux'
+      - run: rustup toolchain install
+      - run: |
+          PATH=$PATH:$HOME/go/bin
+          packaging/package.sh "${GITHUB_REF_NAME#v}" "$(packaging/program.sh | tail -1)" console
+      - run: packaging/try.sh
+        if: runner.os == 'Linux'
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.runner }}
+          path: target/packages/out/*
+          retention-days: 3
+
+  release:
+    needs: packages
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: { pattern: packages-*, path: out, merge-multiple: true }
+      - run: |
+          packaging/macos/formula.py "${GITHUB_REF_NAME#v}" out > limentin.rb
+          mv limentin.rb out/
+          cd out && sha256sum -- * > checksums.txt
+      - uses: actions/attest@v4
+        with: { subject-checksums: out/checksums.txt }
+      - run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env: { TOKEN: "${{ github.token }}" }
+      - id: image
+        run: packaging/image.sh --push "${GITHUB_REF_NAME#v}" "$IMAGE" out
+      - uses: actions/attest@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes out/*
+        env: { GH_TOKEN: "${{ github.token }}" }

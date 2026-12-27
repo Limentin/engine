@@ -203,7 +203,8 @@ mod tests {
       "",
     )
     .await;
-    let request = "GET /cookie HTTP/1.1\r\nX-Tag: 1\r\nX-Real: forged\r\nUser-Agent: me";
+    let request = "GET /cookie HTTP/1.1\r\nX-Tag: 1\r\nX-Real: forged\r\nX_Real: forged\r\n\
+      X_Forwarded-For: forged\r\nMy_Own: 1\r\nUser-Agent: me";
     let answer = all.ask(request, "").await;
     let got = all
       .main
@@ -212,6 +213,8 @@ mod tests {
       .expect("a request")
       .to_ascii_lowercase();
     assert!(got.contains("x-real: 127.0.0.1\r\n") && !got.contains("forged"));
+    // Only what the gateway says itself can't be said in another way.
+    assert!(got.contains("my_own: 1\r\n"), "{got}");
     assert!(got.contains("host: inside\r\n") && !got.contains("user-agent"));
     assert!(got.contains("x-tag: 1\r\n") && got.contains("x-tag: 12\r\n"));
     let seen = header(&answer, "x-status").expect("a header");

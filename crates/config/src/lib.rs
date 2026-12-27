@@ -31,12 +31,12 @@ use limentin_base::Name;
 pub use limentin_base::{Place, UnixSocket};
 use limentin_config_rules::{access, cache, check_plugin, check_rule, files, filter, rule};
 
-pub use limentin_config_file::SECRETS;
 use limentin_config_file::{
   self as file, access as file_access, admin as file_admin, ai as file_ai, cluster as file_cluster,
   dns as file_dns, filter as file_filter, forward as file_forward, mqtt as file_mqtt,
   rule as file_rule,
 };
+pub use limentin_config_file::{SECRETS, schema};
 
 pub use admin::{Admin, Role};
 pub use ai::{Ai, Budget, Mcp, McpTools, Model, Most, Pattern, Picker, Price, Provider, Target};

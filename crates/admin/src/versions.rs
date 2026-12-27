@@ -260,6 +260,16 @@ impl Admin {
     Config::parse_for(text, &self.name).map_err(|error| error.to_string())
   }
 
+  /// The text that a change would lead to, if this gateway can use it.
+  pub(crate) fn try_out(
+    &self,
+    change: impl Fn(&str) -> Result<String, String>,
+  ) -> Result<String, String> {
+    let now = lock(&self.now).clone();
+    let text = change(&now.text)?;
+    self.parse(&text).map(|_| text)
+  }
+
   /// Makes a new config out of the current one and applies it, here and on the other gateways.
   pub(crate) async fn change(
     &self,
@@ -411,6 +421,14 @@ impl Admin {
   pub(crate) async fn save(&self) -> Result<(), String> {
     self.save_only_here().await?;
     self.share.save_everywhere().await
+  }
+
+  /// Whether the next start would use the config that is in use now.
+  pub(crate) async fn is_saved(&self) -> bool {
+    let now = lock(&self.now).text.clone();
+    let file = self.file.clone();
+    let in_file = spawn_blocking(move || fs::read_to_string(file)).await;
+    matches!(in_file, Ok(Ok(text)) if text == now)
   }
 
   async fn save_only_here(&self) -> Result<(), String> {

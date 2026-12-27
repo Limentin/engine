@@ -1,0 +1,92 @@
+<!-- Made by guide/options.py. Change the descriptions in the code instead. -->
+
+# `[[pools]]`
+
+The servers behind the gateway. Those of one pool stand in for each other.
+
+- **`name`** (required, text): Its name, for routes and rules.
+- **`servers`** (required, list of text or table): The servers. An address is enough: `10.0.0.1:80`, `app.internal:80` or `unix:/run/app.sock`.
+  - **`address`** (required, text): Its address: `10.0.0.1:80`, `app.internal:80` or `unix:/run/app.sock`.
+  - **`weight`** (whole number): How much it gets compared with the others. Without it: `1`.
+  - **`group`** (whole number): Servers with a higher number only help when those with a lower one are too few. Without it: `0`.
+  - **`connections`** (whole number): The most requests at the same time.
+  - **`state`** (one of `enabled`, `drain`, `offline`): With `drain`, only clients that belong to it still come. With `offline`, nobody does. Without it: `"enabled"`.
+- **`balance`** (one of `round-robin`, `least-connections`, `least-time`, `random`, `hash`): Who gets the next request. Without it: `"round-robin"`.
+- **`hash`** (text): With `balance = "hash"`: what leads to a server. `client`, `path`, `header:<name>` or `cookie:<name>`.
+- **`sticky`** (table): Keeps each client on its server.
+  - **`by`** (required, text): What tells clients apart: `own-cookie`, `client`, `path`, `header:<name>` or `cookie:<name>`.
+  - **`cookie`** (text): The name of the cookie of the gateway, with `own-cookie`.
+  - **`seconds`** (whole number): How long it lasts after the last request.
+  - **`entries`** (whole number): The most clients that are remembered. Without it: `100000`.
+  - **`refuse_when_down`** (yes or no): Answers with an error instead of another server when that server is gone. Without it: `false`.
+- **`health`** (table): Asks the servers again and again whether they work.
+  - **`path`** (text): Asks for this path over HTTP. With `fastcgi`, it is the `ping.path` of PHP.
+  - **`grpc`** (text): Asks the health service of gRPC about this service.
+  - **`host`** (text): The host to ask for.
+  - **`statuses`** (text): The statuses that are good, such as `200-299,401`.
+  - **`protocol`** (one of `tcp`, `udp`): What to use for `send`, `expect` and `dns`.
+  - **`send`** (text): Sends this text, or bytes as in `hex:0a0b`.
+  - **`expect`** (text): The answer has to have this in it.
+  - **`dns`** (text): Asks a DNS server for this name.
+  - **`mqtt`** (yes or no): Says hello to a broker as a device would. Without it: `false`.
+  - **`command`** (text): Runs this program with the address and the port. The server works when it ends with 0.
+  - **`interval_seconds`** (whole number): How often. Without it: `5`.
+  - **`timeout_seconds`** (whole number): How long an answer may take. Without it: `2`.
+  - **`rise`** (whole number): How many good answers bring a server back. Without it: `2`.
+  - **`fall`** (whole number): How many bad answers take a server out. Without it: `3`.
+- **`passive`** (table): Learns from real requests which servers don't work.
+  - **`failures`** (whole number): After so many failures in a row, a server gets a break. Without it: `3`.
+  - **`pause_seconds`** (whole number): How long that break is. Without it: `10`.
+- **`retry`** (table): Asks another server when one fails. A request that may have had an effect is never repeated.
+  - **`attempts`** (whole number): The most servers for one request, with the first. Without it: `2`.
+  - **`within_seconds`** (whole number): No new try begins after this time. Without it: `5`.
+  - **`percent`** (whole number): The most tries compared with the requests, so that a broken pool isn't asked twice as much. Without it: `20`.
+  - **`statuses`** (list of whole number): Answers with these statuses count as a failure too, such as 503.
+  - **`again`** (yes or no): Asks the same server again when there is no other one. Without it: `false`.
+  - **`pause_ms`** (whole number): Waits so long before each other try. Without it: `0`.
+- **`queue`** (table): Lets requests wait while every server is at its limit.
+  - **`length`** (required, whole number): The most that wait.
+  - **`timeout_seconds`** (required, whole number): The longest that one waits.
+- **`adaptive`** (table): Finds out by itself how many requests at once the servers answer quickly.
+  - **`min`** (whole number): Never less than this. Without it: `1`.
+  - **`max`** (whole number): Never more than this. Without it: `1000`.
+- **`failing`** (table): Refuses most requests at once while most answers are errors.
+  - **`percent`** (required, whole number): The share of errors from which on requests are refused.
+  - **`seconds`** (whole number): The time that is looked at. Without it: `10`.
+  - **`requests`** (whole number): The least requests in that time. Without it: `20`.
+- **`slow_start_seconds`** (whole number): How long it takes until a server that came back gets its full share. Without it: `0`.
+- **`min_available`** (whole number): Servers of the next group help when fewer than so many work. Without it: `1`.
+- **`send_proxy_protocol`** (one of `v1`, `v2`): Tells servers who the client is, with a header in front of each connection.
+- **`http2`** (yes or no): Talks HTTP/2 to the servers. It is on with `tls`, and gRPC needs it.
+- **`http3`** (yes or no or text): Talks HTTP/3 to the servers while UDP gets through. `"only"` never goes back to TCP.
+- **`tls`** (table): Talks TLS to the servers. `{}` is enough.
+  - **`name`** (text): The name that the certificate of the server has to have. Without it, it is the one in `address`.
+  - **`names`** (list of text): Instead of `name`: one of these is enough.
+  - **`authorities`** (text): The file with the authorities that sign the certificates, in PEM. Without it, those of the system count.
+  - **`verify`** (yes or no): With `false`, any certificate will do. Somebody in between could then read everything. Without it: `true`.
+  - **`certificate`** (text): The file with a certificate that the gateway shows to servers, in PEM.
+  - **`key`** (text): The file with its private key, in PEM.
+  - **`min_version`** (one of `1.2`, `1.3`): The oldest version that a server may use. Without it: `"1.2"`.
+  - **`post_quantum`** (one of `preferred`, `required`, `off`): Keys that a quantum computer can't find out. `required` refuses servers that can't. Without it: `"preferred"`.
+  - **`post_quantum_certificates`** (yes or no): Only certificates that a quantum computer can't fake. Without it: `false`.
+  - **`alpn`** (list of text): The protocols to offer in the handshake, for a pool of streams.
+  - **`start_tls`** (one of `postgres`): How servers want to be asked for TLS, when they don't begin with it.
+- **`resolve_seconds`** (whole number): How often the names of servers are looked up again. Without it: `10`.
+- **`source`** (text or list of text): The addresses of this computer that servers see, or `client` for the one of the client.
+- **`agent`** (table): A program on each server that says how much work it can take.
+  - **`port`** (required, whole number): Its port.
+  - **`interval_seconds`** (whole number): How often it is asked. Without it: `5`.
+- **`picker`** (table): A program that chooses the server, with the Endpoint Picker Protocol of Kubernetes.
+  - **`pool`** (required, text): The pool with the program that chooses.
+  - **`open`** (yes or no): Goes on without it when it doesn't answer. Without it: `false`.
+  - **`timeout_seconds`** (whole number): How long it may take. Without it: `10`.
+  - **`largest_request_bytes`** (whole number): The longest request that it gets to see. Without it: `33554432`.
+- **`fastcgi`** (table): The servers run scripts and speak FastCGI, such as the one of PHP.
+  - **`folder`** (required, text): Where the server finds the scripts.
+  - **`follow_links`** (yes or no): Tells the server where links in `folder` lead. Without it: `false`.
+  - **`script`** (text): This script for every request.
+  - **`index`** (text): The script for the address of a folder. Without it: `"index.php"`.
+  - **`ending`** (text): How the names of scripts end. Without it: `".php"`.
+  - **`params`** (table): More values for the script. An empty text takes one away.
+  - **`keep`** (whole number): How many connections to each server stay open. Without it: `0`.
+  - **`unknown_length_bytes`** (whole number): The longest body of a request that doesn't say its length. Without it: `1048576`.

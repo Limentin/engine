@@ -1,0 +1,62 @@
+#: A site with PHP, such as WordPress, Laravel or Symfony, behind HTTPS.
+#: host: the name that people type, such as shop.example.com. It has to lead to this computer
+#: folder: where index.php is, such as /var/www/shop/public
+#: contact: where the certificate authority can write to, such as admin@example.com
+#: php = unix:/run/php/php-fpm.sock: where php-fpm listens
+
+[[virtual_servers]]
+name = "to-https"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "https://${host}${sent_target}", status = 308 } }] },
+]
+
+[[virtual_servers]]
+name = "site"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [{ security_headers = {} }]
+
+# A file if there is one. Otherwise index.php, which learns the address that the client asked for.
+[[virtual_servers.routes]]
+path = "/"
+files = { folder = "<folder>", index = ["index.php", "index.html"], otherwise = "/index.php${with_query}" }
+
+[[virtual_servers.routes]]
+matches = '\.php(/|$)'
+pool = "php"
+
+# Files such as .env and .git are nobody's business.
+[[virtual_servers.routes]]
+matches = '/\.'
+except = '^/\.well-known/'
+rules = [{ answer = { status = 404 } }]
+
+[[pools]]
+name = "php"
+servers = ["<php>"]
+fastcgi = { folder = "<folder>" }
+
+[[certificates]]
+name = "site"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["site"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["site"] }
+
+[[access_logs]]
+file = "/var/log/limentin/access.log"
+
+[admin]
+socket = "/run/limentin/admin.sock"

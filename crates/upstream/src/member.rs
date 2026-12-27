@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use http::uri::Authority;
-use limentin_base::{Name, Place, log};
+use limentin_base::{Name, Place, QuietLog, log};
 use limentin_config::{Agent, Health, Passive, Server};
 use tokio::task::AbortHandle;
 
@@ -41,6 +41,8 @@ pub struct State {
   checks: Mutex<Option<(Health, Dial, Task)>>,
   /// What the server says about itself.
   report: Mutex<Report>,
+  /// Every request can fail, so what goes wrong may not fill the log.
+  pub(crate) troubles: QuietLog,
   agent: Mutex<Option<(Agent, Task)>>,
 }
 
@@ -70,6 +72,7 @@ impl State {
       vitals: Mutex::new(Vitals::new(Instant::now())),
       checks: Mutex::new(None),
       report: Mutex::default(),
+      troubles: QuietLog::default(),
       agent: Mutex::new(None),
     }
   }

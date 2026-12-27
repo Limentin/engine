@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 fastrand.workspace = true
+getrandom.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -15,6 +16,7 @@ hyper-util.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-proxy.workspace = true
+limentin-request.workspace = true
 limentin-share.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -204,7 +204,9 @@ impl SignIn {
     let place = places.sign_in.as_ref();
     let place = place.ok_or_else(|| self.lacks("a page to sign in"))?;
     let (state, nonce, verifier) = (random()?, random()?, random()?);
-    let is_page = page.starts_with('/') && !page.starts_with("//") && page.len() <= LONGEST_RETURN;
+    // Browsers read `/\` as `//`, which is the start of another host.
+    let is_elsewhere = page.starts_with("//") || page.starts_with("/\\");
+    let is_page = page.starts_with('/') && !is_elsewhere && page.len() <= LONGEST_RETURN;
     let page = if is_page { page } else { "/" };
     let base = here.base();
     let remember = json!({
@@ -771,7 +773,13 @@ mod tests {
   async fn a_page_elsewhere_is_never_the_way_back() {
     let world = world(json!({}), |_| {});
     let long = format!("/{}", "a".repeat(LONGEST_RETURN));
-    for page in ["//evil.test", "https://evil.test", "", &long] {
+    for page in [
+      "//evil.test",
+      "/\\evil.test",
+      "https://evil.test",
+      "",
+      &long,
+    ] {
       let mut browser = Browser::default();
       let back = world.begin(&mut browser, page).await;
       let go = world.finish(&browser, &back).await.expect("a session");

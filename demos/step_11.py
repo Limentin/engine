@@ -80,7 +80,8 @@ class Backend(BaseHTTPRequestHandler):
         self.send_response(status)
         if status == 206:
             self.send_header("content-range", f"bytes {first}-{end - 1}/{len(LARGE)}")
-        seconds = 1 if name == "/short" else 600
+        # The second one lives longer, so that slow computers can serve everybody meanwhile.
+        seconds = 1 if body in (b"/short 1", b"/soon 1") else 600
         self.send_header("cache-control", f"max-age={seconds}")
         self.send_header("etag", '"one"')
         self.send_header("cache-tag", "news" if "news" in name else "other")
@@ -201,11 +202,12 @@ class Demo:
             self.purges()
             self.large()
             print("\n" + self.command("status").split("\n\n")[2] + "\n")
+            way("/soon")
             time.sleep(1.2)
             Backend.is_dead = True
             server.shutdown()
             server.server_close()
-            self.say("an expired page without a backend", way("/short"), "stale")
+            self.say("an expired page without a backend", way("/soon"), "stale")
             process.terminate()
             process.wait(20)
             process = self.start()

@@ -92,6 +92,30 @@ pub struct PoolStatus {
   pub servers: Vec<ServerStatus>,
 }
 
+impl PoolStatus {
+  /// Says which servers get no requests now, and why.
+  #[must_use]
+  pub fn missing(&self) -> Vec<String> {
+    let is_there = |server: &&ServerStatus| matches!(server.state, "up" | "unproven");
+    let mut lines: Vec<String> = self
+      .servers
+      .iter()
+      .filter(|server| !is_there(server))
+      .map(|server| {
+        let trouble = server.last_trouble.as_ref().map(|last| &last.what);
+        match server.reason.as_ref().or(trouble) {
+          Some(why) => format!("{} is {}: {why}", server.address, server.state),
+          None => format!("{} is {}", server.address, server.state),
+        }
+      })
+      .collect();
+    if !self.servers.iter().any(|server| is_there(&server)) {
+      lines.push("no server of it is up".to_owned());
+    }
+    lines
+  }
+}
+
 #[derive(Debug, Serialize)]
 pub struct TlsStatus {
   pub connections: u64,
@@ -106,6 +130,8 @@ pub struct ServerStatus {
   pub state: &'static str,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub reason: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub last_trouble: Option<LastTrouble>,
   pub group: u32,
   pub weight: u32,
   pub active: usize,
@@ -115,6 +141,13 @@ pub struct ServerStatus {
   /// The most requests at the same time, if there is a limit.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub limit: Option<usize>,
+}
+
+/// What went wrong with a request, whether or not the server counts as up.
+#[derive(Debug, Serialize)]
+pub struct LastTrouble {
+  pub what: String,
+  pub seconds_ago: u64,
 }
 
 impl Shared {
@@ -562,6 +595,13 @@ impl Pool {
             (_, Readiness::Paused) => "paused",
           },
           reason,
+          last_trouble: state
+            .vitals()
+            .last_trouble()
+            .map(|(what, ago)| LastTrouble {
+              what,
+              seconds_ago: ago.as_secs(),
+            }),
           group: member.server.group,
           weight: member.server.weight,
           active: state.active.load(Ordering::Relaxed),
@@ -582,6 +622,7 @@ impl Pool {
           address: server.address.to_string(),
           state: "down",
           reason: Some("the name has no address of its own".to_owned()),
+          last_trouble: None,
           group: server.group,
           weight: server.weight,
           active: 0,
@@ -645,7 +686,20 @@ impl Taken {
       lock(&self.member.state.limit).answered(time, active, bounds);
     }
     self.count(status.is_server_error());
-    self.member.state.vitals().request_worked();
+    let mut vitals = self.member.state.vitals();
+    vitals.request_worked();
+    if status.is_server_error() {
+      vitals.went_wrong(&format!("it answered {}", status.as_u16()), Instant::now());
+    }
+  }
+
+  /// Remembers why there was no answer, and says it with the address of the server.
+  pub fn went_wrong(&self, what: &str) -> String {
+    self.member.state.vitals().went_wrong(what, Instant::now());
+    let line = format!("{}: {what}", self.label());
+    let title = format!("pool {}: {line}", self.pool);
+    self.member.state.troubles.log(&title);
+    line
   }
 
   /// The server couldn't be reached, broke the connection or stayed silent.

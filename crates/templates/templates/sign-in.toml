@@ -1,0 +1,64 @@
+#: An application for your own people, who sign in at an identity provider first.
+#: host: the name that people type, such as wiki.example.com. It has to lead to this computer
+#: to...: where the application listens, such as 127.0.0.1:3000 or 10.0.0.1:80
+#: contact: where the certificate authority can write to, such as admin@example.com
+#: issuer: the address of the provider, letter by letter as it writes it
+#: client: the name that the provider gave to this application
+#: secret = /etc/limentin/sign-in-secret: the file with the secret that the provider gave to it
+
+# At the provider, https://<host>/.sign-in/done is the address that people come back to.
+[[sign_ins]]
+name = "people"
+issuer = "<issuer>"
+client_id = "<client>"
+client_secret_file = "<secret>"
+user = "email"
+
+[[virtual_servers]]
+name = "to-https"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "https://${host}${sent_target}", status = 308 } }] },
+]
+
+[[virtual_servers]]
+name = "app"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [
+  { security_headers = {} },
+  # Refuses forms of other websites, which could use the sign-in of somebody.
+  { csrf = {} },
+  # The application learns who it is. What a client writes into this header itself is gone.
+  { sign_in = "people", headers = { set = { X-User = "${user}" } } },
+]
+routes = [{ path = "/", pool = "app" }]
+
+[[pools]]
+name = "app"
+servers = ["<to...>"]
+
+[[certificates]]
+name = "app"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["app"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["app"] }
+
+[[access_logs]]
+file = "/var/log/limentin/access.log"
+fields = { time = "${time.stamp}", who = "${user}", client = "${client}", method = "${method}", path = "${sent_path}", status = "${status}", ms = "${duration_ms}" }
+
+[admin]
+socket = "/run/limentin/admin.sock"

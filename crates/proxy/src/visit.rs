@@ -15,7 +15,7 @@ use limentin_config::{
 };
 use limentin_expression::Found;
 use limentin_http::{
-  Body, TooLong, change_cookies, fix_location, full, limit_idle, limit_size, read_ahead,
+  Body, TooLong, change_cookies, fix_location, full, limit_idle, limit_size, read_ahead, take_out,
 };
 use limentin_limits::{Refused, Speed};
 use limentin_request::{clean_path, merge_slashes};
@@ -197,11 +197,13 @@ impl<'a> Visit<'a> {
   }
 
   /// A body that breaks off because of our limit is no trouble of the backend.
-  pub fn blame(&self, failure: Failure) -> Failure {
-    match &self.too_long {
+  pub fn blame(&mut self, failure: Failure) -> Failure {
+    let failure = match &self.too_long {
       Some(limit) if limit.happened() => too_long(),
       _ => failure,
-    }
+    };
+    self.known.refusal = Some(failure.cause.as_ref().unwrap_or(&failure.text).clone());
+    failure
   }
 
   /// Waits for the start of the body, or for all of it, which it then returns.
@@ -382,7 +384,7 @@ impl<'a> Visit<'a> {
       let (answer, body) = reply.response.into_parts();
       for name in &ask.copy_headers {
         // What the client says about itself never gets through.
-        self.parts.headers.remove(name);
+        take_out(&mut self.parts.headers, name);
         for value in answer.headers.get_all(name) {
           self.parts.headers.append(name, value.clone());
         }
@@ -711,6 +713,7 @@ fn change_header(headers: &mut HeaderMap, change: &HeaderChange, value: Option<&
   };
   match (change, value) {
     (HeaderChange::Set(name, _), Some(value)) => {
+      take_out(headers, name);
       headers.insert(name, value);
     }
     (HeaderChange::Add(name, _), Some(value)) => {
@@ -718,7 +721,7 @@ fn change_header(headers: &mut HeaderMap, change: &HeaderChange, value: Option<&
     }
     (HeaderChange::Add(..), None) => {}
     (HeaderChange::Set(name, _) | HeaderChange::Remove(name), _) => {
-      headers.remove(name);
+      take_out(headers, name);
     }
   }
   true

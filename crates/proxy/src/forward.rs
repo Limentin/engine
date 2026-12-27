@@ -20,7 +20,7 @@ use limentin_config::{Route, VirtualServer};
 use limentin_http::{
   Asked, Body, Buffer, Forwarded, accept_websocket, ask_for_websocket, asks_for_websocket, buffer,
   end_grpc_at, full, grpc_timeout, hold, is_grpc, join_cookies, limit_idle,
-  remove_connection_headers, set_forwarded_headers, slow_down, tunnel,
+  remove_connection_headers, set_forwarded_headers, slow_down, take_out, tunnel,
 };
 use limentin_quic::Offer;
 use limentin_upstream::Taken;
@@ -667,8 +667,8 @@ fn prepare(parts: &mut Parts, client: &limentin_client::Client, known: &Known) {
   };
   set_forwarded_headers(&mut parts.headers, &forwarded);
   if !client.trusted {
-    parts.headers.remove(CLIENT_CERT);
-    parts.headers.remove(CLIENT_CERT_CHAIN);
+    take_out(&mut parts.headers, &CLIENT_CERT);
+    take_out(&mut parts.headers, &CLIENT_CERT_CHAIN);
   }
   if let Some(certificate) = tls.and_then(|tls| tls.client.clone()) {
     parts.headers.insert(CLIENT_CERT, certificate);

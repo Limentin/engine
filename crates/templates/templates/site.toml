@@ -1,0 +1,58 @@
+#: An application behind HTTPS, with a certificate that the gateway gets by itself.
+#: host: the name that people type, such as shop.example.com. It has to lead to this computer
+#: to...: where the application listens, such as 127.0.0.1:3000 or 10.0.0.1:80
+#: contact: where the certificate authority can write to, such as admin@example.com
+
+# Everybody who isn't on HTTPS yet goes there.
+[[virtual_servers]]
+name = "to-https"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "https://${host}${sent_target}", status = 308 } }] },
+]
+
+[[virtual_servers]]
+name = "site"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [{ limit = "each-client" }, { security_headers = {} }]
+routes = [{ path = "/", pool = "app" }]
+
+# What is behind the gateway. A server that doesn't answer gets a break, and the others take over.
+[[pools]]
+name = "app"
+servers = ["<to...>"]
+# Asks each server every five seconds. Put a path here that is only good when everything works.
+health = { path = "/" }
+
+# Nobody gets more than this. Everything above it is answered with 429.
+[[limiters]]
+name = "each-client"
+by = "${client}"
+requests = 100
+burst = 200
+
+# Let's Encrypt asks at port 80 whether the name is ours. The gateway answers that by itself.
+[[certificates]]
+name = "site"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["site"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["site"] }
+
+[[access_logs]]
+file = "/var/log/limentin/access.log"
+
+[admin]
+socket = "/run/limentin/admin.sock"

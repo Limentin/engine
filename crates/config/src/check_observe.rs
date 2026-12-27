@@ -121,6 +121,7 @@ fn usual_fields() -> Vec<(String, String)> {
     ("ms", "${duration_ms}"),
     ("server", "${server}"),
     ("server_ms", "${server_ms}"),
+    ("why", "${refusal}"),
     ("finished", "${finished}"),
     ("referrer", "${header.referer}"),
     ("agent", "${header.user-agent}"),

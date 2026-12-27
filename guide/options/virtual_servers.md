@@ -1,0 +1,62 @@
+<!-- Made by guide/options.py. Change the descriptions in the code instead. -->
+
+# `[[virtual_servers]]`
+
+Sites and APIs: the addresses where clients come in with HTTP, and where each path goes.
+
+- **`name`** (required, text): Its name, for logs, metrics and the API.
+- **`listen`** (required, text or list of text): Where it listens, such as `0.0.0.0:443`.
+- **`enabled`** (yes or no): With `false`, it takes no requests. Without it: `true`.
+- **`hosts`** (list of text): The names it answers for, such as `example.com` or `*.example.com`. Without any, it takes all names that nobody else has.
+- **`default_on`** (text or list of text): Addresses where it also takes the names that nobody has.
+- **`routes`** (required, list of table): Where each path goes.
+  - **`path`** (text): The path and everything below it. `/blog*` is everything that begins like this.
+  - **`exact`** (yes or no): Only this path, and nothing below it. Without it: `false`.
+  - **`matches`** (text): Instead of `path`: a regular expression for the path.
+  - **`except`** (text): With `matches`: another expression that takes something out again.
+  - **`before_matches`** (yes or no): No regular expression is tried when this is the longest path that fits. Without it: `false`.
+  - **`internal`** (yes or no): Only rules and other routes lead here. Clients get a 404. Without it: `false`.
+  - **`name`** (text): A name that the rule `go_to` can use.
+  - **`pool`** (text): The servers that answer.
+  - **`files`** (text or table): Answers with files of a folder. What isn't there goes on to `pool`, if there is one.
+    - **`folder`** (required, text): The folder.
+    - **`index`** (text or list of text): The file for the address of a folder.
+    - **`endings`** (list of text): Also tries the name with these endings, such as `.html`.
+    - **`fallback`** (text): A file of the folder for everything that isn't there, such as `/index.html`.
+    - **`otherwise`** (text): The path to go on with when nothing is there, such as `/index.php${with_query}`. It can lead to another route.
+    - **`packed`** (list of text): Sends `app.js.br` or `app.js.gz` instead of `app.js` to clients that can read it. `br`, `zstd` and `gzip`.
+    - **`listing`** (yes or no): Shows what is in a folder without an index. Without it: `false`.
+    - **`hidden`** (yes or no): Also sends files that begin with a dot, and scripts. Without it: `false`.
+    - **`charset`** (text): The charset of texts. Without it: `"utf-8"`.
+    - **`types`** (table): More types, by the ending of the name.
+  - **`policies`** (list of text): Names of `policies` whose rules come before its own.
+  - **`rules`** (list of table): What happens to requests of this route, after the rules of the virtual server. [Its options](rule.md).
+  - **`strip_prefix`** (yes or no): Takes `path` away before the request goes on. Without it: `false`.
+  - **`idle_seconds`** (whole number): How long nothing may move on it, such as in a chat. Without it, it is the one of `limits`.
+  - **`max_request_bytes`** (whole number): The longest body of a request. Without it, it is the one of `limits`.
+  - **`compression`** (yes or no): With `false`, its answers aren't packed. Without it: `true`.
+  - **`buffer`** (table): Takes in whole bodies before they go on.
+    - **`request_bytes`** (whole number): Takes in a request up to this length before a server gets it. Without it: `0`.
+    - **`answer_bytes`** (whole number): Takes an answer from the server as fast as it can, up to this length, for slow clients. Without it: `0`.
+    - **`answer_disk_bytes`** (whole number): What is longer goes to a file, up to this length. Without it: `0`.
+  - **`webtransport`** (yes or no or table): Lets sessions of WebTransport through.
+  - **`webrtc`** (text): The name of a `webrtc`. What the servers answer here announces calls.
+  - **`mqtt`** (text): The name of an `mqtt`, for devices that come over a WebSocket.
+  - **`ai`** (text): The name of an `ai`, which answers.
+  - **`mcp`** (text): The name of an `mcp`, which answers.
+  - **`dns`** (text): The name of a `dns`, which answers questions over HTTPS.
+  - **`admin`** (yes or no): Answers with the config API. The rules have to find out who asks. Without it: `false`.
+- **`policies`** (list of text): Names of `policies` whose rules come before its own.
+- **`rules`** (list of table): What happens to each request and each answer. [Its options](rule.md).
+- **`compression`** (table): Packs answers, so that they are shorter on the way. `{}` is enough.
+  - **`codings`** (list of text): What the gateway offers, the best first. Without it: `["zstd", "br", "gzip"]`.
+  - **`min_bytes`** (whole number): Shorter answers go as they are. Without it: `1024`.
+  - **`types`** (list of text): The content types that are worth it. Without it: `["application/javascript", "application/json", "application/manifest+json", "application/wasm", "application/xml", "image/svg+xml", "text/css", "text/html", "text/javascript", "text/plain", "text/xml"]`.
+  - **`private`** (yes or no): Also packs answers over TLS that depend on who asks. An attacker who can put text of their own into such a page could guess secrets in it. Without it: `false`.
+  - **`unpack`** (yes or no): Unpacks answers for clients that can't. Without it: `false`.
+- **`visitor_cookie`** (text): The name of a cookie that tells visitors apart. Rules know them as `visitor`.
+- **`concurrent_requests`** (whole number): The most requests at the same time. More get a 503.
+- **`requests_per_second`** (whole number): The most new requests in a second. More get a 429.
+- **`unavailable`** (table): What clients get when no server is available.
+  - **`status`** (whole number): The status. Without it: `503`.
+  - **`text`** (text): The text. Without it: `"no server is available"`.

@@ -265,7 +265,7 @@ const PLAIN: [(&str, Field); 80] = [
 ];
 
 const KNOWN: &str = "method, host, path, sent_path, sent_target, virtual_server, route, query, with_query, and_query, scheme, version, protocol, client, port, request_id, trace_id, random, \
-visitor, private_link, user, status, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, dns.name, dns.type, dns.client, dns.answer, dns.from, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
+visitor, private_link, user, status, cache, server, server_ms, duration_ms, bytes_sent, bytes_received, finished, session.streams, session.datagrams, session.lost, session.end, destination.port, refusal, mqtt.client, mqtt.version, mqtt.group, mqtt.end, ai.model, ai.target, ai.provider, ai.tokens_in, ai.tokens_cached, ai.tokens_out, ai.cost, ai.first_word_ms, mcp.method, mcp.name, dns.name, dns.type, dns.client, dns.answer, dns.from, call.id, call.packets, call.lost, call.late, call.jitter_ms, call.client_ms, call.server_ms, call.end, header.x, query.x, cookie.x, answer.x, json.x, token.x, identity.x, api_key.plan, bot, filter.result, filter.score, filter.rules, table.x, split.x, counter.x, \
 tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.client_serial, tls.client_name, time.hour, \
 time.minute, time.weekday, time.date, time.unix and time.stamp";
 
@@ -468,6 +468,27 @@ impl Field {
       | Self::CallEnd => Moment::End,
       Self::Json(_) => Moment::Body,
       _ => Moment::Request,
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_guide_and_the_message_name_every_value() {
+    let guide = include_str!("../../../guide/values.md");
+    for (name, _) in PLAIN {
+      assert!(
+        guide.contains(&format!("`{name}`")),
+        "the guide has no {name}"
+      );
+      let is_said = KNOWN
+        .replace(" and ", ", ")
+        .split(", ")
+        .any(|known| known == name);
+      assert!(is_said, "the message has no {name}");
     }
   }
 }

@@ -8,12 +8,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Method;
 use limentin_access::{new_api_key, read_secret, sign_link};
-use limentin_admin::{Admin, call, open, open_after};
+use limentin_admin::{Admin, call, in_words, open, open_after, show, usual_socket};
 use limentin_authority::{Kind, create, revoke, sign};
 use limentin_base::log;
 use limentin_compare::compare;
 use limentin_config::Config;
 use limentin_nginx_import::write_import;
+use limentin_templates::{list, write_new};
 use serde_json::{Map, Value, json};
 use tokio::runtime::Runtime;
 use tokio::signal::unix::{SignalKind, signal};
@@ -26,8 +27,10 @@ static MEMORY: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const SAY_SO: Duration = Duration::from_millis(100);
 
 const USAGE: &str = "\
-usage: limentin run <config.toml> [--name <gateway>] [--take-over]
+usage: limentin new [<template> <new config.toml> [<name>=<value>]...]
        limentin check <config.toml> [--name <gateway>]
+       limentin run <config.toml> [--name <gateway>] [--take-over]
+       limentin schema
        limentin --version
 
 coming from NGINX: the config is read, and a report says what became of each line. Then both get the
@@ -45,27 +48,62 @@ keys and links, for the rules api_key and signed_link:
        limentin key <name> [<plan>]
        limentin sign <secret file> <address> <minutes> [<whom it is for>]
 
-with a running gateway, by the socket that its config names under [admin]:
-       limentin status <socket>
-       limentin reload <socket>
-       limentin upgrade <socket>
-       limentin server <socket> <pool> <address> enabled|drain|offline
-       limentin table <socket> <table> [<key> <value>|<key> --remove]
-       limentin purge <socket> <cache> <address>|<beginning>*|--tag <tag>|--all
-       limentin sign-out <socket> <sign-in> <user>
-       limentin found <socket> <filter>
-       limentin explain <socket> [<method>] <url> [<header>:<value>]... [--from <address>]
-       limentin capture <socket> [<condition>] [--count <n>] [--seconds <n>] [--bodies]
-       limentin history <socket>
-       limentin changes <socket>
-       limentin return <socket> <number>
-       limentin save <socket>";
+with a running gateway, by the socket that its config names under [admin]. Without one, it is
+LIMENTIN_SOCKET, or else the one of the installed gateway. --json shows an answer as the API gives it:
+       limentin console [<socket>] [--port <n>] [--only-look]
+       limentin status [<socket>]
+       limentin reload [<socket>]
+       limentin upgrade [<socket>]
+       limentin server [<socket>] <pool> <address> enabled|drain|offline
+       limentin table [<socket>] <table> [<key> <value>|<key> --remove]
+       limentin purge [<socket>] <cache> <address>|<beginning>*|--tag <tag>|--all
+       limentin sign-out [<socket>] <sign-in> <user>
+       limentin found [<socket>] <filter>
+       limentin explain [<socket>] [<method>] <url> [<header>:<value>]... [--from <address>]
+       limentin capture [<socket>] [<condition>] [--count <n>] [--seconds <n>] [--bodies]
+       limentin history [<socket>]
+       limentin changes [<socket>]
+       limentin return [<socket>] <number>
+       limentin save [<socket>]";
+
+/// The commands for a running gateway.
+const WITH_SOCKET: [&str; 15] = [
+  "console", "status", "reload", "upgrade", "server", "table", "purge", "sign-out", "found",
+  "explain", "capture", "history", "changes", "return", "save",
+];
 
 fn main() -> ExitCode {
   let arguments: Vec<String> = std::env::args().skip(1).collect();
-  let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+  let mut arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+  let usual = usual_socket();
+  let has_path = arguments
+    .get(1)
+    .is_some_and(|word| word.starts_with(['/', '.']));
+  let is_for_socket = arguments
+    .first()
+    .is_some_and(|command| WITH_SOCKET.contains(command));
+  if is_for_socket && !has_path {
+    arguments.insert(1, &usual);
+  }
+  let words = arguments.len();
+  arguments.retain(|word| !is_for_socket || *word != "--json");
+  let is_raw = arguments.len() < words;
+  let command = arguments.first().copied().unwrap_or_default();
+  let ask = |socket: &str, method: Method, path: &str, body: &str| {
+    let answer = ask(socket, method, path, body)?;
+    let words = if is_raw {
+      answer
+    } else {
+      in_words(command, &answer)
+    };
+    say(&words)
+  };
   let done = match arguments.as_slice() {
     ["--version"] => say(&format!("limentin {}", env!("CARGO_PKG_VERSION"))),
+    ["new"] => say(&list()),
+    ["new", name, file, values @ ..] => write_new(name, file, values)
+      .and_then(|said| check(file, &own_name()).and_then(|()| say(&said))),
+    ["schema"] => say(&format!("{:#}", limentin_config::schema())),
     ["check", path] => check(path, &own_name()),
     ["check", path, "--name", name] => check(path, name),
     ["run", path, options @ ..] => run(Path::new(path), options),
@@ -94,7 +132,9 @@ fn main() -> ExitCode {
       let who = json!({ "user": user }).to_string();
       ask(socket, Method::POST, &path, &who)
     }
+    ["console", socket, options @ ..] => console(Path::new(socket), options),
     ["found", socket, filter] => ask(socket, Method::GET, &format!("/filters/{filter}"), ""),
+    ["status", socket] if is_raw => ask(socket, Method::GET, "/status", ""),
     ["status", socket] => ask(socket, Method::GET, "/status?format=text", ""),
     ["reload", socket] => ask(socket, Method::POST, "/config/reload", ""),
     ["upgrade", socket] => ask(socket, Method::POST, "/upgrade", ""),
@@ -211,6 +251,20 @@ fn say(text: &str) -> Result<(), String> {
   writeln!(io::stdout(), "{text}").map_err(|error| error.to_string())
 }
 
+/// Shows the console until somebody presses Ctrl-C.
+fn console(socket: &Path, options: &[&str]) -> Result<(), String> {
+  let runtime = runtime()?;
+  runtime.block_on(async {
+    let (gateway, address) = show(socket, options).await?;
+    say(&format!(
+      "the console is open, until you press Ctrl-C:\n\n  {address}\n"
+    ))?;
+    let done = tokio::signal::ctrl_c().await;
+    gateway.stop().await;
+    done.map_err(|error| error.to_string())
+  })
+}
+
 /// Who this gateway is among several, if nobody says it: the name of the computer, or of the pod.
 fn own_name() -> String {
   let name = nix::unistd::gethostname().unwrap_or_default();
@@ -229,9 +283,8 @@ fn runtime() -> Result<Runtime, String> {
   Runtime::new().map_err(|error| error.to_string())
 }
 
-fn ask(socket: &str, method: Method, path: &str, body: &str) -> Result<(), String> {
-  let answer = runtime()?.block_on(call(Path::new(socket), method, path, body.to_owned()))?;
-  say(&answer)
+fn ask(socket: &str, method: Method, path: &str, body: &str) -> Result<String, String> {
+  runtime()?.block_on(call(Path::new(socket), method, path, body.to_owned()))
 }
 
 /// Tells systemd, if it runs this program with `Type=notify`.
@@ -297,4 +350,25 @@ fn run(file: &Path, options: &[&str]) -> Result<(), String> {
   // Whatever is still open after the time limit is cut.
   runtime.shutdown_background();
   served
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn the_guide_has_every_command() {
+    let guide = include_str!("../../guide/commands.md");
+    let lines = USAGE
+      .lines()
+      .filter_map(|line| line.split_once("limentin "));
+    for (_, words) in
+      lines.filter(|(before, _)| before.trim_end_matches("usage: ").trim().is_empty())
+    {
+      let is_name = |word: &&str| !word.starts_with(['<', '[', '-']);
+      let name: Vec<&str> = words.split(' ').take_while(is_name).take(2).collect();
+      let command = format!("| `limentin {}", name.join(" "));
+      assert!(guide.contains(&command) || name.is_empty(), "{command}");
+    }
+  }
 }

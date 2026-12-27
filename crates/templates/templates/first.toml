@@ -1,0 +1,19 @@
+#: To try things out: an application on this computer, without TLS.
+#: to...: where the application listens, such as 127.0.0.1:3000
+#: listen = 127.0.0.1:18473: where the gateway listens
+#: socket = /tmp/limentin.sock: where the commands of the gateway find it
+
+# What is behind the gateway. With several servers, they take turns.
+[[pools]]
+name = "app"
+servers = ["<to...>"]
+
+# Where clients come in, and which path goes where. Everything goes to the application for now.
+[[virtual_servers]]
+name = "web"
+listen = "<listen>"
+routes = [{ path = "/", pool = "app" }]
+
+# `limentin status`, `limentin reload` and the other commands talk to the gateway through this.
+[admin]
+socket = "<socket>"

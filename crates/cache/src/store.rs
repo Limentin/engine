@@ -17,8 +17,11 @@ const SHARDS: usize = 64;
 /// Answers for one key that differ by what the client sent. A client can make up as many as it
 /// likes.
 const MOST_VARIANTS: usize = 64;
-/// What an entry takes besides its body and its headers, roughly.
-const OVERHEAD: usize = 600;
+/// What an entry takes besides its body and its headers, roughly. Measured with 9,000 answers of 100
+/// bytes and 7 headers.
+const OVERHEAD: usize = 1500;
+/// The same for each header.
+const OVERHEAD_OF_HEADER: usize = 120;
 /// Purges that answers on their way are compared with.
 const MOST_PURGES: usize = 1000;
 /// Keys of answers that can't be kept, for each shard, and how long that is remembered.
@@ -122,7 +125,8 @@ pub fn fits(vary: &Vary, request: &HeaderMap) -> bool {
 impl Entry {
   fn size(&self) -> u64 {
     let headers = self.headers.iter();
-    let headers = headers.map(|(name, value)| name.as_str().len() + value.len());
+    let headers =
+      headers.map(|(name, value)| name.as_str().len() + value.len() + OVERHEAD_OF_HEADER);
     let more = self.key.address.len() + self.key.more.len() + OVERHEAD;
     let more = u64::try_from(headers.sum::<usize>() + more).unwrap_or(u64::MAX);
     let body = self.body.bytes().map_or(0, |bytes| bytes.len());
@@ -587,7 +591,7 @@ mod tests {
       store.put(entry(&store, &number.to_string(), None, ""));
     }
     let entries = store.entries.load(Ordering::Relaxed);
-    assert!((100..200).contains(&entries), "{entries}");
+    assert!((60..120).contains(&entries), "{entries}");
     assert!(store.memory.load(Ordering::Relaxed) <= 200_000);
     let is_there = |address: &str| store.find(&key(address), &HeaderMap::new()).is_some();
     assert!(is_there("9999") && is_there("9950") && !is_there("9000"));

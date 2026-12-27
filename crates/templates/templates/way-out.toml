@@ -1,0 +1,19 @@
+#: The way out: programs inside reach only the websites that you list.
+#: clients...: networks that may use it, such as 10.0.0.0/8
+#: allow...: where they may go, such as api.github.com or *.crates.io
+#: listen = 0.0.0.0:3128: where the gateway listens
+
+# Programs find it by HTTPS_PROXY=http://<this computer>:3128. TLS stays closed on the way.
+[[forward_proxies]]
+name = "way-out"
+listen = "<listen>"
+clients = ["<clients...>"]
+allow = [{ to = ["<allow...>"] }]
+
+# Says who wanted to go where, also when it was refused. That shows what is still missing above.
+[[access_logs]]
+file = "/var/log/limentin/way-out.log"
+line = "${time.stamp} ${client} ${host}:${destination.port} ${status} ${refusal}"
+
+[admin]
+socket = "/run/limentin/admin.sock"

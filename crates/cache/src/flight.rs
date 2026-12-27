@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
+use bytes::BytesMut;
 use http::{HeaderMap, HeaderValue, StatusCode, header};
 use http_body_util::BodyExt;
 use limentin_request::read_content_range;
@@ -363,7 +364,7 @@ impl<S: Source> Flight<S> {
     headers.remove(name);
     Some(Entry {
       vary: vary(&headers, &self.request.headers),
-      headers,
+      headers: with_own_values(&headers),
       freshness,
       tags,
       born,
@@ -427,7 +428,7 @@ impl<S: Source> Flight<S> {
       key,
       vary: vary(&headers, &self.request.headers),
       status,
-      headers,
+      headers: with_own_values(&headers),
       freshness,
       tags,
       names: fetched.names.clone(),
@@ -436,6 +437,18 @@ impl<S: Source> Flight<S> {
       born,
     })
   }
+}
+
+/// The values of headers that just came are parts of the buffer they were read into, and would keep
+/// all of it in memory: some 8 KB for an answer of 100 bytes.
+fn with_own_values(headers: &HeaderMap) -> HeaderMap {
+  let mut text = BytesMut::with_capacity(headers.values().map(HeaderValue::len).sum());
+  let own = headers.iter().map(|(name, value)| {
+    text.extend_from_slice(value.as_bytes());
+    let own = HeaderValue::from_maybe_shared(text.split().freeze());
+    (name.clone(), own.unwrap_or_else(|_| value.clone()))
+  });
+  own.collect()
 }
 
 fn length_of(headers: &HeaderMap) -> Option<u64> {
@@ -496,5 +509,26 @@ async fn fill<T: Clone + Send + Sync + 'static>(
     // Only now, so that nobody asks again who comes in between.
     drop(ticket);
     cache.coming.fetch_sub(size, Ordering::Relaxed);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use bytes::Bytes;
+
+  use super::*;
+
+  #[test]
+  fn kept_headers_let_go_of_the_buffer_they_came_in() {
+    let read = Bytes::from(vec![b'a'; 8192]);
+    let mut headers = HeaderMap::new();
+    for part in [0..5, 5..9, 9..9] {
+      let value = HeaderValue::from_maybe_shared(read.slice(part)).expect("a value");
+      headers.append(header::VIA, value);
+    }
+    let own = with_own_values(&headers);
+    assert_eq!(own, headers);
+    drop(headers);
+    assert!(read.is_unique(), "something still holds the whole buffer");
   }
 }

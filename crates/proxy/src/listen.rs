@@ -283,7 +283,8 @@ async fn serve(
   let Some(tls) = tls else {
     if let Some(door) = relay {
       let stream = with_write_limit(stream, limits.idle_timeout);
-      return speak_http_or_relay(stream, http2, &limits, gateway, ends, door).await;
+      let speak = speak_http_or_relay(stream, http2, &limits, gateway, ends, door);
+      return Box::pin(speak).await;
     }
     // Without TLS, only the first bytes of a client say which version it speaks.
     let http2 = http2
@@ -294,7 +295,8 @@ async fn serve(
     speak_http(stream, http2, &limits, gateway, ends).await;
     return Ok(());
   };
-  speak_https(stream, &tls, &limits, gateway, ends).await
+  // A connection that only waits keeps this future. In a box, one without TLS takes half as much.
+  Box::pin(speak_https(stream, &tls, &limits, gateway, ends)).await
 }
 
 async fn speak_https<S>(
@@ -315,7 +317,8 @@ where
   ends.tls = Some(facts);
   let relay = gateway.snapshot().doors.with_relay(ends.listen);
   if let Some(door) = relay.filter(|_| !speaks_http) {
-    return speak_http_or_relay(stream, false, limits, gateway, ends, door).await;
+    let speak = speak_http_or_relay(stream, false, limits, gateway, ends, door);
+    return Box::pin(speak).await;
   }
   speak_http(stream, http2, limits, gateway, ends).await;
   Ok(())

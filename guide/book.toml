@@ -1,0 +1,12 @@
+# For mdBook: `mdbook serve guide` shows the guide as a website. On GitHub, the files are readable as
+# they are.
+[book]
+title = "Limentin"
+language = "en"
+src = "."
+
+[build]
+build-dir = "../target/guide"
+
+[output.html]
+git-repository-url = "https://github.com/Limentin/engine"

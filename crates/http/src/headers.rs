@@ -41,6 +41,21 @@ pub fn remove_connection_headers(headers: &mut HeaderMap) {
   }
 }
 
+/// Takes a header out before the gateway sets it, also as `X_User` when it is `X-User`. Many
+/// backends can't tell the two apart, and a client would get past us with the other one.
+pub fn take_out(headers: &mut HeaderMap, name: &HeaderName) {
+  headers.remove(name);
+  let is_same = |other: &HeaderName| {
+    let letters = other.as_str().bytes();
+    letters
+      .map(|letter| if letter == b'_' { b'-' } else { letter })
+      .eq(name.as_str().bytes())
+  };
+  while let Some(other) = headers.keys().find(|other| is_same(other)).cloned() {
+    headers.remove(other);
+  }
+}
+
 /// HTTP/2 may send the cookies one by one. HTTP/1 knows only one header with all of them.
 pub fn join_cookies(headers: &mut HeaderMap) {
   if headers.get_all(header::COOKIE).iter().nth(1).is_none() {
@@ -80,10 +95,11 @@ pub fn set_forwarded_headers(headers: &mut HeaderMap, forwarded: &Forwarded) {
     if keep && headers.get_all(name).iter().count() == 1 {
       return;
     }
-    match HeaderValue::from_str(value) {
-      Ok(value) => headers.insert(name, value),
-      Err(_) => headers.remove(name),
-    };
+    let name = HeaderName::from_static(name);
+    take_out(headers, &name);
+    if let Ok(value) = HeaderValue::from_str(value) {
+      headers.insert(name, value);
+    }
   };
   set("x-forwarded-for", &chain.join(", "), false);
   set("x-forwarded-proto", forwarded.scheme, forwarded.trusted);
@@ -194,5 +210,17 @@ mod tests {
       ("x-forwarded-host", "b"),
     ];
     assert_eq!(map, headers(&expected));
+  }
+
+  #[test]
+  fn takes_a_header_out_however_it_is_spelled() {
+    let mut map = headers(&[
+      ("x_user", "a"),
+      ("x-user", "b"),
+      ("x_users", "c"),
+      ("x_user", "d"),
+    ]);
+    take_out(&mut map, &HeaderName::from_static("x-user"));
+    assert_eq!(map, headers(&[("x_users", "c")]));
   }
 }

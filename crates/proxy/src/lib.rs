@@ -47,5 +47,6 @@ pub use limentin_status::{
 };
 pub use limentin_stream::{Place, Purpose, Sockets};
 pub use limentin_tunnels::ForwardProxyStatus;
+pub use limentin_upstream::ServerStatus;
 pub use limentin_webrtc::CallNews;
 pub use together::{Others, Parts, Said, Waiting};

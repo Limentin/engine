@@ -109,6 +109,20 @@ servers = ["127.0.0.1:1"]
       let (got, body) = ask(at, who, "POST /handover", "", "").await;
       assert_eq!(got, handover, "{who}: {body}");
     }
+    // Whoever may only look can also try a change, and nothing else with that word.
+    let spare = r#"{"servers":["127.0.0.1:2"]}"#;
+    for (request, status) in [
+      ("PUT /config/pools/spare?try", 200),
+      ("PUT /config/pools/spare", 403),
+      ("DELETE /config/pools/web?try", 200),
+      ("DELETE /config/pools/none?try", 422),
+      ("POST /config/reload?try", 403),
+      ("POST /config/save?try", 403),
+      ("PUT /config?try", 403),
+    ] {
+      let (got, body) = ask(at, "vera", request, "", spare).await;
+      assert_eq!(got, status, "{request}: {body}");
+    }
     let history = call(&socket, Method::GET, "/history", String::new()).await;
     let history = history.expect("a history");
     assert!(history.contains("\"adam\""), "{history}");
@@ -118,6 +132,8 @@ servers = ["127.0.0.1:1"]
     let page = "sec-fetch-site: cross-site\r\n";
     assert_eq!(ask(at, "adam", server, page, drain).await.0, 403);
     assert_eq!(ask(at, "adam", "GET /status", page, "").await.0, 200);
+    let older = "origin: https://evil.test\r\n";
+    assert_eq!(ask(at, "adam", server, older, drain).await.0, 403);
     let own = "sec-fetch-site: same-origin\r\n";
     assert_eq!(ask(at, "adam", server, own, drain).await.0, 200);
 

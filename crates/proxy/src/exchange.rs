@@ -6,7 +6,7 @@ use http::request::Parts;
 use http::uri::PathAndQuery;
 use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::Either;
-use limentin_base::{Name, Place, log};
+use limentin_base::{Name, Place};
 use limentin_http::{Body, Progress, Untouched, track};
 use limentin_observe::{Kind, Span, TraceContext};
 use limentin_quic::CallError;
@@ -194,7 +194,7 @@ impl<'a> Exchange<'a> {
     untouched: bool,
   ) -> (Failure, bool) {
     let bad = |text: &str| Failure::new(StatusCode::BAD_GATEWAY, text);
-    let (what, failure, again) = match trouble {
+    let (what, mut failure, again) = match trouble {
       Trouble::Send(NoReply::Script(limentin_fastcgi::CallError::Impossible(why))) => (
         (*why).to_owned(),
         Failure::new(StatusCode::NOT_FOUND, "nothing is served here"),
@@ -221,7 +221,7 @@ impl<'a> Exchange<'a> {
             .contains(&StatusCode::GATEWAY_TIMEOUT),
       ),
     };
-    log(&format!("{}: {what}", taken.label()));
+    failure.cause = Some(taken.went_wrong(&what));
     (failure, again)
   }
 

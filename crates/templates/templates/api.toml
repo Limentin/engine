@@ -1,0 +1,73 @@
+#: An API for programs with keys and quotas, behind HTTPS.
+#: host: the name of the API, such as api.example.com. It has to lead to this computer
+#: to...: where the API listens, such as 127.0.0.1:3000 or 10.0.0.1:80
+#: contact: where the certificate authority can write to, such as admin@example.com
+#: keys = /etc/limentin/api-keys: the file with the lines that `limentin key <name> <plan>` writes
+
+[[virtual_servers]]
+name = "api"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [
+  # The key comes in the header X-API-Key. Nobody gets further without one.
+  { when = "path != '/health'", api_key = "programs" },
+  { limit = "each-program" },
+  # The API learns who asks. It never sees the key.
+  { headers = { set = { X-User = "${user}" } } },
+]
+routes = [{ path = "/", pool = "api" }]
+
+# Too much at once is answered with 429. Behind it, the quota of the plan counts.
+[[limiters]]
+name = "each-program"
+by = "${user}"
+requests = 50
+burst = 100
+concurrent = 20
+
+[[api_keys]]
+name = "programs"
+file = "<keys>"
+usage_file = "/var/lib/limentin/api-usage.json"
+
+[api_keys.plans]
+small = { requests = 1000, per = "day" }
+large = { requests = 1000000, per = "month" }
+
+[[pools]]
+name = "api"
+servers = ["<to...>"]
+health = { path = "/health" }
+# As many requests at once as the servers answer quickly. The gateway finds that out by trying.
+adaptive = { min = 2, max = 500 }
+
+[[certificates]]
+name = "api"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+# Only for the certificate authority. Programs that forget the s should notice.
+[[virtual_servers]]
+name = "http"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [{ path = "/", rules = [{ answer = { status = 404, text = "only over HTTPS" } }] }]
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["api"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["api"] }
+
+[[access_logs]]
+file = "/var/log/limentin/access.log"
+fields = { time = "${time.stamp}", who = "${user}", client = "${client}", method = "${method}", path = "${sent_path}", status = "${status}", ms = "${duration_ms}" }
+
+[admin]
+socket = "/run/limentin/admin.sock"

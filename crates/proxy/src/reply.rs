@@ -14,6 +14,8 @@ pub use limentin_quic::Silence;
 pub struct Failure {
   pub status: StatusCode,
   pub text: String,
+  /// What the client doesn't get to know.
+  pub cause: Option<String>,
   /// Such as what the client has to do to get in.
   pub headers: HeaderMap,
 }
@@ -23,6 +25,7 @@ impl Failure {
     Self {
       status,
       text: text.into(),
+      cause: None,
       headers: HeaderMap::new(),
     }
   }

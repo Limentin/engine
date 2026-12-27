@@ -1,6 +1,16 @@
 # Engine
 
-Limentin, the gateway: one Rust workspace of small crates, and one program, `limentin`. Steps 1 to 16 and 18 to 20 work: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, TCP and UDP for everything that isn't HTTP, plugins in a sandbox, a cache, files from disk, sign-in with an identity provider, tokens, keys and signed links, a filter for attacks and bots, a forward proxy for the way out, connected devices with MQTT, routing to AI models with budgets, several gateways that work as one, with program upgrades that lose no request, and DNS that sends clients to a site that works. In a Kubernetes cluster, the repository `kubernetes` runs it. The repository `plugins` has the kit to write plugins, and the first ones.
+Limentin, a gateway in Rust: one program that stands in front of your servers, for HTTP/1 to HTTP/3, TCP, UDP and DNS.
+
+**Want to use it?** The [guide](guide/README.md) starts with [installing it](guide/install.md) and [a first site](guide/first-site.md), and has a page for each topic, every [command](guide/commands.md) and every [option](guide/options/README.md). [SECURITY.md](SECURITY.md) says how to report a flaw.
+
+What it does: virtual servers, pools, health checks, retries, sticky clients, reload, a config API, TLS with automatic certificates and post-quantum keys, HTTP/2, HTTP/3 to clients and servers, WebTransport, WebRTC, WebSocket and gRPC, rules, limits, compression, logs, metrics and traces, plugins in a sandbox, a cache, files from disk, sign-in with an identity provider, tokens, keys and signed links, a filter for attacks and bots, a forward proxy for the way out, connected devices with MQTT, routing to AI models with budgets, several gateways that work as one, with program upgrades that lose no request, and DNS that sends clients to a site that works.
+
+Other repositories: `kubernetes` runs it in a cluster, `plugins` has the kit to write plugins and the first ones, `ui` is the web console, and `iac` the provider for Terraform.
+
+## Working on it
+
+`CLAUDE.md` explains the crates and the code rules.
 
 ```bash
 ./check.sh                    # everything that must pass before a push
@@ -26,6 +36,9 @@ python3 demos/step_16.py      # two model servers and an outside provider, and n
 python3 demos/step_18.py      # one of two gateways dies, and visitors keep their servers
 python3 demos/step_19.py      # the servers of one of two sites die, and DNS sends clients to the other
 python3 demos/step_20.py      # a site with PHP moves here from NGINX, and a mistake on the way is found
+guide/test/walk.sh             # a newcomer installs it, puts a site behind it and finds a fault, in Docker
+packaging/try.sh               # the packages on clean systems, in Docker
+fuzz/run.sh all                # made-up bytes for everything that reads what strangers send
 sudo demos/moving_address.py  # an address moves to the next gateway, on Linux
 python3 comparison/compare.py  # the same answers as NGINX for the same requests
 python3 comparison/php/run.py  # the same for two sites with PHP, with nginx and php-fpm
@@ -34,5 +47,3 @@ python3 comparison/attack-filter/run.py <folder>  # the tests of the OWASP rules
 python3 demos/step_3b.py      # certificates that a quantum computer can't fake
 python3 demos/step_3.py       # chats and gRPC calls go on while the certificate is replaced
 ```
-
-`CLAUDE.md` explains the crates and the code rules.

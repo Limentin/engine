@@ -1,0 +1,12 @@
+#:schema file:///usr/share/limentin/schema.json
+# The config of the gateway. Nothing listens on the network yet: this only lets the commands and the
+# console on this computer reach it.
+#
+#   limentin new        lists configs for common setups, and writes one into this file
+#   limentin console    opens the console in a browser, to do the same by hand
+#   limentin check      says whether a file is a good config
+#   limentin reload     uses this file after a change
+
+[admin]
+socket = "/run/limentin/admin.sock"
+change_log = "/var/log/limentin/changes.log"

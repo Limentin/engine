@@ -17,6 +17,7 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use limentin_base::log;
 use limentin_config::Role;
 use limentin_proxy::{Api, ApiAnswering, Purge, User, address_in_cache};
+use limentin_request::decode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::{UnixListener, UnixStream};
@@ -27,6 +28,7 @@ use crate::changes::{Who, shorten};
 use crate::edit::{self, Change};
 use crate::handover;
 use crate::look;
+use crate::parts::{self, Part};
 use crate::show;
 use crate::versions::{Admin, Applied, Refused, age};
 
@@ -167,8 +169,12 @@ fn refusal(status: StatusCode, reason: &str) -> Response<Bytes> {
 /// The same for everybody, wherever they come from. Whatever changes something is written down.
 pub async fn answer_to(admin: &Arc<Admin>, who: &Who, request: Request<Bytes>) -> Response<Bytes> {
   let (method, path) = (request.method().clone(), request.uri().path().to_owned());
-  let steps: Vec<&str> = path.trim_matches('/').split('/').collect();
-  let needs = needed(&method, &steps, who);
+  let steps: Vec<_> = path.trim_matches('/').split('/').map(decode).collect();
+  let steps: Vec<&str> = steps.iter().map(AsRef::as_ref).collect();
+  let needs = match is_a_try(&method, request.uri(), &steps) {
+    true => Some(Role::Viewer),
+    false => needed(&method, &steps, who),
+  };
   let changes = !matches!(needs, Some(Role::Viewer));
   let with = match steps.as_slice() {
     ["config"] => String::new(),
@@ -191,6 +197,15 @@ pub async fn answer_to(admin: &Arc<Admin>, who: &Who, request: Request<Bytes>) -
     admin.write_down(who, did, with, refused).await;
   }
   reply.unwrap_or_else(|(status, reason)| refusal(status, &reason))
+}
+
+/// Whether a change of a part of the config is only tried. That changes nothing.
+fn is_a_try(method: &Method, address: &http::Uri, steps: &[&str]) -> bool {
+  let is_part = matches!(
+    (method, steps),
+    (&Method::PUT | &Method::DELETE, ["config", _, ..])
+  );
+  is_part && address.query() == Some("try")
 }
 
 /// Which role somebody needs at least. Without one, nobody can do it from elsewhere.
@@ -250,6 +265,8 @@ struct SignedIn {
 async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<Bytes>) -> Reply {
   let (parts, body) = request.into_parts();
   let expected = expected_version(&parts.headers)?;
+  let is_only_a_try = is_a_try(&parts.method, &parts.uri, steps);
+  let is_only_new = parts.headers.contains_key(header::IF_NONE_MATCH);
   let title = who.title();
   let body = || String::from_utf8(body.to_vec()).map_err(|_| bad("the body is not text"));
   match (parts.method.clone(), steps) {
@@ -264,6 +281,10 @@ async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<B
       if let (Ok(Value::Object(status)), Some(others)) = (&mut status, admin.others()) {
         status.insert("cluster".to_owned(), json!(others));
       }
+      if let Ok(Value::Object(status)) = &mut status {
+        let config = json!({ "version": admin.number(), "saved": admin.is_saved().await });
+        status.insert("config".to_owned(), config);
+      }
       status
         .map(|status| as_json(&status))
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
@@ -273,11 +294,54 @@ async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<B
       let Some(now) = history.first() else {
         return Err(not_found());
       };
-      let mut response = as_text(now.text.clone());
-      if let Ok(version) = HeaderValue::from_str(&format!("\"{}\"", now.number)) {
-        response.headers_mut().insert(header::ETAG, version);
-      }
+      let mut response = match parts.uri.query() {
+        Some("format=json") => as_json(&parts::read_all(&now.text).map_err(|error| bad(&error))?),
+        _ => as_text(now.text.clone()),
+      };
+      response.headers_mut().extend(etag(now.number));
       Ok(response)
+    }
+    (Method::GET, ["me"]) => Ok(as_json(&json!({
+      "name": who.name,
+      "role": who.role.name(),
+      "program": env!("CARGO_PKG_VERSION"),
+    }))),
+    (Method::GET, ["schema"]) => Ok(as_json(&limentin_config::schema())),
+    (Method::GET, ["config", setting, name @ ..]) => {
+      let part = part(setting, name)?;
+      let history = admin.history().await;
+      let now = history.first().ok_or_else(not_found)?;
+      let there = parts::read(&now.text, part).map_err(|error| bad(&error))?;
+      let mut response = as_json(&there.ok_or_else(not_found)?);
+      response.headers_mut().extend(etag(now.number));
+      Ok(response)
+    }
+    (Method::PUT, ["config", setting, name @ ..]) => {
+      let part = part(setting, name)?;
+      let new: Value = from_json(&body()?)?;
+      let from = format!("{title}: {}", part.title());
+      let write = |text: &str| {
+        if is_only_new && parts::read(text, part)?.is_some() {
+          return Err(format!("the config has {} already", part.title()));
+        }
+        parts::write(text, part, new.clone())
+      };
+      match is_only_a_try {
+        true => admin.try_out(write).map(as_text).map_err(|no| refused(&no)),
+        false => applied(admin.change(&from, expected, write).await),
+      }
+    }
+    (Method::DELETE, ["config", setting, name @ ..]) => {
+      let part = part(setting, name)?;
+      let from = format!("{title}: without {}", part.title());
+      let remove = |text: &str| parts::remove(text, part);
+      match is_only_a_try {
+        true => admin
+          .try_out(remove)
+          .map(as_text)
+          .map_err(|no| refused(&no)),
+        false => applied(admin.change(&from, expected, remove).await),
+      }
     }
     (Method::PUT, ["config"]) => {
       let text = body()?;
@@ -404,6 +468,25 @@ async fn route(admin: &Arc<Admin>, who: &Who, steps: &[&str], request: Request<B
 }
 
 /// `If-Match: "7"` makes a change only if config 7 is still in use.
+fn etag(version: u64) -> Option<(header::HeaderName, HeaderValue)> {
+  let version = HeaderValue::from_str(&format!("\"{version}\"")).ok()?;
+  Some((header::ETAG, version))
+}
+
+fn part<'a>(setting: &'a str, name: &[&'a str]) -> Result<Part<'a>, (StatusCode, String)> {
+  match name {
+    [] => Ok(Part {
+      setting,
+      name: None,
+    }),
+    [name] => Ok(Part {
+      setting,
+      name: Some(name),
+    }),
+    _ => Err(not_found()),
+  }
+}
+
 fn expected_version(headers: &http::HeaderMap) -> Result<Option<u64>, (StatusCode, String)> {
   let Some(value) = headers.get(header::IF_MATCH) else {
     return Ok(None);

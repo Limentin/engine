@@ -296,7 +296,7 @@ class Demo:
             self.say("the provider ends the session", answer.status, 200)
         self.say("the cookie after that", ask("/wiki", Cookie=browser.cookie())[0], 401)
         browser.sign_in(f"{HERE}/wiki", "kim", "correct horse")
-        self.say("limentin sign-out", self.command("sign-out", "staff", "kim"), '{"ended":1}')
+        self.say("limentin sign-out", self.command("sign-out", "staff", "kim"), "1 session is over")
         self.say("the cookie after that", ask("/wiki", Cookie=browser.cookie())[0], 401)
 
     def programs(self) -> None:

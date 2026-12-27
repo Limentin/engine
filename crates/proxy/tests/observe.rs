@@ -154,6 +154,50 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn says_what_was_wrong_with_the_server_but_not_to_the_client() {
+    let file = std::env::temp_dir().join(format!("limentin-{}-why", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let text = format!(
+      r#"
+      access_logs = [{{ file = {file:?} }}]
+      pools = [{{ name = "main", servers = ["127.0.0.1:1"], passive = {{ failures = 1 }} }}]
+      [[virtual_servers]]
+      name = "web"
+      listen = "127.0.0.1:0"
+      routes = [{{ path = "/", pool = "main" }}]
+      "#
+    );
+    let gateway = Gateway::start(Config::parse(&text).expect("a config"));
+    let gateway = gateway.await.expect("a gateway");
+    let address = gateway.addresses().await[0];
+    let answer = ask(address, "GET /a HTTP/1.1\r\nHost: a.com").await;
+    assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+    assert!(!answer.contains("127.0.0.1"), "{answer}");
+    let status = gateway.status();
+    let trouble = &status.pools[0].servers[0].last_trouble;
+    let trouble = trouble.as_ref().expect("the server is not there");
+    assert!(trouble.what.contains("refused"), "{}", trouble.what);
+    let question = Question {
+      method: http::Method::GET,
+      url: "http://a.com/a".parse().expect("an address"),
+      headers: HeaderMap::new(),
+      client: None,
+    };
+    let story = gateway.explain(question).expect("an answer").join("\n");
+    assert!(story.contains("  127.0.0.1:1 is paused: "), "{story}");
+    assert!(story.ends_with("  no server of it is up"), "{story}");
+    gateway.stop().await;
+    let line = std::fs::read_to_string(&file).expect("a log");
+    std::fs::remove_file(&file).expect("a file");
+    let line: Value = serde_json::from_str(line.trim()).expect("a line of JSON");
+    let why = line["why"].as_str().expect("the server is not there");
+    assert!(
+      why.starts_with("127.0.0.1:1: ") && why.contains("refused"),
+      "{why}"
+    );
+  }
+
+  #[tokio::test]
   async fn metrics_and_traces() {
     let mut all = setup("numbers").await;
     let parent = "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";

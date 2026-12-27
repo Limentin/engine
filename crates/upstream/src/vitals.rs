@@ -13,6 +13,8 @@ pub struct Vitals {
   failed: u32,
   paused_until: Option<Instant>,
   up_since: Instant,
+  /// What went wrong with the last request that didn't work.
+  trouble: Option<(String, Instant)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +52,7 @@ impl Vitals {
       failed: 0,
       paused_until: None,
       up_since: now,
+      trouble: None,
     }
   }
 
@@ -124,6 +127,16 @@ impl Vitals {
     };
     self.checked = next;
     Some(change)
+  }
+
+  /// The words for people, and how long ago it was.
+  pub fn last_trouble(&self) -> Option<(String, Duration)> {
+    let (what, when) = self.trouble.as_ref()?;
+    Some((what.clone(), when.elapsed()))
+  }
+
+  pub fn went_wrong(&mut self, what: &str, now: Instant) {
+    self.trouble = Some((what.to_owned(), now));
   }
 
   pub fn request_worked(&mut self) {

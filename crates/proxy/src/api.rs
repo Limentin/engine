@@ -6,7 +6,8 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use http::uri::PathAndQuery;
-use http::{Method, Request, Response, StatusCode, Uri};
+use http::{Request, Response, StatusCode, Uri};
+use limentin_access::is_from_here;
 use limentin_config::Role;
 use limentin_http::full;
 
@@ -31,13 +32,6 @@ pub struct User {
   pub client: IpAddr,
 }
 
-/// Browsers send cookies along, whichever page asks them to.
-fn comes_from_another_page(visit: &Visit<'_>) -> bool {
-  let from = visit.parts.headers.get("sec-fetch-site");
-  let is_read = matches!(visit.parts.method, Method::GET | Method::HEAD);
-  !is_read && from.is_some_and(|from| from != "same-origin" && from != "none")
-}
-
 pub async fn ask(visit: &mut Visit<'_>, path: &PathAndQuery) -> Result<Reply, Failure> {
   let name = visit.known.user.clone();
   let nobody = "the config API is only for users who have signed in";
@@ -45,7 +39,8 @@ pub async fn ask(visit: &mut Visit<'_>, path: &PathAndQuery) -> Result<Reply, Fa
   let role = visit.snapshot.config.admin.users.get(&name).copied();
   let stranger = "this user has no role under [admin]";
   let role = role.ok_or_else(|| Failure::new(StatusCode::FORBIDDEN, stranger))?;
-  if comes_from_another_page(visit) {
+  // Browsers send cookies along, whichever page asks them to.
+  if !is_from_here(&visit.parts.method, &visit.parts.headers, false, &[]) {
     let text = "another web page can't change anything here";
     return Err(Failure::new(StatusCode::FORBIDDEN, text));
   }

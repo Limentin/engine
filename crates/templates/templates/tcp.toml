@@ -1,0 +1,28 @@
+#: A database or anything else over TCP that isn't HTTP, with several servers.
+#: listen: where clients come in, such as 0.0.0.0:5432
+#: to...: the servers, such as 10.0.0.1:5432
+
+[[streams]]
+name = "service"
+listen = "<listen>"
+pool = "servers"
+# Nothing may move for so long. An open connection of an application is often silent.
+idle_seconds = 3600
+rules = [
+  # Only from inside.
+  { when = "client not in ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8']", refuse = true },
+]
+
+# Every two seconds, the gateway connects to each server and hangs up again.
+[[pools]]
+name = "servers"
+servers = ["<to...>"]
+balance = "least-connections"
+health = { interval_seconds = 2, timeout_seconds = 1 }
+
+[[access_logs]]
+file = "/var/log/limentin/connections.log"
+fields = { time = "${time.stamp}", client = "${client}", server = "${server}", status = "${status}", ms = "${duration_ms}", in = "${bytes_received}", out = "${bytes_sent}" }
+
+[admin]
+socket = "/run/limentin/admin.sock"

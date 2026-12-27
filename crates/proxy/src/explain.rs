@@ -299,10 +299,24 @@ impl Story {
     };
     let pool = self.pool.clone();
     let pool = pool.or_else(|| route.pool.as_ref().map(ToString::to_string));
-    self.say(match pool {
-      Some(pool) => format!("pool {pool} gets {} {path}{how}", self.known.method),
-      None => "nothing is left to do: status 404".to_owned(),
-    });
+    let Some(name) = pool else {
+      return self.say("nothing is left to do: status 404");
+    };
+    self.say(format!(
+      "pool {name} gets {} {path}{how}",
+      self.known.method
+    ));
+    let snapshot = Arc::clone(&self.known.snapshot);
+    if let Some((_, pool)) = snapshot
+      .pools
+      .all()
+      .find(|(other, _)| other.as_str() == name)
+    {
+      let missing = pool.status().missing();
+      self
+        .lines
+        .extend(missing.into_iter().map(|line| format!("  {line}")));
+    }
   }
 
   /// Asks the filter for attacks. Returns whether it refuses the request.

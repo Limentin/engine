@@ -63,9 +63,12 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     && file.forward_proxies.is_empty()
     && file.mqtt.is_empty()
     && file.dns.is_empty();
-  if has_nothing {
+  // With a config API, everything else can come later.
+  if has_nothing && file.admin.socket.is_none() {
     return wrong(
-      "the config needs at least one virtual server, stream, forward proxy, mqtt or dns".to_owned(),
+      "the config needs at least one virtual server, stream, forward proxy, mqtt or dns, or an \
+       [admin] socket to add them later"
+        .to_owned(),
     );
   }
 
@@ -1651,6 +1654,13 @@ mod tests {
       .expect_err("a refusal")
       .to_string();
     assert!(error.contains(words), "{error:?} doesn't say {words:?}");
+  }
+
+  #[test]
+  fn a_config_without_anything_needs_a_way_to_add_it() {
+    let error = Config::parse_for("", "a").expect_err("nobody could ever use it");
+    assert!(error.to_string().contains("[admin] socket"), "{error}");
+    Config::parse_for("admin = { socket = \"/tmp/a.sock\" }", "a").expect("a good start");
   }
 
   #[test]

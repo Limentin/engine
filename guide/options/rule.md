@@ -1,0 +1,102 @@
+<!-- Made by guide/options.py. Change the descriptions in the code instead. -->
+
+# A rule
+
+Something that happens to a request, an answer or a connection. Without `when`, it always does.
+
+- **`when`** (text): The condition, such as `path starts_with '/api/' and method == 'POST'`.
+- **`limit`** (text or list of text): Names of `limiters` that count this request.
+- **`password`** (table): Asks for a name and a password.
+  - **`file`** (required, text): A file as `htpasswd -B` writes it.
+  - **`realm`** (text): What the browser says that it is for. Without it: `"this site"`.
+- **`cors`** (table): Says which other websites may read the answers in a browser.
+  - **`origins`** (required, text or list of text): The websites, such as `https://app.example.com` or `https://*.example.org`.
+  - **`methods`** (list of text): The methods that they may use. Without it: `["GET", "HEAD", "POST"]`.
+  - **`headers`** (list of text): The headers that they may send.
+  - **`show_headers`** (list of text): The headers of answers that they may read.
+  - **`credentials`** (yes or no): With the cookies of the visitor. Without it: `false`.
+  - **`seconds`** (whole number): How long a browser remembers it. Without it: `600`.
+- **`csrf`** (table): Refuses forms and WebSockets of other websites.
+  - **`trusted`** (list of text): Websites that may, such as `https://shop.example.com`.
+- **`token`** (text): The name of `tokens`. Lets nobody in without a valid one.
+- **`sign_in`** (text or table): The name of a `sign_ins`. Sends people to their identity provider.
+  - **`in`** (required, text): The name of a `sign_ins`.
+  - **`optional`** (yes or no): Looks who it is, but lets everybody in. Without it: `false`.
+- **`api_key`** (text): The name of `api_keys`. Lets nobody in without a valid key.
+- **`signed_link`** (table): Only lets signed addresses in, as `limentin sign` makes them.
+  - **`secret_file`** (required, text): The file with the secret, up to four lines with the newest first.
+  - **`for`** (text): Whom a link is for, such as `${client}`.
+- **`credentials`** (text): The name of a `credentials`, which the server gets.
+- **`security_headers`** (table): Adds the headers that every page should have. `{}` is enough.
+  - **`https_only_days`** (whole number): How long browsers only come over HTTPS. 0 leaves it out.
+  - **`frames`** (text): Who may show the page in a frame.
+  - **`referrer`** (text): What other websites learn about where a visitor comes from.
+  - **`content`** (text): Where a page may load things from (`Content-Security-Policy`).
+  - **`features`** (text): What a page may use, such as the camera (`Permissions-Policy`).
+- **`bots`** (text): The name of a `bots`. Keeps programs out.
+- **`filter`** (text or table): The name of a `filters` that looks for attacks, or `off`.
+  - **`name`** (required, text): The name of a `filters`.
+  - **`mode`** (one of `watch`, `block`): Another mode for these.
+- **`ask`** (table): Asks a service of yours whether the request may go on.
+  - **`pool`** (required, text): The pool with the service.
+  - **`path`** (required, text): The path to ask for.
+  - **`copy_headers`** (list of text): Headers of its answer that the server gets.
+- **`count`** (text or list of text): Names of `counters` that count this.
+- **`headers`** (table): Changes headers of the request.
+  - **`remove`** (list of text): Names to take away.
+  - **`set`** (table): Headers that then have only this value.
+  - **`add`** (table): Headers that are added to those that are there.
+- **`rewrite`** (text): Another path for the server, such as `/product?id=${1}`.
+- **`pool`** (text): Another pool.
+- **`plugin`** (text or list of text): Names of `plugins` that see the request.
+- **`cache`** (text or table): The name of a `caches` that keeps the answers.
+  - **`in`** (text): The name of a `caches`.
+  - **`seconds`** (whole number): How long, when the server doesn't say it.
+  - **`statuses`** (table): The same for other statuses, such as `{ 404 = 10, 500-599 = 1 }`.
+  - **`ignore_server`** (yes or no): These times count more than what the server says. Without it: `false`.
+  - **`key`** (text or list of text): Keeps one answer for each of these, such as `${cookie.language}`.
+  - **`without_query`** (list of text): Parts of the query that change nothing, such as `utm_*`. The server never gets them.
+  - **`without_cookies`** (yes or no): Takes the cookies away from the request. Without it: `false`.
+  - **`without_headers`** (list of text): Takes these headers away from the request.
+  - **`stale_on_error_seconds`** (whole number): Old answers for so long when the server fails.
+  - **`stale_while_refresh_seconds`** (whole number): Old answers for so long while a new one comes.
+  - **`parts_mb`** (whole number): Keeps long answers in parts of this size, and only those that somebody wanted.
+  - **`obey_clients`** (yes or no): A client can ask for a new answer. Without it: `false`.
+  - **`tags_header`** (text): The header in which the server names tags, for purges.
+  - **`tell_clients`** (yes or no): Says in the header `Cache-Status` where the answer came from. Without it: `false`.
+- **`copy_to`** (text or table): The name of a pool that gets a copy. Nobody waits for its answer.
+  - **`pool`** (required, text): The pool.
+  - **`percent`** (number): The share of the requests. Without it: `100.0`.
+- **`fault`** (table): Breaks something on purpose, for tests.
+  - **`percent`** (number): The share of the requests. Without it: `100.0`.
+  - **`delay_ms`** (whole number): Waits so long. Without it: `0`.
+  - **`status`** (whole number): Answers with this status.
+- **`answer_headers`** (table): Changes headers of the answer.
+  - **`remove`** (list of text): Names to take away.
+  - **`set`** (table): Headers that then have only this value.
+  - **`add`** (table): Headers that are added to those that are there.
+- **`fix_redirects`** (yes or no): Repairs the `Location` of a server that doesn't know its public address. Without it: `false`.
+- **`cookies`** (table): Repairs the cookies of a server that doesn't know its public address.
+  - **`domain`** (text): The domain.
+  - **`path`** (text): The path.
+  - **`secure`** (yes or no): Only over TLS. Without it: `false`.
+  - **`http_only`** (yes or no): Scripts can't read them. Without it: `false`.
+  - **`same_site`** (one of `Strict`, `Lax`, `None`): Whether other websites can send them along.
+- **`redirect`** (text or table): Sends the client to another address.
+  - **`to`** (required, text): The address or the path.
+  - **`status`** (whole number): 301, 302, 303, 307 or 308. Without it: `302`.
+- **`answer`** (table): Answers by itself.
+  - **`status`** (whole number): The status. Without it, it is 200, or the one that the answer has already.
+  - **`text`** (text): The text.
+  - **`file`** (text): Instead of `text`: a file.
+  - **`content_type`** (text): What it is. Without it: `"text/plain; charset=utf-8"`.
+- **`fetch`** (table): Takes the answer from a pool, such as an error page.
+  - **`pool`** (required, text): The pool.
+  - **`path`** (required, text): The path to ask for.
+  - **`status`** (whole number): The status that the client gets.
+- **`go_to`** (text): Goes on with another route: its name, or a path. After an answer, that route answers instead.
+- **`refuse`** (yes or no): Hangs up without an answer. Without it: `false`.
+- **`timeouts`** (table): How long servers may take.
+  - **`answer_ms`** (whole number): All tries together, until the answer begins.
+  - **`try_ms`** (whole number): One server, until its answer begins.
+- **`last`** (yes or no): Skips the rules after this one. Without it: `false`.

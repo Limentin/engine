@@ -30,6 +30,22 @@ mod tests {
   }
 
   #[test]
+  fn a_small_cache_only_keeps_small_answers() {
+    let largest = |megabytes: u32| {
+      let text = format!(
+        "admin = {{ socket = \"s\" }}\ncaches = [{{ name = \"c\", memory_mb = {megabytes} }}]"
+      );
+      let config = Config::parse(&text).expect("a config");
+      config
+        .caches
+        .first()
+        .map(|cache| cache.largest / (1024 * 1024))
+    };
+    assert_eq!(largest(2), Some(2));
+    assert_eq!(largest(200), Some(16));
+  }
+
+  #[test]
   fn the_narrower_range_of_statuses_comes_first() {
     let rule = "{ in = \"c\", seconds = 60, statuses = { 400-499 = 1, 404 = 5 } }";
     let seconds = &caching("", rule).expect("a cache").seconds;

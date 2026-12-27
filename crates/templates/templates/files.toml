@@ -1,0 +1,50 @@
+#: A website from a folder, behind HTTPS.
+#: host: the name that people type, such as www.example.com. It has to lead to this computer
+#: folder: where the files are, such as /var/www/site
+#: contact: where the certificate authority can write to, such as admin@example.com
+
+[[virtual_servers]]
+name = "to-https"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "https://${host}${sent_target}", status = 308 } }] },
+]
+
+[[virtual_servers]]
+name = "site"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [
+  { security_headers = {} },
+  # A page of your own instead of the short text. Take the # away once there is one.
+  # { when = "status == 404", answer = { file = "<folder>/404.html", content_type = "text/html" } },
+]
+
+# `/about` finds about.html, and a folder shows its index.html.
+[[virtual_servers.routes]]
+path = "/"
+files = { folder = "<folder>", endings = [".html"] }
+
+[[certificates]]
+name = "site"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["site"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["site"] }
+
+[[access_logs]]
+file = "/var/log/limentin/access.log"
+
+[admin]
+socket = "/run/limentin/admin.sock"

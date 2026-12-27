@@ -1,0 +1,57 @@
+#: The web console and the config API for a team, where each person has a key and a role.
+#: host: the name of the console, such as gateway.example.com. It has to lead to this computer
+#: contact: where the certificate authority can write to, such as admin@example.com
+#: admin: the name of whoever may change everything, such as sam
+#: keys = /etc/limentin/console-keys: the file with a line for each key. `limentin key <name>` makes both
+#: console = /usr/share/limentin/console: the folder with the files of the console
+
+[[virtual_servers]]
+name = "to-https"
+listen = ["0.0.0.0:80", "[::]:80"]
+routes = [
+  { path = "/", rules = [{ redirect = { to = "https://${host}${sent_target}", status = 308 } }] },
+]
+
+[[virtual_servers]]
+name = "console"
+hosts = ["<host>"]
+listen = ["0.0.0.0:443", "[::]:443"]
+compression = {}
+rules = [
+  { security_headers = { content = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'" } },
+  # Only from here. Take this out if people work from elsewhere.
+  { when = "client not in ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']", answer = { status = 403 } },
+]
+routes = [
+  # The page itself holds no secret. Whoever opens it is asked for a key.
+  { path = "/", files = { folder = "<console>" } },
+  # What it asks for needs the key, and each name has a role below.
+  { path = "/api", admin = true, strip_prefix = true, rules = [{ api_key = "console" }] },
+]
+
+[[api_keys]]
+name = "console"
+file = "<keys>"
+
+[admin]
+socket = "/run/limentin/admin.sock"
+change_log = "/var/log/limentin/changes.log"
+# A viewer may look, an operator may take servers out and change tables, an admin may do everything.
+users = [{ name = "<admin>", role = "admin" }]
+
+[[certificates]]
+name = "console"
+hosts = ["<host>"]
+
+[acme]
+folder = "/var/lib/limentin/certificates"
+terms_agreed = true
+contact = "mailto:<contact>"
+
+[[listeners]]
+address = "0.0.0.0:443"
+tls = { certificates = ["console"] }
+
+[[listeners]]
+address = "[::]:443"
+tls = { certificates = ["console"] }

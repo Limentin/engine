@@ -19,7 +19,9 @@ pub use body::{
 pub use buffer::{Buffer, buffer};
 pub use coding::{choose_coding, pack, unpack};
 pub use grpc::{end_grpc_at, grpc_refusal, grpc_timeout, is_grpc};
-pub use headers::{Forwarded, join_cookies, remove_connection_headers, set_forwarded_headers};
+pub use headers::{
+  Forwarded, join_cookies, remove_connection_headers, set_forwarded_headers, take_out,
+};
 pub use messages::{Direction, Kind, carry_messages};
 pub use tunnel::tunnel;
 pub use websocket::{

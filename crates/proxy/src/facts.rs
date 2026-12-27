@@ -61,6 +61,8 @@ pub struct Known {
   /// The body, if a rule asked for it and it is JSON.
   pub json: Option<Value>,
   pub answer: Option<Answered>,
+  /// Why the gateway answered itself.
+  pub refusal: Option<String>,
   pub server_time: Option<Duration>,
   /// What a request to an AI model took, and the message to a server with tools.
   pub model: Option<Arc<Report>>,
@@ -149,6 +151,7 @@ impl Known {
       filtered: None,
       json: None,
       answer: None,
+      refusal: None,
       server_time: None,
       model: None,
       tool: None,
@@ -256,6 +259,7 @@ impl Facts for Known {
       Field::TraceId => Cow::Owned(format!("{:032x}", self.trace().0.trace)),
       Field::Visitor => Cow::Borrowed(self.visitor.as_deref()?),
       Field::PrivateLink => Cow::Borrowed(self.ends.private_link.as_deref()?),
+      Field::Refusal => Cow::Borrowed(self.refusal.as_deref()?),
       Field::Cache => Cow::Borrowed(self.cache?),
       Field::ServerTime => Cow::Owned(milliseconds(self.server_time?)),
       Field::Duration => Cow::Owned(milliseconds(self.started.elapsed())),
@@ -283,7 +287,6 @@ impl Facts for Known {
       | Field::CallServerTime
       | Field::CallEnd
       | Field::DestinationPort
-      | Field::Refusal
       | Field::MqttClient
       | Field::MqttVersion
       | Field::MqttGroup

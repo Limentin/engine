@@ -62,6 +62,9 @@ pub struct Caching {
   pub tells: bool,
 }
 
+/// Of an answer, if the config doesn't say it.
+const LARGEST_MB: u32 = 16;
+
 pub fn check_cache(cache: file::Cache) -> Result<Cache> {
   let name = check_name("cache", &cache.name)?;
   let what = format!("cache {name}");
@@ -69,7 +72,10 @@ pub fn check_cache(cache: file::Cache) -> Result<Cache> {
     above_zero(&format!("{what}: {key}"), megabytes).map(|number| u64::from(number) * MEGABYTE)
   };
   let memory = bytes("memory_mb", cache.memory_mb)?;
-  let largest = bytes("largest_mb", cache.largest_mb)?;
+  let largest = cache
+    .largest_mb
+    .unwrap_or_else(|| cache.memory_mb.min(LARGEST_MB));
+  let largest = bytes("largest_mb", largest)?;
   if largest > memory {
     return wrong(format!(
       "{what}: largest_mb is more than memory_mb, but an answer is held in memory while it comes"

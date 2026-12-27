@@ -1,0 +1,13 @@
+# What the parts of configs in the guide name without having it. See `pages.py`.
+pools = [
+  { name = "app", servers = ["127.0.0.1:3000"] },
+  { name = "api", servers = ["127.0.0.1:3000"] },
+  { name = "next", servers = ["127.0.0.1:3001"] },
+]
+certificates = [
+  { name = "site", certificate = "/etc/limentin/authority/example.pem", key = "/etc/limentin/authority/example.key" },
+]
+limiters = [{ name = "each-client", by = "${client}", requests = 100 }]
+
+[admin]
+socket = "/run/limentin/admin.sock"

@@ -3,10 +3,12 @@
 use std::fmt::Write;
 
 use limentin_proxy::{
-  AiStatus, CacheStatus, DnsStatus, ForwardProxyStatus, McpStatus, MqttStatus, SiteStatus, Status,
-  Sum, WebRtcStatus,
+  AiStatus, CacheStatus, DnsStatus, ForwardProxyStatus, McpStatus, MqttStatus, ServerStatus,
+  SiteStatus, Status, Sum, WebRtcStatus,
 };
 use limentin_share::ShareStatus;
+
+use crate::words::ago;
 
 pub fn text(status: &Status, version: u64, others: Option<&ShareStatus>) -> String {
   let mut out = format!("config {version}\n");
@@ -179,7 +181,7 @@ pub fn text(status: &Status, version: u64, others: Option<&ShareStatus>) -> Stri
         server.requests.to_string(),
         server.failures.to_string(),
         format!("{:.1}", server.latency_ms),
-        server.reason.clone().unwrap_or_default(),
+        why(server),
       ]);
     }
   }
@@ -419,7 +421,14 @@ fn calls(out: &mut String, all: &[WebRtcStatus]) {
   table(out, &rows);
 }
 
-fn table(out: &mut String, rows: &[Vec<String>]) {
+/// Why it is down, or else what went wrong last.
+fn why(server: &ServerStatus) -> String {
+  let trouble = server.last_trouble.as_ref();
+  let trouble = trouble.map(|last| format!("{}, {}", last.what, ago(last.seconds_ago)));
+  server.reason.clone().or(trouble).unwrap_or_default()
+}
+
+pub fn table(out: &mut String, rows: &[Vec<String>]) {
   let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
   let width = |column: usize| {
     rows

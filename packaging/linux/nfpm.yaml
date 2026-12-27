@@ -1,0 +1,46 @@
+# Packages for Debian, Ubuntu, RHEL, Fedora and the like. `package.sh` sets the variables.
+name: limentin
+arch: ${PROCESSOR}
+platform: linux
+version: ${VERSION}
+section: net
+priority: optional
+maintainer: Limentin <https://github.com/Limentin>
+description: |
+  Gateway for HTTP, TCP and UDP
+  Load balancer, reverse proxy and API gateway with HTTP/3, WebSocket, WebTransport,
+  gRPC, WebRTC, MQTT and DNS, a config API, a web console and certificates that it
+  gets by itself.
+homepage: https://github.com/Limentin
+# Until a licence is chosen.
+license: All rights reserved
+
+overrides:
+  deb:
+    depends: [libc6 (>= 2.31), libgcc-s1, ca-certificates, passwd]
+  rpm:
+    depends: [glibc >= 2.31, libgcc, ca-certificates, shadow-utils]
+
+contents:
+  - src: ${STAGE}/bin/limentin
+    dst: /usr/bin/limentin
+    expand: true
+  - src: ${STAGE}/share/
+    dst: /usr/share/
+    type: tree
+    expand: true
+  - src: packaging/linux/limentin.service
+    dst: /usr/lib/systemd/system/limentin.service
+  - dst: /etc/limentin
+    type: dir
+    file_info: { mode: 0750, owner: limentin, group: limentin }
+  - src: packaging/limentin.toml
+    dst: /etc/limentin/limentin.toml
+    type: config|noreplace
+    file_info: { mode: 0640, owner: limentin, group: limentin }
+
+scripts:
+  preinstall: packaging/linux/before-install.sh
+  postinstall: packaging/linux/after-install.sh
+  preremove: packaging/linux/before-remove.sh
+  postremove: packaging/linux/after-remove.sh
