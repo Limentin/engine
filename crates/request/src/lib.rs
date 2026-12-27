@@ -71,6 +71,13 @@ pub fn read_opening(request: &Parts) -> Result<Target, Refusal> {
   {
     return Err(Refusal::TwoLengths);
   }
+  // Some servers can't tell `Transfer_Encoding` from the real one, and would end the body elsewhere.
+  if ["transfer_encoding", "content_length"]
+    .iter()
+    .any(|name| request.headers.contains_key(*name))
+  {
+    return Err(Refusal::TwoLengths);
+  }
   let path = clean_path(request.uri.path())?;
   Ok(Target {
     host: host(request)?,
@@ -155,8 +162,15 @@ fn host(request: &Parts) -> Result<String, Refusal> {
 pub fn read_host(host: &str) -> Result<String, Refusal> {
   let authority: http::uri::Authority = host.parse().map_err(|_| Refusal::Host)?;
   let name = authority.host();
+  // Whoever reads the port in another way than we do may also read another host.
+  let port = host.get(name.len()..).unwrap_or("@");
+  let is_number = |port: &str| {
+    port.bytes().all(|byte| byte.is_ascii_digit())
+      && (port.is_empty() || port.parse::<u16>().is_ok())
+  };
+  let is_good = port.is_empty() || port.strip_prefix(':').is_some_and(is_number);
   let name = name.strip_suffix('.').unwrap_or(name);
-  if name.is_empty() || host.contains('@') {
+  if name.is_empty() || host.contains('@') || !is_good {
     return Err(Refusal::Host);
   }
   Ok(name.to_ascii_lowercase())
@@ -201,6 +215,38 @@ mod tests {
         query: Some("c=d".into())
       }
     );
+  }
+
+  #[test]
+  fn a_port_is_a_number() {
+    for host in [
+      "a.com",
+      "a.com:",
+      "a.com:80",
+      "[::1]",
+      "[::1]:443",
+      "a.com.:1",
+    ] {
+      assert!(read_host(host).is_ok(), "{host}");
+    }
+    for host in [
+      "a.com:x",
+      "a.com:80:81",
+      "a.com:+80",
+      "a.com:65536",
+      "[::1]x",
+      "a.com:80@b",
+    ] {
+      assert_eq!(read_host(host), Err(Refusal::Host), "{host}");
+    }
+  }
+
+  #[test]
+  fn an_underscore_hides_no_length() {
+    for name in ["Transfer_Encoding", "content_length"] {
+      let read = read_with("/", &[("host", "a"), (name, "1")]);
+      assert_eq!(read, Err(Refusal::TwoLengths), "{name}");
+    }
   }
 
   #[test]
