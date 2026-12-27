@@ -1,0 +1,8 @@
+# Only what the program is made of, so that a change elsewhere doesn't build it again.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!limentin
+!packaging/limentin.toml
+!vendor
