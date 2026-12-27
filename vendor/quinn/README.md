@@ -1,8 +1,7 @@
 # quinn 0.11.12, with three changes
 
 A copy of the crate [quinn](https://crates.io/crates/quinn/0.11.12) (MIT or Apache 2.0), which moves
-the packets of QUIC. The protocol itself is in `quinn-proto`, which isn't changed and comes from
-crates.io. All changes are in `src/connection.rs` and marked with "Limentin":
+the packets of QUIC. The protocol itself is in `../quinn-proto`. All changes are in `src/connection.rs` and marked with "Limentin":
 
 - `MAX_TRANSMIT_SEGMENTS` is 45 instead of 10: how many packets the system gets in one call.
 - `MAX_TRANSMIT_DATAGRAMS` is 90 instead of 20: how many a connection sends before others have their

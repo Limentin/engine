@@ -171,3 +171,4 @@ strip = true
 # Sends more packets in one call. See the README there.
 [patch.crates-io]
 quinn = { path = "vendor/quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }

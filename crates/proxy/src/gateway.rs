@@ -108,6 +108,11 @@ impl Gateway {
     let places = Places::new(config.limits.connections);
     let udp_places = Places::new(config.limits.udp_sessions);
     let snapshot = Arc::new(Snapshot::new(config, None).await?);
+    let threads = (0..limentin_workers::count()).filter_map(limentin_workers::at);
+    let warm = threads.map(|one| one.spawn(async { limentin_tls::warm_up() }));
+    for one in warm.collect::<Vec<_>>() {
+      let _ = one.await;
+    }
     let mut run = fastrand::u64(..).to_be_bytes();
     if let (Some(first), Some(older)) = (run.first_mut(), before.run) {
       *first = older.first().map_or(0, |older| older.wrapping_add(1));

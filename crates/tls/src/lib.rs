@@ -91,3 +91,10 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 fn wrong(path: &Path, reason: &dyn std::fmt::Display) -> String {
   format!("{}: {reason}", path.display())
 }
+
+/// Collects the randomness from which this thread makes its keys. It takes about 25 ms, once, and
+/// otherwise the first client of the thread would wait for it.
+pub fn warm_up() {
+  // Whoever really needs randomness asks again and sees the error.
+  let _ = aws_lc_rs::rand::fill(&mut [0; 32]);
+}
