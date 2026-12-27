@@ -12,7 +12,7 @@ use limentin_config::{
 };
 use limentin_expression::Found;
 use limentin_http::{ChangeFields, fix_location};
-use limentin_limits::{Pass, Refused};
+use limentin_limits::{Pass, Refused, key_of};
 use limentin_request::{clean_path, merge_slashes};
 use limentin_upstream::{Server, Taken};
 
@@ -180,7 +180,7 @@ impl<'a> Visit<'a> {
     let Some(by) = limiters.key(name) else {
       return Ok(());
     };
-    let key = self.known.key(by);
+    let key = key_of(by, &self.known);
     let Some((result, pass)) = limiters.enter(name, &key, Instant::now()) else {
       return Ok(());
     };

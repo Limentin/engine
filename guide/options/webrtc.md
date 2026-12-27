@@ -8,7 +8,7 @@ Calls between browsers and media servers.
 - **`listen`** (required, text): The UDP address where media comes in.
 - **`public`** (text or list of text): Where clients find that address, when it is another one.
 - **`calls`** (whole number): The most calls at the same time. Without it: `10000`.
-- **`calls_per_client`** (whole number): The most calls from one address. Without it: `100`.
+- **`calls_per_client`** (whole number): The most calls from one address, or from one `/64` with IPv6. Without it: `100`.
 - **`paths_per_call`** (whole number): The most addresses that a client may use for one call. Without it: `8`.
 - **`silence_seconds`** (whole number): A call is over when nothing came from its client for so long. Without it: `60`.
 - **`relay`** (table): For networks without UDP: carries the packets over TLS.

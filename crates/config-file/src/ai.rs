@@ -121,7 +121,8 @@ pub struct Price {
 pub struct Budget {
   /// Its name, for logs.
   pub name: String,
-  /// Who is counted apart, such as `${user}`.
+  /// Who is counted apart, such as `${user}`. For `${client}` with IPv6, all addresses of a `/64`
+  /// are one client.
   pub by: String,
   /// Only counts requests for which this holds.
   pub when: Option<String>,

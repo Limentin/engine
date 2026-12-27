@@ -28,9 +28,35 @@ pub fn decode(text: &str) -> Cow<'_, str> {
   Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// What all headers with this name say together, as RFC 9110 5.3 puts them into one. A client can
+/// send the same header twice, and a rule that knows only the first one could be led past.
+pub fn join<'a>(name: &str, mut values: impl Iterator<Item = &'a [u8]>) -> Option<Cow<'a, str>> {
+  let mut all = String::from_utf8_lossy(values.next()?);
+  for value in values {
+    let between = if name.eq_ignore_ascii_case("cookie") {
+      "; "
+    } else {
+      ", "
+    };
+    let text = all.to_mut();
+    text.push_str(between);
+    text.push_str(&String::from_utf8_lossy(value));
+  }
+  Some(all)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn headers_with_one_name_are_one_text() {
+    let join = |name, values: &[&'static str]| join(name, values.iter().map(|one| one.as_bytes()));
+    assert_eq!(join("a", &[]), None);
+    assert!(matches!(join("a", &["x"]), Some(Cow::Borrowed("x"))));
+    assert_eq!(join("a", &["x", "", "y"]).as_deref(), Some("x, , y"));
+    assert_eq!(join("Cookie", &["a=1", "b=2"]).as_deref(), Some("a=1; b=2"));
+  }
 
   #[test]
   fn reads_values_of_queries() {

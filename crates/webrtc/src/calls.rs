@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand;
+use limentin_base::network_of;
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
@@ -226,7 +227,7 @@ impl Call {
       id,
       server,
       home,
-      owner,
+      owner: network_of(owner),
       started: Instant::now(),
       silent: Mutex::new(Some(Instant::now())),
       paths: AtomicUsize::new(0),
@@ -437,7 +438,7 @@ impl Calls {
     if inner.calls.len() >= limits.calls {
       return Err(Full::Calls);
     }
-    let of_client = inner.clients.get(&client).copied().unwrap_or(0);
+    let of_client = inner.clients.get(&network_of(client)).copied().unwrap_or(0);
     if of_client >= limits.calls_per_client {
       return Err(Full::Client);
     }
@@ -709,6 +710,22 @@ mod tests {
     assert_eq!(why(&[0x80; 40]), Some(NotLetIn::NoCheck));
     let path = calls.let_in(&request(), address(9)).expect("a path");
     assert_eq!((path.server, path.call.id), (address(1), call.id));
+  }
+
+  #[test]
+  fn a_network_of_ipv6_is_one_client() {
+    let calls = Calls::new(LIMITS);
+    let ask = |client: &str| {
+      let client = client.parse().expect("an address");
+      let host = Box::new(Listener::default());
+      calls.announce("a".to_owned(), address(1), client, host)
+    };
+    let first = ask("2001:db8::1").expect("room");
+    ask("2001:db8::2").expect("room");
+    assert_eq!(ask("2001:db8::3").err(), Some(Full::Client));
+    calls.end(first.id, End::Closed);
+    ask("2001:db8::4").expect("room again");
+    ask("2001:db8:0:1::1").expect("another client");
   }
 
   #[test]

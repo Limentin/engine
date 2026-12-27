@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use httparse::Header;
 use limentin_base::Name;
-use limentin_config::{Field, Template};
-use limentin_expression::{Facts, Found};
+use limentin_config::Field;
+use limentin_expression::Facts;
 use limentin_http::Fields;
-use limentin_request::decode;
+use limentin_request::{decode, join};
 
 use crate::head::{Left, Request};
 use crate::{Between, Rooms};
@@ -101,11 +101,6 @@ pub fn collect(headers: &[Header<'_>], left: Left) -> HeaderMap {
 }
 
 impl Known<'_> {
-  /// The key of a limiter or something like it.
-  pub fn key(&self, by: &Template) -> String {
-    by.fill(self, &Found::default()).into_owned()
-  }
-
   /// Most clients speak for themselves, and then their connection knows it already.
   pub fn client_text(&self) -> Cow<'_, str> {
     if self.client == self.between.client.ip() {
@@ -115,7 +110,9 @@ impl Known<'_> {
   }
 
   fn header(&self, name: &str) -> Option<Cow<'_, str>> {
-    find(self.headers, name).map(String::from_utf8_lossy)
+    let is_it = |header: &&Header<'_>| header.name.eq_ignore_ascii_case(name);
+    let all = self.headers.iter().filter(is_it);
+    join(name, all.map(|header| header.value))
   }
 
   fn cookie(&self, wanted: &str) -> Option<Cow<'_, str>> {
@@ -203,8 +200,8 @@ impl Facts for Known<'_> {
         None => Cow::Borrowed("499"),
       },
       Field::AnswerHeader(name) => {
-        let value = self.answer_headers.as_ref()?.get(name)?;
-        String::from_utf8_lossy(value.as_bytes())
+        let all = self.answer_headers.as_ref()?.get_all(name).iter();
+        join(name, all.map(HeaderValue::as_bytes))?
       }
       Field::Server => Cow::Borrowed(self.server.as_deref()?),
       // What would bring them doesn't happen in the lane, or `Plan` keeps the request out.

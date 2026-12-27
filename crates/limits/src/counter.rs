@@ -4,8 +4,9 @@ use std::time::{Duration, Instant};
 
 use limentin_base::Name;
 use limentin_config::Counter;
-use limentin_expression::{Facts, Found};
+use limentin_expression::Facts;
 
+use crate::key_of;
 use crate::keys::{Keys, Unsaid};
 
 /// How often something happened for each key, within the last seconds.
@@ -62,7 +63,7 @@ impl Counters {
   /// Counts what `facts` say about one of the counters of the config.
   pub fn count_for(&self, all: &[Counter], name: &Name, facts: &impl Facts) {
     if let Some(counter) = all.iter().find(|counter| counter.name == *name) {
-      let key = counter.by.fill(facts, &Found::default()).into_owned();
+      let key = key_of(&counter.by, facts);
       self.count(name, &key, Instant::now());
     }
   }

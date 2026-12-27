@@ -1,11 +1,20 @@
 use std::collections::BTreeSet;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 /// As long as every system takes it, with the zero at its end.
 const LONGEST: usize = 103;
+
+/// The addresses that belong to one client: with IPv6, usually a whole /64.
+#[must_use]
+pub fn network_of(client: IpAddr) -> IpAddr {
+  match client.to_canonical() {
+    IpAddr::V4(client) => client.into(),
+    IpAddr::V6(client) => Ipv6Addr::from_bits(client.to_bits() >> 64 << 64).into(),
+  }
+}
 
 /// Where a server listens: an address of the network, or a Unix socket on this computer.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

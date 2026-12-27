@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use http::StatusCode;
 use limentin_base::{Name, QuietLog};
 use limentin_config::{Limiter, Rate, Template};
-use limentin_expression::{Facts, Found};
+use limentin_expression::Facts;
 
+use crate::key_of;
 use crate::keys::{Keys, Unsaid};
 
 /// The limiters of a config, each with what its keys have used.
@@ -261,7 +262,7 @@ impl Passes {
     let Some(by) = limiters.key(name) else {
       return Ok(());
     };
-    let key = by.fill(facts, &Found::default()).into_owned();
+    let key = key_of(by, facts);
     let Some((result, pass)) = limiters.enter(name, &key, Instant::now()) else {
       return Ok(());
     };

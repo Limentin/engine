@@ -17,7 +17,7 @@ use limentin_expression::Found;
 use limentin_http::{
   Body, TooLong, change_cookies, fix_location, full, limit_idle, limit_size, read_ahead, take_out,
 };
-use limentin_limits::{Refused, Speed};
+use limentin_limits::{Refused, Speed, key_of};
 use limentin_request::{clean_path, merge_slashes};
 use tokio::time::{sleep, timeout};
 
@@ -307,7 +307,7 @@ impl<'a> Visit<'a> {
     let Some(by) = self.snapshot.limiters.key(name) else {
       return Ok(());
     };
-    let key = self.known.key(by);
+    let key = key_of(by, &self.known);
     let Some((result, pass)) = self.snapshot.limiters.enter(name, &key, Instant::now()) else {
       return Ok(());
     };

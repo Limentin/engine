@@ -9,6 +9,7 @@ use limentin_ai::{Api, Blocks, Object, Speaks, estimate};
 use limentin_config::{Model, Pattern, Share, Target};
 use limentin_expression::{Facts, Found};
 use limentin_http::{Body, full};
+use limentin_limits::key_of;
 use serde_json::{Value, json};
 
 use crate::Service;
@@ -204,7 +205,7 @@ impl Service {
       if !is_for(budget.when.as_ref(), facts) {
         continue;
       }
-      let key = budget.by.fill(facts, &Found::default()).into_owned();
+      let key = key_of(&budget.by, facts);
       let expected = match budget.most {
         limentin_config::Most::Tokens(_) => account.expected,
         limentin_config::Most::Cost(_) => cost,

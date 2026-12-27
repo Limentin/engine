@@ -1,8 +1,10 @@
 //! Who may open a connection.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use limentin_base::network_of;
 
 /// With so many open handshakes, every new client has to show its address first. An attacker who
 /// invents addresses doesn't get further than that.
@@ -25,13 +27,13 @@ impl Clients {
   #[must_use]
   pub fn number(&self, client: IpAddr) -> usize {
     let clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-    clients.get(&network(client)).copied().unwrap_or(0)
+    clients.get(&network_of(client)).copied().unwrap_or(0)
   }
 
   /// Counts one more if the client has fewer than `most`.
   #[must_use]
   pub fn enter_below(self: &Arc<Self>, client: IpAddr, most: usize) -> Option<Counted> {
-    let client = network(client);
+    let client = network_of(client);
     let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
     let number = clients.entry(client).or_default();
     // Nobody has an entry with zero, so nothing is left behind here.
@@ -48,7 +50,7 @@ impl Clients {
   /// Counts one more, until what it returns is dropped.
   #[must_use]
   pub fn enter(self: &Arc<Self>, client: IpAddr) -> Counted {
-    let client = network(client);
+    let client = network_of(client);
     let mut clients = self.0.lock().unwrap_or_else(PoisonError::into_inner);
     *clients.entry(client).or_default() += 1;
     Counted {
@@ -71,14 +73,6 @@ impl Drop for Counted {
         clients.remove(&self.client);
       }
     }
-  }
-}
-
-/// With IPv6, one client usually has a whole /64.
-fn network(client: IpAddr) -> IpAddr {
-  match client.to_canonical() {
-    IpAddr::V4(client) => client.into(),
-    IpAddr::V6(client) => Ipv6Addr::from_bits(client.to_bits() >> 64 << 64).into(),
   }
 }
 

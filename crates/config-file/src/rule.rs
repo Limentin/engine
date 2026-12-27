@@ -350,7 +350,7 @@ pub struct Part {
 pub struct Counter {
   /// Its name, for rules.
   pub name: String,
-  /// What is counted apart, such as `${client}`.
+  /// What is counted apart, such as `${client}`. With IPv6, all addresses of a `/64` are one client.
   pub by: String,
   /// The time that is looked at.
   pub seconds: u32,
@@ -365,7 +365,8 @@ pub struct Counter {
 pub struct Limiter {
   /// Its name, for the rule `limit`.
   pub name: String,
-  /// Who is counted apart, such as `${client}` or `${user}`.
+  /// Who is counted apart, such as `${client}` or `${user}`. With IPv6, all addresses of a `/64`
+  /// are one client.
   pub by: String,
   /// So many requests in `seconds`.
   pub requests: Option<u32>,

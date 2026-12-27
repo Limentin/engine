@@ -12,7 +12,7 @@ use http::{Method, header};
 
 pub use condition::{Verdict, check, is_same_for_range, read_date};
 pub use range::{Piece, Ranges, content_range, fit_to_request, read_content_range, read_ranges};
-pub use value::decode;
+pub use value::{decode, join};
 
 /// Where a request wants to go.
 #[derive(Debug, Eq, PartialEq)]

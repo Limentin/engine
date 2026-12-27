@@ -13,9 +13,10 @@ use limentin_base::{Name, Utc};
 use limentin_client::Client;
 use limentin_config::{Field, Share, Template};
 use limentin_expression::{Facts, Found, TimePart};
+use limentin_limits::key_of;
 use limentin_models::{Call, Report};
 use limentin_observe::TraceContext;
-use limentin_request::decode;
+use limentin_request::{decode, join};
 use limentin_rules::choose_part;
 use serde_json::Value;
 
@@ -181,15 +182,11 @@ impl Known {
     })
   }
 
-  /// The key of a table, a counter or something like it.
-  pub fn key(&self, by: &Template) -> String {
-    by.fill(self, &Found::default()).into_owned()
-  }
-
-  fn first<'b>(headers: &'b HeaderMap, name: &str) -> Option<Cow<'b, str>> {
-    headers
-      .get(name)
-      .map(|value| String::from_utf8_lossy(value.as_bytes()))
+  fn all<'b>(headers: &'b HeaderMap, name: &str) -> Option<Cow<'b, str>> {
+    join(
+      name,
+      headers.get_all(name).iter().map(HeaderValue::as_bytes),
+    )
   }
 
   pub fn cookie(&self, wanted: &str) -> Option<Cow<'_, str>> {
@@ -306,7 +303,7 @@ impl Facts for Known {
       Field::Port => Cow::Owned(self.ends.local.port().to_string()),
       Field::RequestId => Cow::Borrowed(self.request_id()),
       Field::User => Cow::Borrowed(self.user.as_deref()?),
-      Field::Header(name) => Self::first(&self.headers, name)?,
+      Field::Header(name) => Self::all(&self.headers, name)?,
       Field::QueryValue(name) => self.query_value(name)?,
       Field::Cookie(name) => self.cookie(name)?,
       Field::TlsVersion => Cow::Borrowed(tls?.version),
@@ -343,7 +340,7 @@ impl Facts for Known {
         // The client left before there was one. NGINX uses this number for it too.
         None => Cow::Borrowed("499"),
       },
-      Field::AnswerHeader(name) => Self::first(&self.answer.as_ref()?.headers, name)?,
+      Field::AnswerHeader(name) => Self::all(&self.answer.as_ref()?.headers, name)?,
       Field::Server => Cow::Borrowed(self.answer.as_ref()?.server.as_deref()?),
     };
     Some(value)
@@ -383,7 +380,7 @@ pub fn look_up<'a>(
       let counter = counters.find(|counter| counter.name == *name)?;
       let count = snapshot
         .counts
-        .read(name, &key(&counter.by), Instant::now());
+        .read(name, &key_of(&counter.by, facts), Instant::now());
       Cow::Owned(count.to_string())
     }
     _ => return None,

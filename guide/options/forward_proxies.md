@@ -42,6 +42,6 @@ The way out: programs and people inside reach the internet through these.
   - **`password_file`** (text): A file with the password.
 - **`connections`** (whole number): The most connections at the same time.
 - **`connections_per_second`** (whole number): The most new connections in a second.
-- **`connections_per_client`** (whole number): The most connections of one address. Without it: `1000`.
+- **`connections_per_client`** (whole number): The most connections of one address, or of one `/64` with IPv6. Without it: `1000`.
 - **`idle_seconds`** (whole number): A tunnel ends when nothing moved for so long. Without it: `600`.
 - **`udp_idle_seconds`** (whole number): The same for UDP. Without it: `120`.

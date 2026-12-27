@@ -37,7 +37,7 @@ What isn't there is an empty text. Nothing in a condition can fail while the gat
 | `sent_path`, `sent_target` | The path before any rule changed it, and the same with the query, exactly as the client wrote it |
 | `with_query`, `and_query` | The query with a `?` or `&` in front, and nothing when there is none |
 | `scheme`, `version`, `protocol` | `https`, `2`, `http`. For streams and calls, `protocol` is `tcp`, `udp` or `webrtc` |
-| `header.x-name`, `query.name`, `cookie.name` | One of them. Names of headers are in small letters |
+| `header.x-name`, `query.name`, `cookie.name` | One of them. Names of headers are in small letters. A header that was sent twice is one text: `a, b` |
 | `json.order.total` | A value of a body in JSON. Asking for it makes the gateway wait for the body |
 | `client`, `port` | The address of the client, and the port that it came to |
 | `private_link` | The private connection of a cloud that it came through |

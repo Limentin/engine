@@ -299,6 +299,11 @@ mod tests {
     ("GET /broken", ""),
     ("GET /cookies", "Cookie: a=1\r\nCookie: c=2\r\n"),
     ("GET /cookies", "Cookie: a=é; c=2\r\n"),
+    (
+      "GET /twice",
+      "X-A: 1\r\nx-a: 2\r\nX-Change: 3\r\nX-Change: 4\r\n",
+    ),
+    ("GET /twice", "X-Refuse:\r\nX-Refuse: 1\r\n"),
     ("GET /nonsense", ""),
     ("GET /switches", ""),
     ("GET /silent", ""),
@@ -792,6 +797,22 @@ mod tests {
     assert_eq!(ask("/").await, "new");
     assert_eq!(ask("/no").await, "yes");
     let _ = std::fs::remove_dir_all(folder);
+  }
+
+  #[tokio::test]
+  async fn a_second_header_does_not_get_past_a_rule() {
+    let mut all = setup("twice", "").await;
+    for way in [LONG_WAY, LANE] {
+      for (headers, is_refused) in [
+        ("X-Refuse:\r\nX-Refuse: 1\r\n", true),
+        ("X-Refuse:\r\n", false),
+      ] {
+        let request = format!("GET / HTTP/1.1\r\nHost: a.com\r\n{headers}{way}\r\n");
+        let answer = send(all.address, &request).await;
+        assert_eq!(answer.is_empty(), is_refused, "{headers} {answer}");
+        assert_eq!(all.backend.got.try_recv().is_err(), is_refused);
+      }
+    }
   }
 
   #[tokio::test]

@@ -27,6 +27,8 @@ routes = [
 
 A client gets 20 requests a second, and 40 more at once after a break. Everything above that is a 429 with `Retry-After`. `by` can be anything that tells clients apart: `${user}`, `${header.x-api-key}`, `${tls.client_name}`. `concurrent` limits requests at the same time, and `bytes_per_second` how fast answers go out.
 
+With IPv6, a client usually has a whole block of addresses (`/64`) and could take a new one for each request. So limiters, counters and budgets count the block as one client. People who share a block share its limit, such as those in one office.
+
 **Not sure about the numbers?** With `dry_run = true` everybody gets through, and the log says who wouldn't have.
 
 If a proxy or a load balancer stands in front of the gateway, all clients seem to have its address. Name it in `trusted_proxies`, and the gateway believes what it says about them:

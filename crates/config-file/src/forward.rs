@@ -50,7 +50,7 @@ pub struct ForwardProxy {
   pub connections: Option<u32>,
   /// The most new connections in a second.
   pub connections_per_second: Option<u32>,
-  /// The most connections of one address.
+  /// The most connections of one address, or of one `/64` with IPv6.
   #[serde(default = "per_client")]
   pub connections_per_client: u32,
   /// A tunnel ends when nothing moved for so long.
