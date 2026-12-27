@@ -242,8 +242,12 @@ fn key(name: &str, plan: Option<&str>, file: Option<&str>) -> Result<(), String>
       "{key}\nthe line for the file of the keys:\n{line}"
     ));
   };
-  add_api_key(Path::new(file), &line)?;
-  say(&format!("{key}\n{file} has the line for it now"))
+  let more = if add_api_key(Path::new(file), &line)? {
+    format!(".\nThe older key of {name} stays good until you take out its line")
+  } else {
+    String::new()
+  };
+  say(&format!("{key}\n{file} has the line for it now{more}"))
 }
 
 fn link(secret: &str, address: &str, minutes: &str, whom: &str) -> Result<(), String> {

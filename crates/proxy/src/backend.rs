@@ -144,7 +144,7 @@ impl NoReply {
     match self {
       Self::Tcp(error) => error.is_before_sending(),
       Self::Quic(error) => matches!(error, CallError::Unsent(_) | CallError::Refused),
-      Self::Script(error) => matches!(error, Script::Unsent(_) | Script::Stale),
+      Self::Script(error) => matches!(error, Script::Unsent(_)),
       Self::Unreachable(_) => true,
     }
   }

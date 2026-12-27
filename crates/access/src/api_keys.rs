@@ -77,12 +77,13 @@ pub fn new_api_key(name: &str, plan: Option<&str>) -> Result<(String, String), S
   Ok((key, format!("{name}:{hash}{plan}")))
 }
 
-/// Adds a line to the file of the keys, and makes the file when there is none.
+/// Adds a line to the file of the keys, and makes the file when there is none. Returns whether the
+/// same name has another key there, which stays good.
 ///
 /// # Errors
 /// When the file can't be read or written.
-pub fn add_api_key(file: &Path, line: &str) -> Result<(), String> {
-  let add = || -> std::io::Result<()> {
+pub fn add_api_key(file: &Path, line: &str) -> Result<bool, String> {
+  let add = || -> std::io::Result<bool> {
     let mut options = OpenOptions::new();
     options.read(true).append(true).mode(0o640);
     // A new file is only made where nothing is. Otherwise, a link in the folder of the gateway could
@@ -103,7 +104,9 @@ pub fn add_api_key(file: &Path, line: &str) -> Result<(), String> {
     } else {
       "\n"
     };
-    keys.write_all(format!("{end}{line}\n").as_bytes())
+    keys.write_all(format!("{end}{line}\n").as_bytes())?;
+    let name = |line: &str| line.split(':').next().map(|name| name.trim().to_owned());
+    Ok(text.lines().any(|other| name(other) == name(line)))
   };
   add().map_err(|error| format!("{}: {error}", file.display()))
 }
@@ -322,9 +325,9 @@ mod tests {
     let config = config("add", "# no end");
     let file = &config.file;
     let mut keys = Vec::new();
-    for name in ["one", "two"] {
+    for (name, is_there) in [("one", false), ("two", false), ("one", true)] {
       let (key, line) = new_api_key(name, Some("small")).expect("a key");
-      add_api_key(file, &line).expect("a line more");
+      assert_eq!(add_api_key(file, &line), Ok(is_there));
       keys.push(key);
     }
     let there = ApiKeys::load(config.clone(), None).expect("keys");

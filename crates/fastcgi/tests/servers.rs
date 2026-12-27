@@ -323,20 +323,70 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn an_old_connection_that_the_server_closed_is_told_apart() {
-    let (place, _) = server(|visit| hello(visit, 1)).await;
+  async fn a_closed_connection_is_not_used_again() {
+    let (place, count) = server(|visit| hello(visit, 1)).await;
     let clients = clients(2);
-    let answer = get(&clients, place).await.expect("an answer");
-    assert_eq!(text(answer).await, "hello");
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    // The first write to a closed connection may fail, and then a new one is there at once.
-    match get(&clients, place).await {
-      Ok(answer) => assert_eq!(text(answer).await, "hello"),
-      Err(error) => {
-        assert!(matches!(error, CallError::Stale), "{error}");
-        let answer = get(&clients, place).await.expect("a new connection");
-        assert_eq!(text(answer).await, "hello");
+    for _ in 0..3 {
+      let answer = get(&clients, place).await.expect("an answer");
+      assert_eq!(text(answer).await, "hello");
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+  }
+
+  #[tokio::test]
+  async fn what_can_not_be_repeated_takes_the_place_of_an_old_connection() {
+    let (gone, mut is_gone) = tokio::sync::mpsc::channel(1);
+    let (place, count) = server(move |visit| {
+      let gone = gone.clone();
+      async move {
+        hello(visit, 10).await;
+        let _ = gone.send(()).await;
       }
+    })
+    .await;
+    let clients = clients(2);
+    for (method, connections) in [
+      (Method::GET, 1),
+      (Method::GET, 1),
+      (Method::POST, 2),
+      (Method::GET, 2),
+    ] {
+      let request = Request::builder().method(&method);
+      let request = request.body(Empty::<Bytes>::new()).expect("a request");
+      let answer = send(&clients, place, request).await.expect("an answer");
+      assert_eq!(text(answer).await, "hello");
+      assert_eq!(count.load(Ordering::Relaxed), connections, "{method}");
+      tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let old = timeout(Duration::from_secs(5), is_gone.recv()).await;
+    assert_eq!(old, Ok(Some(())), "the first one is closed");
+    assert!(is_gone.try_recv().is_err(), "the second one is kept");
+  }
+
+  #[tokio::test]
+  async fn a_server_that_leaves_an_old_connection_without_an_answer_is_told_apart() {
+    // Whether it has read everything decides if the connection ends or is reset.
+    for reads_all in [true, false] {
+      let (place, count) = server(move |mut visit| async move {
+        if visit.request().await.is_some() {
+          let _ = visit.write(OUTPUT, b"A: b\r\n\r\nhello").await;
+          let _ = visit.write(END, DONE).await;
+        }
+        if reads_all {
+          let _ = visit.request().await;
+        } else {
+          let _ = visit.read().await;
+        }
+      })
+      .await;
+      let clients = clients(2);
+      let answer = get(&clients, place).await.expect("an answer");
+      assert_eq!(text(answer).await, "hello");
+      tokio::time::sleep(Duration::from_millis(50)).await;
+      let error = get(&clients, place).await.err().expect("no answer");
+      assert!(matches!(error, CallError::Stale), "{reads_all}: {error}");
+      assert_eq!(count.load(Ordering::Relaxed), 1);
     }
   }
 

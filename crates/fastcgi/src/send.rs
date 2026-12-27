@@ -3,7 +3,7 @@ use std::fmt;
 use std::io;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -14,7 +14,7 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use limentin_base::{Name, Place, QuietLog};
 use limentin_config::FastCgi;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 
@@ -61,7 +61,9 @@ type Unused = Arc<Mutex<HashMap<Place, Vec<(Box<dyn Wire>, Instant)>>>>;
 pub enum CallError {
   /// The server didn't begin with it.
   Unsent(String),
-  /// The same, because an old connection was closed. A new one may well work.
+  /// An old connection was closed before an answer. Most likely the server had given it up and never
+  /// saw the request, but a script that crashed looks the same. The request may be repeated: no
+  /// other ones go over old connections.
   Stale,
   /// It did, and then something broke.
   Broken(String),
@@ -138,12 +140,16 @@ impl Clients {
       record::input(&mut first, 0);
     }
     let unsent = |error: io::Error| CallError::Unsent(format!("can't connect: {error}"));
-    let (mut wire, mut is_new) = match self.take(place) {
+    // Nobody can say whether a server has seen what went over a connection that it closed. So what
+    // can't be repeated gets a new one. It takes the place of an old one, because each connection
+    // keeps one process of PHP busy.
+    let old = self.take(place).filter(|_| head.method.is_idempotent());
+    let (mut wire, mut is_new) = match old {
       Some(wire) => (wire, false),
       None => (self.connect.connect(place).await.map_err(unsent)?, true),
     };
-    // An old connection may be closed at the other end, which shows here or at the first answer.
-    // Nothing of the body is gone yet.
+    // An old connection may be closed at the other end just now, which shows here or at the first
+    // answer. Nothing of the body is gone yet, and the server can't have a whole request.
     if let Err(error) = wire.write_all(&first).await {
       if is_new {
         return Err(CallError::Broken(error.to_string()));
@@ -170,7 +176,6 @@ impl Clients {
     tokio::spawn(carry(wire, body, talk, keep));
     let lost = |_| CallError::Broken("the connection broke".to_owned());
     told.await.map_err(lost)?.map_err(|error| match error {
-      // The server had closed the connection before it saw anything.
       CallError::Broken(reason) if !is_new && reason == CLOSED => CallError::Stale,
       other => other,
     })
@@ -200,19 +205,37 @@ impl Clients {
   fn take(&self, place: Place) -> Option<Box<dyn Wire>> {
     let mut unused = lock(&self.unused);
     let unused = unused.get_mut(&place)?;
-    while let Some((wire, since)) = unused.pop() {
-      if since.elapsed() < KEEP_UNUSED {
+    while let Some((mut wire, since)) = unused.pop() {
+      if since.elapsed() >= KEEP_UNUSED {
+        // The others are older.
+        unused.clear();
+      } else if is_quiet(wire.as_mut()) {
         return Some(wire);
       }
-      // The others are older.
-      unused.clear();
     }
     None
   }
 }
 
+/// Whether a connection without a request is still good. Then there is nothing to read: neither an
+/// end nor an error, and nothing that nobody has asked for.
+fn is_quiet(wire: &mut dyn Wire) -> bool {
+  let mut byte = [0];
+  let mut context = Context::from_waker(Waker::noop());
+  let read = Pin::new(wire).poll_read(&mut context, &mut ReadBuf::new(&mut byte));
+  read.is_pending()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn is_gone(error: &io::Error) -> bool {
+  use io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+  matches!(
+    error.kind(),
+    BrokenPipe | ConnectionAborted | ConnectionReset
+  )
 }
 
 /// Where a connection goes after its request.
@@ -372,14 +395,14 @@ impl Talk {
           None => wire.read_buf(&mut buffer).await,
         },
       };
-      let count = count.map_err(|error| CallError::Broken(error.to_string()))?;
-      if count == 0 {
-        let is_silent = !has_answered && buffer.is_empty();
-        return Err(broken(if is_silent {
-          CLOSED
-        } else {
-          "the server broke off"
-        }));
+      let is_silent = !has_answered && buffer.is_empty();
+      match count {
+        Ok(0) if is_silent => return Err(broken(CLOSED)),
+        Ok(0) => return Err(broken("the server broke off")),
+        Ok(_) => {}
+        // The same, when the server hadn't read everything.
+        Err(error) if is_silent && is_gone(&error) => return Err(broken(CLOSED)),
+        Err(error) => return Err(CallError::Broken(error.to_string())),
       }
     }
   }

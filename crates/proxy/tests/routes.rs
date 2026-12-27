@@ -7,13 +7,14 @@ mod tests {
   use std::net::SocketAddr;
   use std::path::{Path, PathBuf};
   use std::sync::Arc;
+  use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
   use limentin_config::Config;
   use limentin_proxy::Gateway;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::{TcpStream, UnixListener, UnixStream};
-  use tokio::time::timeout;
+  use tokio::time::{sleep, timeout};
 
   /// A folder with a small site, and the socket of a server for its scripts.
   struct Site(PathBuf);
@@ -41,7 +42,7 @@ mod tests {
     let socket = UnixListener::bind(folder.join("s")).expect("a socket");
     tokio::spawn(async move {
       while let Ok((stream, _)) = socket.accept().await {
-        tokio::spawn(run_script(stream));
+        tokio::spawn(async move { run_script(&mut { stream }).await });
       }
     });
     Site(folder)
@@ -75,7 +76,7 @@ mod tests {
   }
 
   /// Speaks FastCGI. The answer says what the script got.
-  async fn run_script(mut stream: UnixStream) -> Option<()> {
+  async fn run_script(stream: &mut UnixStream) -> Option<()> {
     let (mut params, mut body) = (Vec::new(), Vec::new());
     loop {
       let mut head = [0; 8];
@@ -138,11 +139,18 @@ mod tests {
       [pools.fastcgi]
       folder = {folder:?}
       [[pools]]
+      name = "kept"
+      servers = ["unix:{}"]
+      [pools.fastcgi]
+      folder = {folder:?}
+      keep = 2
+      [[pools]]
       name = "dead"
       servers = ["127.0.0.1:1"]
       "#,
       routes.replace("SITE", &folder.display().to_string()),
-      site.join("s").display()
+      site.join("s").display(),
+      site.join("kept").display()
     );
     let config = Config::parse(&text).expect("a config");
     let gateway = Gateway::start(config).await.expect("a gateway");
@@ -181,6 +189,41 @@ mod tests {
     { matches = '\.php$', pool = "php", rules = [{ answer_headers = { set = { x-by = "php" } } }] },
     { matches = '^/(private|\.git)', rules = [{ answer = { status = 403, text = "no" } }] }
   "#;
+
+  #[tokio::test]
+  async fn a_script_that_dies_gets_no_second_post() {
+    let site = site("dies");
+    let socket = UnixListener::bind(site.0.join("kept")).expect("a socket");
+    let count = Arc::new(AtomicUsize::new(0));
+    let visits = Arc::clone(&count);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = socket.accept().await {
+        let is_ill = visits.fetch_add(1, Ordering::Relaxed) >= 3;
+        tokio::spawn(async move {
+          if !is_ill {
+            run_script(&mut stream).await;
+          }
+          // It dies in the middle of the next request.
+          let _ = stream.read_exact(&mut [0; 8]).await;
+        });
+      }
+    });
+    let route = r#"{ path = "/", pool = "kept" }"#;
+    let (_gateway, web) = start(&site.0, "", route).await;
+    for (method, status, connections) in [
+      ("GET", "200", 1),
+      ("GET", "200", 2),
+      // Not over the old connection, where nobody could tell what became of it.
+      ("POST", "200", 3),
+      ("POST", "502", 4),
+    ] {
+      let answer = short(web, &format!("{method} /info.php"), "").await;
+      assert_eq!(answer.0, status, "{method}");
+      assert_eq!(count.load(Ordering::Relaxed), connections, "{method}");
+      // The connection comes back a moment after the last piece.
+      sleep(Duration::from_millis(50)).await;
+    }
+  }
 
   #[tokio::test]
   async fn a_site_with_php_gets_its_files_scripts_and_front_controller() {
