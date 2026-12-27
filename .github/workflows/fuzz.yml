@@ -1,0 +1,36 @@
+# Looks for inputs that break what reads the bytes of strangers. Every push would be too often: it only
+# finds something with time.
+name: Fuzz
+on:
+  schedule:
+    - cron: "17 3 * * 6"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: For each target
+        default: "120"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # The words of the config come from the program itself.
+      - run: cargo build --locked
+      # What was learned last time is where it goes on.
+      - uses: actions/cache@v6
+        with:
+          path: target/fuzz/learned
+          key: fuzz-${{ github.run_id }}
+          restore-keys: fuzz-
+      - run: fuzz/run.sh all "$SECONDS_EACH"
+        env:
+          SECONDS_EACH: ${{ inputs.seconds || '120' }}
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: found
+          path: target/fuzz/found

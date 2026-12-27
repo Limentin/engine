@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 
 /// Headers about one connection, which end at the gateway (RFC 9110, section 7.6.1).
-const OF_THE_CONNECTION: [HeaderName; 9] = [
+const OF_THE_CONNECTION: [HeaderName; 10] = [
   header::CONNECTION,
   header::PROXY_AUTHENTICATE,
   header::PROXY_AUTHORIZATION,
@@ -13,6 +13,7 @@ const OF_THE_CONNECTION: [HeaderName; 9] = [
   header::UPGRADE,
   HeaderName::from_static("keep-alive"),
   HeaderName::from_static("proxy-connection"),
+  HeaderName::from_static("http2-settings"),
 ];
 
 /// Removes what belongs to one connection only, also the headers that `Connection` names.

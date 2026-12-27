@@ -240,7 +240,7 @@ name = "limentin-limits"
 path = "crates/limits"
 layer = "part"
 allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-workers"]
-allowed_external_dependencies = ["http", "tokio"]
+allowed_external_dependencies = ["http", "sha2", "tokio"]
 
 [[packages]]
 name = "limentin-access"
@@ -320,7 +320,7 @@ name = "limentin-observe"
 path = "crates/observe"
 layer = "part"
 allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-expression", "limentin-workers"]
-allowed_external_dependencies = ["fastrand", "http", "serde", "serde_json", "tokio"]
+allowed_external_dependencies = ["fastrand", "flate2", "http", "serde", "serde_json", "tokio"]
 
 [[packages]]
 name = "limentin-waf"

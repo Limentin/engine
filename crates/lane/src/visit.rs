@@ -66,8 +66,8 @@ fn host_of<'a>(host: &'a str) -> Option<Cow<'a, str>> {
   let is_good = !name.is_empty()
     && !name.ends_with('.')
     && name.bytes().all(is_plain)
-    && port.len() <= 5
-    && port.bytes().all(|byte| byte.is_ascii_digit());
+    && port.bytes().all(|byte| byte.is_ascii_digit())
+    && (port.is_empty() || port.parse::<u16>().is_ok());
   if is_good {
     return Some(Cow::Borrowed(name));
   }

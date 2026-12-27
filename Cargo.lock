@@ -2256,6 +2256,7 @@ dependencies = [
  "limentin-config",
  "limentin-expression",
  "limentin-workers",
+ "sha2 0.11.3",
  "tokio",
 ]
 
@@ -2313,6 +2314,7 @@ name = "limentin-observe"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "flate2",
  "http",
  "limentin-base",
  "limentin-config",

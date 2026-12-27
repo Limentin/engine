@@ -16,6 +16,7 @@ use limentin_config::{
 };
 use limentin_expression::Found;
 use limentin_http::{full, take_out};
+use limentin_request::decode;
 
 use crate::reply::{Failure, Reply, plain_answer};
 use crate::visit::Visit;
@@ -111,7 +112,7 @@ fn unauthorized(text: impl Into<String>, way: &str) -> Failure {
 }
 
 fn unable(name: &Name, error: &str) -> Failure {
-  UNABLE.log(&format!("{name}: nobody can say who may pass: {error}"));
+  UNABLE.error(&format!("{name}: nobody can say who may pass: {error}"));
   let text = "nobody can say now whether you may pass";
   Failure::new(StatusCode::SERVICE_UNAVAILABLE, text)
 }
@@ -140,7 +141,8 @@ fn never_keep(headers: &mut HeaderMap) {
 /// Takes a value out of a query.
 fn without(query: &mut Option<String>, name: &str) {
   let Some(old) = query else { return };
-  let is_other = |pair: &&str| pair.split('=').next() != Some(name);
+  // It was found by its decoded name.
+  let is_other = |pair: &&str| pair.split('=').next().is_none_or(|one| decode(one) != name);
   let rest: Vec<&str> = old.split('&').filter(is_other).collect();
   *query = Some(rest.join("&")).filter(|rest| !rest.is_empty());
 }
@@ -357,12 +359,16 @@ impl<'a> Visit<'a> {
   fn hide_cookies(&mut self, sign_in: &SignIn) {
     let all = [Some(&mut self.parts.headers), self.before.as_mut()];
     for headers in all.into_iter().flatten() {
-      let Some(Ok(sent)) = headers.get(header::COOKIE).map(HeaderValue::to_str) else {
-        continue;
+      // A value can have any bytes in it, and there can be more than one header.
+      let is_theirs = |pair: &&[u8]| {
+        let name = pair.split(|byte| *byte == b'=').next();
+        let name = std::str::from_utf8(name.unwrap_or_default().trim_ascii());
+        !name.is_ok_and(|name| sign_in.is_ours(name))
       };
-      let is_theirs = |pair: &&str| !sign_in.is_ours(pair.split('=').next().unwrap_or("").trim());
-      let rest: Vec<&str> = sent.split(';').filter(is_theirs).map(str::trim).collect();
-      match HeaderValue::from_str(&rest.join("; ")) {
+      let all = headers.get_all(header::COOKIE).iter();
+      let all = all.flat_map(|sent| sent.as_bytes().split(|byte| *byte == b';'));
+      let rest: Vec<&[u8]> = all.filter(is_theirs).map(<[u8]>::trim_ascii).collect();
+      match HeaderValue::from_bytes(&rest.join(&b"; "[..])) {
         Ok(rest) if !rest.is_empty() => drop(headers.insert(header::COOKIE, rest)),
         _ => drop(headers.remove(header::COOKIE)),
       }
@@ -585,7 +591,7 @@ pub async fn add_credentials(
   let missing = || Failure::new(StatusCode::INTERNAL_SERVER_ERROR, "no credentials");
   let part = snapshot.access.credentials.get(name).ok_or_else(missing)?;
   let value = part.it.value().await.map_err(|error| {
-    UNABLE.log(&format!("credentials {name}: {error}"));
+    UNABLE.error(&format!("credentials {name}: {error}"));
     let text = "the gateway can't get in at the backend now";
     Failure::new(StatusCode::BAD_GATEWAY, text)
   })?;

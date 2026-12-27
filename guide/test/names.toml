@@ -11,3 +11,8 @@ limiters = [{ name = "each-client", by = "${client}", requests = 100 }]
 
 [admin]
 socket = "/run/limentin/admin.sock"
+
+[[virtual_servers]]
+name = "shop"
+listen = "127.0.0.1:18499"
+routes = [{ path = "/", pool = "app" }]

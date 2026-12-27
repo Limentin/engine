@@ -403,6 +403,10 @@ mod tests {
     assert_eq!(got.sent("x-mail"), Some("kim@a.test"));
     assert_eq!(got.sent("cookie"), Some("theme=dark"));
     assert_eq!(got.sent("authorization"), None);
+    // The session stays here, whatever is next to it.
+    let other = browser.replace("theme=dark", "theme=dunkelgrün");
+    let got = ask(web, "GET /page", &format!("{other}Cookie: more=1\r\n")).await;
+    assert_eq!(got.sent("cookie"), Some("theme=dunkelgrün; more=1"));
     // Back in the history of the browser.
     let again = ask(web, &back, &browser).await;
     assert_eq!(
@@ -490,6 +494,33 @@ mod tests {
     let got = ask(web, "GET /", "X-API-Key: abc\r\n").await;
     assert_eq!(got.status, "429");
     assert!(got.header("retry-after").parse::<u64>().expect("a number") > 0);
+  }
+
+  #[tokio::test]
+  async fn a_key_in_the_query_stays_here_however_it_is_written() {
+    let hash = digest(&SHA256, b"abc");
+    let hash: String = hash
+      .as_ref()
+      .iter()
+      .map(|byte| format!("{byte:02x}"))
+      .collect();
+    let keys = File::new(&format!("shop:{hash}\n"));
+    let more = format!(
+      r#"
+      [[api_keys]]
+      name = "partners"
+      file = "{}"
+      from = "${{query.key}}"
+      "#,
+      keys.name()
+    );
+    let rules = r#"{ api_key = "partners" }"#;
+    let (_gateway, web) = start(config(backend().await, rules, &more)).await;
+    for name in ["key", "%6bey", "k%65%79"] {
+      let got = ask(web, &format!("GET /a?b=1&{name}=abc&c=2"), "").await;
+      assert_eq!(got.status, "200", "{name}");
+      assert!(got.text.starts_with("GET /a?b=1&c=2 "), "{}", got.text);
+    }
   }
 
   #[tokio::test]

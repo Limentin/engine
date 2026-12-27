@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -31,6 +32,8 @@ pub const LARGEST_HEAD: usize = 64 * 1024;
 const LARGEST_SETTINGS: usize = 4096;
 /// Answers whose last bytes may not have reached their client yet.
 const MOST_RECENT: usize = 128;
+/// Requests that a client may give up, more than those that it waits for.
+const MOST_GIVEN_UP: usize = 200;
 /// The first number of a request that no client reaches.
 const NO_END: u64 = (1 << 62) - 4;
 
@@ -54,15 +57,32 @@ pub struct Shared {
   recent: Mutex<VecDeque<SendStream>>,
   /// Answers that broke off.
   broken: Queue<SendStream>,
+  /// Requests that their client gave up, less those that went well.
+  given_up: AtomicUsize,
 }
 
 impl Shared {
+  /// A client that only starts work and stops it has to go (CVE-2023-44487).
+  pub fn gave_up(&self) {
+    if self.given_up.fetch_add(1, Ordering::Relaxed) >= MOST_GIVEN_UP {
+      self.close(Code::H3_EXCESSIVE_LOAD);
+    }
+  }
+
+  fn went_well(&self) {
+    let less = |count: usize| count.checked_sub(1);
+    let _ = self
+      .given_up
+      .try_update(Ordering::Relaxed, Ordering::Relaxed, less);
+  }
+
   fn recent(&self) -> MutexGuard<'_, VecDeque<SendStream>> {
     self.recent.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
   /// An answer is complete.
   pub fn keep(&self, stream: SendStream) {
+    self.went_well();
     let mut recent = self.recent();
     if recent.len() >= MOST_RECENT {
       recent.pop_front();
@@ -158,6 +178,7 @@ impl Connection {
       quic: quic.clone(),
       recent: Mutex::default(),
       broken: Queue::default(),
+      given_up: AtomicUsize::new(0),
     });
     let (both_ways, one_way) = (Queue::default(), Queue::default());
     let accept = pin!(collect(|| quic.accept_bi(), &both_ways));
@@ -343,7 +364,11 @@ async fn begin(
       stream.end(code);
       return None;
     }
-    Ok(Err(Broken::Off)) | Err(_) => return None,
+    Ok(Err(Broken::Off)) => {
+      stream.has_left = true;
+      return None;
+    }
+    Err(_) => return None,
   }
   let Ok(head) = Head::read(&fields) else {
     stream.end(Code::H3_MESSAGE_ERROR);

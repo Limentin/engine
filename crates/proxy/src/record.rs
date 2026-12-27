@@ -55,11 +55,7 @@ impl Observer {
     let streams = config.streams.iter();
     Ok(Self {
       connections: streams.map(|stream| of_stream(&stream.name)).collect(),
-      logs: Logs::new(
-        &config.access_logs,
-        &config.filters,
-        before.map(|before| &before.logs),
-      )?,
+      logs: Logs::new(config, before.map(|before| &before.logs))?,
       spans: before
         .map(|before| Arc::clone(&before.spans))
         .unwrap_or_default(),

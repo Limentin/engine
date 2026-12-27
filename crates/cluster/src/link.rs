@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use limentin_base::{Name, QuietLog, log};
+use limentin_base::{Level, Name, QuietLog, log};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, split};
 use tokio::net::TcpStream;
@@ -169,7 +169,7 @@ impl Link {
       };
       if is_new {
         let status = self.status();
-        log(&format!(
+        Level::Error.log(&format!(
           "cluster: {} at {} isn't here: {trouble}",
           status.name, status.address
         ));

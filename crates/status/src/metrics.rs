@@ -10,7 +10,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use limentin_base::log;
+use limentin_base::Level;
 use limentin_http::{Body, full};
 use limentin_stream::Sockets;
 use tokio::net::TcpListener;
@@ -60,7 +60,7 @@ async fn answer_all(listener: TcpListener, text: Text) {
     let stream = match listener.accept().await {
       Ok((stream, _)) => stream,
       Err(error) => {
-        log(&format!("metrics: {error}"));
+        Level::Error.log(&format!("metrics: {error}"));
         sleep(EVERY).await;
         continue;
       }

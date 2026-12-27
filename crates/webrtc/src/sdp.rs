@@ -23,7 +23,8 @@ pub struct Description {
 
 /// The lines of an SDP or of a part of one, whatever they end with.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
-  text.lines().filter(|line| !line.is_empty())
+  // Some programs take one of the two letters for the end of a line, too.
+  text.split(['\r', '\n']).filter(|line| !line.is_empty())
 }
 
 impl Description {
@@ -168,7 +169,13 @@ fn rewrite(text: &str, addresses: &[SocketAddr], is_complete: bool) -> String {
       missing = is_complete && line.split_ascii_whitespace().nth(1) != Some("0");
       add(&without_port(line, addresses.first()));
     } else if line.starts_with("c=") {
-      add(&connection(addresses.first()));
+      add(&format!("c={}", network(addresses.first())));
+    } else if let Some(origin) = line.strip_prefix("o=") {
+      // A name and two numbers, and then the address of whoever wrote it.
+      let mut words: Vec<&str> = origin.split(' ').take(3).collect();
+      let network = network(addresses.first());
+      words.push(&network);
+      add(&format!("o={}", words.join(" ")));
     } else if [
       "a=candidate:",
       "a=end-of-candidates",
@@ -200,11 +207,11 @@ fn without_port(line: &str, address: Option<&SocketAddr>) -> String {
   words.join(" ")
 }
 
-fn connection(address: Option<&SocketAddr>) -> String {
+fn network(address: Option<&SocketAddr>) -> String {
   match address.map(SocketAddr::ip) {
-    None => "c=IN IP4 0.0.0.0".to_owned(),
-    Some(IpAddr::V4(ip)) => format!("c=IN IP4 {ip}"),
-    Some(IpAddr::V6(ip)) => format!("c=IN IP6 {ip}"),
+    None => "IN IP4 0.0.0.0".to_owned(),
+    Some(IpAddr::V4(ip)) => format!("IN IP4 {ip}"),
+    Some(IpAddr::V6(ip)) => format!("IN IP6 {ip}"),
   }
 }
 

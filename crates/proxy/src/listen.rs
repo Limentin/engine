@@ -10,7 +10,7 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use limentin_base::{QuietLog, log};
+use limentin_base::{Level, QuietLog};
 use limentin_client::{end_tls, is_trusted, read_header};
 use limentin_config::{Limits, Listener, Protocol};
 use limentin_http::Body;
@@ -63,7 +63,7 @@ impl Running {
         worker.spawn(async move {
           match TcpListener::from_std(listener) {
             Ok(listener) => run(listener, address, gateway, stopped).await,
-            Err(error) => log(&format!("{address}: {error}")),
+            Err(error) => Level::Error.log(&format!("{address}: {error}")),
           }
         })
       }
@@ -109,7 +109,7 @@ async fn run(
     match accepted {
       Ok((stream, peer)) => door.let_in(stream, peer, place),
       Err(error) => {
-        log(&format!(
+        Level::Error.log(&format!(
           "{address}: could not accept a connection: {error}"
         ));
         sleep(PAUSE).await;

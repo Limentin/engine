@@ -126,7 +126,7 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
         if let Err(error) = found
           && error.kind() != std::io::ErrorKind::NotFound
         {
-          DISK.log(&format!("cache {}: {error}", cache.config.name));
+          DISK.error(&format!("cache {}: {error}", cache.config.name));
         }
       });
     }
@@ -272,7 +272,7 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
       Err(error) => {
         // Another answer may have taken its place while we read it.
         if error.kind() != std::io::ErrorKind::NotFound {
-          DISK.log(&format!("cache {}: {name}: {error}", self.config.name));
+          DISK.error(&format!("cache {}: {name}: {error}", self.config.name));
         }
         self.remove(self.store.forget_file(&request.key, &name));
         None
@@ -312,7 +312,7 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
             disk.remove(&name);
           }
         }
-        Err(error) => DISK.log(&format!("cache {}: {error}", cache.config.name)),
+        Err(error) => DISK.error(&format!("cache {}: {error}", cache.config.name)),
       }
     });
   }

@@ -19,7 +19,7 @@ use crate::ai::{
 };
 use crate::cache::{Cache, check_cache};
 use crate::check_health::{check_agent, check_health};
-use crate::check_observe::{check_access_log, check_traces};
+use crate::check_observe::{check_access_log, check_error_log, check_shared, check_traces};
 use crate::check_plugin::check_plugin;
 use crate::check_quic::{
   check_http3, check_pool_http3, check_quic, check_sessions, check_webtransport,
@@ -354,6 +354,11 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
   for (number, log) in file.access_logs.into_iter().enumerate() {
     access_logs.push(check_access_log(number + 1, log, &known, &server_names)?);
   }
+  let mut error_logs = Vec::new();
+  for (number, log) in file.error_logs.into_iter().enumerate() {
+    error_logs.push(check_error_log(number + 1, log, &known, &server_names)?);
+  }
+  check_shared(&access_logs, &error_logs)?;
   let traces = file.traces.map(|traces| check_traces(traces, &known));
   let traces = traces.transpose()?;
   check_sessions(&virtual_servers, &listeners, &pools)?;
@@ -375,6 +380,7 @@ pub fn check(file: file::File, gateway: &str) -> Result<Config> {
     });
   Ok(Config {
     access_logs,
+    error_logs,
     metrics: metrics.transpose()?,
     traces,
     listeners,

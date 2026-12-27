@@ -270,6 +270,21 @@ tls.version, tls.host, tls.alpn, tls.post_quantum, tls.client_subject, tls.clien
 time.minute, time.weekday, time.date, time.unix and time.stamp";
 
 impl Field {
+  /// Whether it is a piece of an address, with the encoding that it came with. All others can have
+  /// any letters in them.
+  #[must_use]
+  pub(crate) fn is_of_address(&self) -> bool {
+    matches!(
+      self,
+      Self::Path
+        | Self::SentPath
+        | Self::Query
+        | Self::WithQuery
+        | Self::AndQuery
+        | Self::SentTarget
+    )
+  }
+
   pub(crate) fn parse(text: &str) -> Result<Self, ExpressionError> {
     let named = |name: &str| {
       Name::try_from(name).map_err(|error| ExpressionError(format!("{text}: {error}")))

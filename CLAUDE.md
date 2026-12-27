@@ -48,6 +48,7 @@ The long way: `proxy::facts::Known` is all that rules and logs know about one re
 - **The only exception** is a line that provably can't fail, marked on the spot with `#[expect(clippy::expect_used, reason = "why it can't fail")]`. `#[allow]` is refused.
 - **In tests**, `expect("why")` is fine and `unwrap()` still isn't.
 - **No `unsafe`.** An exception is a decision for the workspace's `docs/decision-log.md`.
+- **Messages:** `Level::Error.log(…)` for what failed, `Warning` for what may become a problem, `log(…)` for the rest. What strangers can cause goes through a `QuietLog`. Where they end up is up to `[[error_logs]]`.
 - **Printing:** `writeln!` on a handle and look at the result. `println!` panics when nobody reads it.
 - **Format:** `cargo fmt`, 100 columns, 2 spaces.
 - **Never block the runtime**, and never hold a lock across an `.await`.

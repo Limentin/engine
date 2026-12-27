@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use limentin_base::log;
+use limentin_base::{Level, log};
 use limentin_config::SharedAddress;
 
 use crate::linux;
@@ -117,7 +117,7 @@ fn renew(kept: &mut Kept) {
         kept.address.address, kept.address.interface
       );
       if text != kept.trouble {
-        log(&text);
+        Level::Error.log(&text);
         kept.trouble = text;
       }
     }
@@ -127,6 +127,6 @@ fn renew(kept: &mut Kept) {
 fn give_back(address: &SharedAddress) {
   match linux::give_back(address) {
     Ok(()) => log(&format!("{} is no longer here", address.address)),
-    Err(error) => log(&format!("{} stays a moment: {error}", address.address)),
+    Err(error) => Level::Warning.log(&format!("{} stays a moment: {error}", address.address)),
   }
 }

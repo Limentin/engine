@@ -14,7 +14,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use limentin_base::log;
+use limentin_base::Level;
 use limentin_config::Role;
 use limentin_proxy::{Api, ApiAnswering, Purge, User, address_in_cache};
 use limentin_request::decode;
@@ -91,7 +91,7 @@ async fn open_at(admin: Arc<Admin>, path: &Path, is_after: bool) -> Result<Opene
           });
         }
         Err(error) => {
-          log(&format!("config API: {error}"));
+          Level::Error.log(&format!("config API: {error}"));
           sleep(Duration::from_millis(100)).await;
         }
       }

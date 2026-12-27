@@ -166,7 +166,7 @@ impl Plan {
   fn note(&mut self, target: &Target, failed: &Trouble) {
     self.account.came_back();
     let provider = &target.provider.name;
-    TROUBLES.log(&format!("ai provider {provider}: {}", failed.why));
+    TROUBLES.error(&format!("ai provider {provider}: {}", failed.why));
   }
 
   /// What the client hears in the end: the words of somebody rather than that nobody is there.

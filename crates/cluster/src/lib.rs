@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::rand;
 use bytes::Bytes;
 use http::uri::Authority;
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name};
 use limentin_config::{Cluster as Config, Members};
 use serde::Serialize;
 use tokio::net::{TcpListener, lookup_host};
@@ -294,7 +294,7 @@ async fn accept(listener: TcpListener, cluster: Weak<Cluster>) {
         });
       }
       Err(error) => {
-        log(&format!("cluster: {error}"));
+        Level::Error.log(&format!("cluster: {error}"));
         sleep(Duration::from_millis(100)).await;
       }
     }

@@ -168,6 +168,10 @@ pub struct File {
   /// Logs about requests, connections and calls.
   #[serde(default)]
   pub access_logs: Vec<AccessLog>,
+  /// What the gateway says about its own work, and why requests failed. Without any, only the
+  /// former goes to the error output.
+  #[serde(default)]
+  pub error_logs: Vec<ErrorLog>,
   /// Numbers for Prometheus.
   pub metrics: Option<Metrics>,
   /// Traces for OpenTelemetry.
@@ -178,10 +182,21 @@ pub struct File {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AccessLog {
-  /// The file. Once it was moved away, the gateway begins a new one.
+  /// The file. Once it was moved away, the gateway begins a new one. With values in its name, such as
+  /// `/var/log/limentin/${virtual_server}.log`, each request goes to the file that fits.
   pub file: Option<String>,
-  /// Instead of a file: the address of a syslog server.
+  /// Instead of a file: the address of a syslog server, or a socket such as `/dev/log`.
   pub syslog: Option<String>,
+  /// The facility for syslog, such as `daemon` or `local7`.
+  #[serde(default = "local0")]
+  pub syslog_facility: String,
+  /// The name of the program for syslog.
+  #[serde(default = "own_name")]
+  pub syslog_tag: String,
+  /// The severity for syslog.
+  #[serde(default = "info")]
+  #[schemars(extend("enum" = ["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"]))]
+  pub syslog_severity: String,
   /// How a line looks, such as `${time.stamp} ${client} ${status}`.
   pub line: Option<String>,
   /// Instead of `line`: writes JSON, with a text for each field.
@@ -198,6 +213,68 @@ pub struct AccessLog {
   pub mask: Vec<String>,
   /// One line for each visit instead of one for each request.
   pub sessions: Option<Sessions>,
+  /// How it is written. With `async`, a thread of its own does it and no request waits. With `sync`,
+  /// each request writes its lines by itself before it goes on, so none is lost, but a slow disk
+  /// makes the gateway slow.
+  #[serde(default = "in_a_thread")]
+  #[schemars(extend("enum" = ["async", "sync"]))]
+  pub write: String,
+  /// Only with `async`: the most lines that may wait. When there are more, they are lost and counted.
+  /// Without it, `10000`.
+  pub queue: Option<u32>,
+  /// Only with `async`: the longest that a line waits before it is written, in milliseconds. Without
+  /// it, `200`, or `5000` with `gzip`.
+  pub flush_ms: Option<u32>,
+  /// Only for files with `async`: packs the lines while they are written, from `1` (fast) to `9`
+  /// (small). `zcat` reads the file at any time.
+  pub gzip: Option<u32>,
+}
+
+/// One log for errors and other messages.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorLog {
+  /// The file. Once it was moved away, the gateway begins a new one. Without a file and `syslog`, it
+  /// is the error output.
+  pub file: Option<String>,
+  /// Instead of a file: the address of a syslog server, or a socket such as `/dev/log`.
+  pub syslog: Option<String>,
+  /// The facility for syslog, such as `daemon` or `local7`.
+  #[serde(default = "local0")]
+  pub syslog_facility: String,
+  /// The name of the program for syslog.
+  #[serde(default = "own_name")]
+  pub syslog_tag: String,
+  /// Only messages that matter at least this much. `error` has what failed, `warn` also what was
+  /// refused by a limit or a rule, `notice` also what the gateway does, `info` also mistakes of
+  /// clients, and `debug` a line for every request.
+  #[serde(default = "notice")]
+  #[schemars(extend("enum" = ["debug", "info", "notice", "warn", "error", "crit", "alert", "emerg"]))]
+  pub level: String,
+  /// With `true`, each message is an object of JSON.
+  #[serde(default)]
+  pub json: bool,
+  /// Only requests for these virtual servers, streams, forward proxies and the like. Without it, all
+  /// of them, and what the gateway says about itself.
+  pub virtual_servers: Option<OneOrMany>,
+  /// Only requests for which this condition holds, such as `client in ['10.0.0.0/8']`. It doesn't
+  /// count for what the gateway says about itself.
+  pub when: Option<String>,
+  /// How it is written. With `async`, a thread of its own does it and no request waits. With `sync`,
+  /// each request writes its lines by itself before it goes on, so none is lost, but a slow disk
+  /// makes the gateway slow.
+  #[serde(default = "in_a_thread")]
+  #[schemars(extend("enum" = ["async", "sync"]))]
+  pub write: String,
+  /// Only with `async`: the most lines that may wait. When there are more, they are lost and counted.
+  /// Without it, `10000`.
+  pub queue: Option<u32>,
+  /// Only with `async`: the longest that a line waits before it is written, in milliseconds. Without
+  /// it, `200`, or `5000` with `gzip`.
+  pub flush_ms: Option<u32>,
+  /// Only for files with `async`: packs the lines while they are written, from `1` (fast) to `9`
+  /// (small). `zcat` reads the file at any time.
+  pub gzip: Option<u32>,
 }
 
 /// What counts as one visit.
@@ -1207,6 +1284,18 @@ fn traces_path() -> String {
 }
 fn own_name() -> String {
   "limentin".to_owned()
+}
+fn in_a_thread() -> String {
+  "async".to_owned()
+}
+fn local0() -> String {
+  "local0".to_owned()
+}
+fn info() -> String {
+  "info".to_owned()
+}
+fn notice() -> String {
+  "notice".to_owned()
 }
 fn secrets() -> Vec<String> {
   SECRETS.map(str::to_owned).into()

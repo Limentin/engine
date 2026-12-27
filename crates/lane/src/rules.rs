@@ -231,17 +231,11 @@ impl<'a> Visit<'a> {
 
   fn rewrite(&mut self, to: &Template, found: &Found) -> Result<(), Own> {
     let (path, query) = {
-      let filled = to.fill(&self.known, found);
-      // Only a `?` of the config starts a query. One from the client has to be encoded.
-      let parts = match filled.split_once('?') {
-        Some((path, query)) if to.has_query() => Some((path, Some(query))),
-        Some(_) => None,
-        None => Some((&*filled, None)),
-      };
-      let parts = parts.and_then(|(path, query)| Some((clean_path(path).ok()?, query)));
+      let parts = to.fill_target(&self.known, found);
+      let parts = parts.and_then(|(path, query)| Some((clean_path(&path).ok()?, query)));
       let parts = parts.map(|(path, query)| {
         let query = query.filter(|query| !query.is_empty());
-        (merge_slashes(&path), query.map(str::to_owned))
+        (merge_slashes(&path), query)
       });
       parts.filter(|(path, query)| join(path, query.as_deref()).is_some())
     }
@@ -362,8 +356,9 @@ pub fn join(path: &str, query: Option<&str>) -> Option<String> {
     Some(query) => format!("{path}?{query}"),
     None => path.to_owned(),
   };
-  joined.parse::<http::uri::PathAndQuery>().ok()?;
-  Some(joined)
+  // What was read counts, not what was written: reading stops at a `#`, whatever comes after it.
+  let read = joined.parse::<http::uri::PathAndQuery>().ok()?;
+  Some(read.as_str().to_owned())
 }
 
 /// The answer when no server of a pool can take the request.

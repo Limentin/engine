@@ -124,7 +124,8 @@ impl Test {
         let Some(caught) = regex.captures(&value) else {
           return false;
         };
-        found.0 = caught
+        found.is_decoded = !field.is_of_address();
+        found.texts = caught
           .iter()
           .map(|part| part.map_or_else(String::new, |part| part.as_str().to_owned()))
           .collect();
