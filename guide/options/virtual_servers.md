@@ -50,6 +50,10 @@ Sites and APIs: the addresses where clients come in with HTTP, and where each pa
 - **`rules`** (list of table): What happens to each request and each answer. [Its options](rule.md).
 - **`compression`** (table): Packs answers, so that they are shorter on the way. `{}` is enough.
   - **`codings`** (list of text): What the gateway offers, the best first. Without it: `["zstd", "br", "gzip"]`.
+  - **`levels`** (table): How hard it tries, for each coding.
+    - **`zstd`** (whole number): From 1 to 19. Without it: `3`.
+    - **`br`** (whole number): For Brotli, from 0 to 11. Without it: `5`.
+    - **`gzip`** (whole number): From 1 to 9. Without it: `5`.
   - **`min_bytes`** (whole number): Shorter answers go as they are. Without it: `1024`.
   - **`types`** (list of text): The content types that are worth it. Without it: `["application/javascript", "application/json", "application/manifest+json", "application/wasm", "application/xml", "image/svg+xml", "text/css", "text/html", "text/javascript", "text/plain", "text/xml"]`.
   - **`private`** (yes or no): Also packs answers over TLS that depend on who asks. An attacker who can put text of their own into such a page could guess secrets in it. Without it: `false`.

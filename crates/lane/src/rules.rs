@@ -11,7 +11,7 @@ use limentin_config::{
   Action, Answer, AnswerBody, HeaderChange, Moment, Rule, SecurityHeaders, Template, VirtualServer,
 };
 use limentin_expression::Found;
-use limentin_http::fix_location;
+use limentin_http::{ChangeFields, fix_location};
 use limentin_limits::{Pass, Refused};
 use limentin_request::{clean_path, merge_slashes};
 use limentin_upstream::{Server, Taken};

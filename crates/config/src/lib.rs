@@ -49,8 +49,8 @@ pub use limentin_config_rules::{
   Action, Algorithm, Answer, AnswerBody, AnswerCheck, Api, ApiKeys, Ask, Attacks, Bots, Buffering,
   Cache, Caching, Challenge, Coding, Compression, CookieChange, Copy, Cors, Counter,
   CredentialKind, Credentials, Disk, Exception, Fault, Fetch, Files, Filter, FilterField,
-  FilterMode, GoTo, HeaderChange, Issuer, KnownBot, Limiter, LogTarget, Longer, Origin, Password,
-  Period, Plugin, PluginFile, PluginKind, PluginService, Quota, Rate, Rule, RuleChoice,
+  FilterMode, GoTo, HeaderChange, Issuer, KnownBot, Levels, Limiter, LogTarget, Longer, Origin,
+  Password, Period, Plugin, PluginFile, PluginKind, PluginService, Quota, Rate, Rule, RuleChoice,
   SecurityHeaders, Share, SignIn, SignedLink, Split, Table, TableKind, Timeouts, TokenKeys, Tokens,
   read_range,
 };

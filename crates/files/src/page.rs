@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use cap_std::fs::Dir;
+use cap_std::fs::{Dir, MetadataExt};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use limentin_config::{Coding, Compression};
 use limentin_request::{Piece, fit_to_request};
@@ -50,6 +50,10 @@ enum Content {
   File(File),
 }
 
+/// Tells a file and its content apart from all others: device, number, length, and when the content
+/// and anything about the file changed.
+pub type Identity = (u64, u64, u64, (i64, i64), (i64, i64));
+
 /// One file, as it was when it was opened.
 #[derive(Debug)]
 pub struct OpenFile {
@@ -57,6 +61,7 @@ pub struct OpenFile {
   /// The bytes of a larger file, once somebody wanted them.
   copy: OnceLock<Bytes>,
   length: u64,
+  identity: Identity,
   /// What an answer says about all of it, without its length.
   headers: HeaderMap,
   /// The same with its length, for most requests.
@@ -99,6 +104,13 @@ impl OpenFile {
     let about = opened.metadata()?;
     let (length, changed) = (about.len(), about.modified()?.into_std());
     let since = changed.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let identity = (
+      about.dev(),
+      about.ino(),
+      length,
+      (about.mtime(), about.mtime_nsec()),
+      (about.ctime(), about.ctime_nsec()),
+    );
     if let Ok(tag) = HeaderValue::from_str(&mark(since, length)) {
       headers.insert(header::ETAG, tag);
     }
@@ -130,12 +142,32 @@ impl OpenFile {
       content,
       copy: OnceLock::new(),
       length,
+      identity,
       headers,
       whole,
       since: Instant::now(),
     };
     one.fetch(0..length.min(START))?;
     Ok(one)
+  }
+
+  /// A copy that we made ourselves. Whoever answers with it knows what to say about it.
+  pub fn of_bytes(bytes: Bytes) -> Self {
+    let length = bytes.len() as u64;
+    IN_MEMORY.fetch_add(length, Ordering::Relaxed);
+    Self {
+      content: Content::Memory(bytes),
+      copy: OnceLock::new(),
+      length,
+      identity: Identity::default(),
+      headers: HeaderMap::new(),
+      whole: Vec::new(),
+      since: Instant::now(),
+    }
+  }
+
+  pub fn identity(&self) -> Identity {
+    self.identity
   }
 
   /// What an answer with all of it says.
@@ -314,9 +346,42 @@ impl Drop for OpenFile {
 pub struct Page {
   pub plain: Arc<OpenFile>,
   pub packed: Vec<(Coding, Arc<OpenFile>)>,
+  /// The copies that the gateway has made, with their level: one for each coding.
+  made: [OnceLock<(u8, Arc<OpenFile>)>; 3],
+}
+
+/// The place of a coding in [`Page::made`].
+fn place(coding: Coding) -> usize {
+  match coding {
+    Coding::Gzip => 0,
+    Coding::Brotli => 1,
+    Coding::Zstd => 2,
+  }
 }
 
 impl Page {
+  pub fn new(plain: Arc<OpenFile>, packed: Vec<(Coding, Arc<OpenFile>)>) -> Self {
+    Self {
+      plain,
+      packed,
+      made: Default::default(),
+    }
+  }
+
+  /// The copy that this page already knows.
+  #[must_use]
+  pub fn made(&self, coding: Coding, level: u8) -> Option<Arc<OpenFile>> {
+    let (its_level, copy) = self.made.get(place(coding))?.get()?;
+    (*its_level == level).then(|| Arc::clone(copy))
+  }
+
+  pub fn keep(&self, coding: Coding, level: u8, copy: &Arc<OpenFile>) {
+    if let Some(made) = self.made.get(place(coding)) {
+      // The first one stays.
+      let _ = made.set((level, Arc::clone(copy)));
+    }
+  }
+
   /// Whether an answer with it would be packed on its way to some client.
   #[must_use]
   pub fn is_to_be_packed(&self, compression: &Compression) -> bool {

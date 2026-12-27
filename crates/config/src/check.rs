@@ -42,10 +42,10 @@ use crate::route::{check_fits, check_jumps, check_route_name};
 use crate::{
   Acme, Action, Adaptive, ApiKeys, Balance, Bots, Buffering, Certificate, ClientCertificates,
   Coding, Compression, Config, Counter, Credentials, Failing, Filter, Fits, HostPattern, Http3,
-  Key, Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3, PoolTls,
-  PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerName, ServerState,
-  SignIn, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens, Transparent,
-  UdpListener, Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
+  Key, Levels, Limiter, Limits, Listener, Network, Passive, Plugin, PluginKind, Pool, PoolHttp3,
+  PoolTls, PostQuantum, Protocol, ProxyProtocol, Queue, Retry, Route, Rule, Server, ServerName,
+  ServerState, SignIn, Source, Split, Sticky, StickyBy, Table, Tls, TlsVersion, Tokens,
+  Transparent, UdpListener, Unavailable, VirtualServer, file, file_access, file_filter, file_rule,
 };
 
 /// The most servers of one pool, and tries for one request. More is a mistake.
@@ -1200,6 +1200,19 @@ fn check_compression(server: &Name, compression: file::Compression) -> Result<Co
       None => return wrong(format!("{what}: {name:?} is not gzip, br or zstd")),
     }
   }
+  let levels = &compression.levels;
+  for (coding, level, allowed) in [
+    (Coding::Zstd, levels.zstd, 1..=19),
+    (Coding::Brotli, levels.br, 0..=11),
+    (Coding::Gzip, levels.gzip, 1..=9),
+  ] {
+    if !allowed.contains(&level) {
+      let (name, first, last) = (coding.name(), allowed.start(), allowed.end());
+      return wrong(format!(
+        "{what}: the level of {name} is {level}, but it goes from {first} to {last}"
+      ));
+    }
+  }
   let types: Vec<String> = compression
     .types
     .iter()
@@ -1210,6 +1223,11 @@ fn check_compression(server: &Name, compression: file::Compression) -> Result<Co
   }
   Ok(Compression {
     codings,
+    levels: Levels {
+      zstd: levels.zstd,
+      brotli: levels.br,
+      gzip: levels.gzip,
+    },
     min_bytes: compression.min_bytes,
     types,
     private: compression.private,

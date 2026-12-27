@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use httparse::Header;
+use limentin_http::{ChangeFields, Fields};
 use limentin_workers::Buffer;
 
 use crate::facts::{collect, find};
@@ -34,6 +35,27 @@ pub enum Framing {
   Unknown,
 }
 
+impl Fields for Head<'_> {
+  fn any(&self, name: &HeaderName, see: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let mut sent = self.sent.iter().enumerate();
+    let mut own = self.own.iter();
+    let is_it = |header: &Header<'_>| header.name.eq_ignore_ascii_case(name.as_str());
+    sent.any(|(number, header)| !self.left.has(number) && is_it(header) && see(header.value))
+      || own.any(|(other, value)| other == name && see(value.as_bytes()))
+  }
+}
+
+impl ChangeFields for Head<'_> {
+  fn add(&mut self, name: &HeaderName, value: HeaderValue) {
+    self.own.push((name.clone(), value));
+  }
+
+  fn take_out(&mut self, name: &HeaderName) {
+    take_out(self.sent, &mut self.left, name);
+    self.own.retain(|(other, _)| other != name);
+  }
+}
+
 /// `X_User` is `X-User` for many programs.
 fn is_same(name: &HeaderName, sent: &str) -> bool {
   let letter = |letter: u8| match letter {
@@ -54,21 +76,8 @@ impl Head<'_> {
     }
   }
 
-  pub fn add(&mut self, name: &HeaderName, value: HeaderValue) {
-    self.own.push((name.clone(), value));
-  }
-
-  pub fn take_out(&mut self, name: &HeaderName) {
-    take_out(self.sent, &mut self.left, name);
-    self.own.retain(|(other, _)| other != name);
-  }
-
   pub fn has(&self, name: &HeaderName) -> bool {
-    let mut sent = self.sent.iter().enumerate();
-    self.own.iter().any(|(other, _)| other == name)
-      || sent.any(|(number, header)| {
-        !self.left.has(number) && header.name.eq_ignore_ascii_case(name.as_str())
-      })
+    Fields::has(self, name)
   }
 
   pub fn location(&self) -> Option<&str> {

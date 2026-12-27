@@ -4,9 +4,11 @@ mod body;
 mod find;
 mod kept;
 mod listing;
+mod made;
 mod page;
 mod system;
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -19,9 +21,11 @@ use tokio::task::spawn_blocking;
 
 use find::At;
 use kept::Kept;
+use made::Made;
 
 pub use body::FileBody;
 pub use kept::Look;
+pub use made::Pack;
 pub use page::{Now, OpenFile, Page};
 pub use system::send_first;
 
@@ -59,6 +63,7 @@ pub struct Folder {
   path: PathBuf,
   open: Mutex<Option<(Instant, Arc<Dir>)>>,
   kept: Kept,
+  made: Made,
 }
 
 impl Folder {
@@ -69,6 +74,7 @@ impl Folder {
       path: path.to_owned(),
       open: Mutex::new(None),
       kept: Kept::default(),
+      made: Made::default(),
     };
     folder.dir()?;
     Ok(folder)
@@ -103,9 +109,24 @@ impl Folder {
     }
   }
 
+  /// A packed copy of a file. It is made when somebody asks for it for the first time.
+  ///
+  /// # Errors
+  /// When the file can't be read or there is no memory.
+  pub async fn packed(
+    &self,
+    page: &Page,
+    coding: Coding,
+    level: u8,
+    pack: Pack,
+  ) -> io::Result<Arc<OpenFile>> {
+    self.made.get(page, coding, level, pack).await
+  }
+
   /// Closes what nobody has asked for lately. Somebody has to call it from time to time.
   pub fn tidy(&self) {
     self.kept.tidy();
+    self.made.tidy();
   }
 
   async fn find(self: &Arc<Self>, config: &Arc<Config>, path: &str) -> At {

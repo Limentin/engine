@@ -10,10 +10,13 @@ mod tests {
   use std::sync::atomic::{AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use limentin_config::Config;
+  use http_body_util::BodyExt;
+  use limentin_config::{Coding, Config};
+  use limentin_http::{full, unpack};
   use limentin_proxy::Gateway;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::{TcpListener, TcpStream};
+  use tokio::sync::Notify;
   use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
   use tokio::time::{sleep, timeout};
 
@@ -180,12 +183,50 @@ mod tests {
     }
   }
 
+  /// The answer to a request. If it is packed, it is unpacked, and nothing is said about its length.
   async fn send(address: SocketAddr, text: &str) -> String {
+    let all = send_for_bytes(address, text).await;
+    let end = all.windows(4).position(|four| four == b"\r\n\r\n");
+    let (head, body) = all.split_at(end.map_or(all.len(), |end| end + 4));
+    let head = String::from_utf8_lossy(head).into_owned();
+    let small = head.to_ascii_lowercase();
+    let coding = small.split("content-encoding: ").nth(1);
+    let coding = coding.and_then(|rest| Coding::parse(rest.split("\r\n").next()?));
+    let Some(coding) = coding.filter(|_| !body.is_empty() && body != b"packed") else {
+      return String::from_utf8_lossy(&all).into_owned();
+    };
+    let body = if small.contains("transfer-encoding: chunked") {
+      without_chunks(body)
+    } else {
+      body.to_vec()
+    };
+    let plain = unpack(full(body), coding).expect("a coder").collect().await;
+    let plain = plain.expect("a whole body").to_bytes();
+    let is_said = |line: &&str| {
+      let line = line.to_ascii_lowercase();
+      !line.starts_with("content-length") && !line.starts_with("transfer-encoding")
+    };
+    let head: Vec<&str> = head.split("\r\n").filter(is_said).collect();
+    head.join("\r\n") + &String::from_utf8_lossy(&plain)
+  }
+
+  fn without_chunks(mut rest: &[u8]) -> Vec<u8> {
+    let mut whole = Vec::new();
+    while let Some(end) = rest.windows(2).position(|two| two == b"\r\n") {
+      let length = String::from_utf8_lossy(&rest[..end]);
+      let length = usize::from_str_radix(&length, 16).expect("a length");
+      whole.extend_from_slice(&rest[end + 2..end + 2 + length]);
+      rest = &rest[end + 4 + length..];
+    }
+    whole
+  }
+
+  async fn send_for_bytes(address: SocketAddr, text: &str) -> Vec<u8> {
     let mut stream = TcpStream::connect(address).await.expect("a connection");
     stream.write_all(text.as_bytes()).await.expect("a write");
     let mut all = Vec::new();
     let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut all)).await;
-    String::from_utf8_lossy(&all).into_owned()
+    all
   }
 
   /// First line, headers in some order with small names, and the body without its chunks.
@@ -336,6 +377,176 @@ mod tests {
     assert!(long.contains("x-kind: usual"), "{long}");
   }
 
+  /// A gateway that packs, before a server that sends texts. With `pause`, it waits for a word before
+  /// the second half.
+  async fn with_packing(compression: &str) -> (Arc<Gateway>, SocketAddr, Arc<Notify>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("a port");
+    let backend = listener.local_addr().expect("an address");
+    let go_on = Arc::new(Notify::new());
+    let wait = Arc::clone(&go_on);
+    tokio::spawn(async move {
+      while let Ok((mut stream, _)) = listener.accept().await {
+        let wait = Arc::clone(&wait);
+        tokio::spawn(async move {
+          let mut buffer = vec![0; 10_000];
+          while let Ok(count @ 1..) = stream.read(&mut buffer).await {
+            let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or("").to_owned();
+            let text = "a line of text\n".repeat(if path == "/long" { 100_000 } else { 100 });
+            let kind = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n";
+            let length = format!("Content-Length: {}\r\n", text.len());
+            let chunk = format!("{:x}\r\n{text}\r\n", text.len());
+            let head = match path.as_str() {
+              "/chunked" | "/pause" => format!("{kind}Transfer-Encoding: chunked\r\n\r\n{chunk}"),
+              "/cookie" => format!("{kind}Set-Cookie: a=b\r\n{length}\r\n{text}"),
+              "/closes" => format!("{kind}\r\n{text}"),
+              "/keep" => format!("{kind}Cache-Control: no-transform\r\n{length}\r\n{text}"),
+              "/done" => format!("{kind}Content-Encoding: x\r\n{length}\r\n{text}"),
+              "/image" => {
+                format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n{length}\r\n{text}")
+              }
+              "/short" => format!("{kind}Content-Length: 2\r\n\r\nok"),
+              "/short-chunked" => format!("{kind}Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n"),
+              "/nothing" => format!("{kind}Content-Length: 0\r\n\r\n"),
+              "/same" => "HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n".to_owned(),
+              "/part" => format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\n{length}\r\n{text}"
+              ),
+              "/vary" => format!("{kind}Vary: Origin\r\nETag: \"x\"\r\n{length}\r\n{text}"),
+              _ => format!("{kind}Accept-Ranges: bytes\r\nETag: W/\"x\"\r\n{length}\r\n{text}"),
+            };
+            let head = match request.starts_with("HEAD") {
+              true => head
+                .split_inclusive("\r\n\r\n")
+                .next()
+                .unwrap_or("")
+                .to_owned(),
+              false => head,
+            };
+            stream.write_all(head.as_bytes()).await.expect("a write");
+            if path == "/pause" {
+              wait.notified().await;
+            }
+            if head.contains("chunked") && !request.starts_with("HEAD") {
+              stream
+                .write_all(b"3\r\nend\r\n0\r\n\r\n")
+                .await
+                .expect("a write");
+            }
+            if path == "/closes" {
+              return;
+            }
+          }
+        });
+      }
+    });
+    let text = format!(
+      r#"
+      [[virtual_servers]]
+      name = "web"
+      listen = "127.0.0.1:0"
+      compression = {{ {compression} }}
+      routes = [
+        {{ path = "/", pool = "main" }},
+        {{ path = "/plain", pool = "main", compression = false }},
+        {{ path = "/said", rules = [{{ answer = {{ text = "${{query.q}} and much more than a few words" }} }}] }},
+      ]
+      [[pools]]
+      name = "main"
+      servers = ["{backend}"]
+      "#
+    );
+    let gateway = Gateway::start(Config::parse(&text).expect("a config"));
+    let gateway = gateway.await.expect("a gateway");
+    let address = gateway.addresses().await[0];
+    (gateway, address, go_on)
+  }
+
+  #[tokio::test]
+  async fn packed_answers_are_the_same_in_the_lane_and_outside() {
+    for (compression, least) in [
+      ("", 9),
+      ("min_bytes = 0, levels = { zstd = 1, br = 0, gzip = 1 }", 18),
+      ("types = [\"text/css\"]", 0),
+      (
+        "codings = [\"gzip\"], private = true, levels = { gzip = 9 }",
+        9,
+      ),
+    ] {
+      let (gateway, address, _) = with_packing(compression).await;
+      let mut packed = 0;
+      for path in [
+        "/",
+        "/long",
+        "/chunked",
+        "/cookie",
+        "/closes",
+        "/keep",
+        "/done",
+        "/image",
+        "/short",
+        "/short-chunked",
+        "/nothing",
+        "/same",
+        "/part",
+        "/vary",
+        "/plain",
+        "/said?q=a",
+      ] {
+        for (method, more) in [
+          ("GET", ""),
+          ("GET", "Accept-Encoding: zstd, br, gzip\r\n"),
+          ("GET", "Accept-Encoding: br\r\n"),
+          ("GET", "Accept-Encoding: gzip, br;q=0.5\r\n"),
+          ("GET", "Accept-Encoding: gzip\r\nCookie: a=b\r\n"),
+          ("HEAD", "Accept-Encoding: gzip\r\n"),
+        ] {
+          let request = |way| format!("{method} {path} HTTP/1.1\r\nHost: a\r\n{more}{way}\r\n");
+          let long = read(&send(address, &request(LONG_WAY)).await);
+          let sent = send(address, &request(LANE)).await;
+          assert!(
+            !sent.contains("content-type: text/html"),
+            "not in the lane: {sent}"
+          );
+          let lane = read(&sent);
+          assert_eq!(long, lane, "{method} {path} {more}");
+          packed += usize::from(lane.1.contains_key("content-encoding"));
+        }
+      }
+      assert!(packed >= least, "{compression}: {packed}");
+      gateway.stop().await;
+    }
+  }
+
+  #[tokio::test]
+  async fn a_pause_of_the_server_sends_what_is_there() {
+    for coding in ["zstd", "br", "gzip"] {
+      let (_gateway, address, go_on) = with_packing("").await;
+      let mut stream = TcpStream::connect(address).await.expect("a connection");
+      let request =
+        format!("GET /pause HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {coding}\r\n{LANE}\r\n");
+      stream.write_all(request.as_bytes()).await.expect("a write");
+      let mut first = Vec::new();
+      // Its head, and a chunk after it.
+      while !first.ends_with(b"\r\n") || first.ends_with(b"\r\n\r\n") {
+        let read = timeout(Duration::from_secs(5), stream.read_buf(&mut first)).await;
+        assert!(
+          matches!(read, Ok(Ok(1..))),
+          "{coding}: nothing before the end"
+        );
+      }
+      let start = first.windows(4).position(|four| four == b"\r\n\r\n");
+      let packed = without_chunks(&first[start.expect("a head") + 4..]);
+      let mut plain = unpack(full(packed), Coding::parse(coding).expect("one")).expect("a coder");
+      let plain = plain.frame().await.expect("a frame").expect("data");
+      let plain = plain.into_data().expect("data");
+      assert_eq!(plain, "a line of text\n".repeat(100), "{coding}");
+      go_on.notify_one();
+      stream.read_to_end(&mut first).await.expect("the rest");
+      assert!(first.ends_with(b"0\r\n\r\n"));
+    }
+  }
+
   /// A folder with files of every kind, and routes for it.
   async fn with_files(name: &str, more: &str) -> (Arc<Gateway>, SocketAddr, PathBuf) {
     let folder = std::env::temp_dir().join(format!("limentin-lane-{name}-{}", std::process::id()));
@@ -391,8 +602,24 @@ mod tests {
   #[tokio::test]
   async fn files_are_the_same_with_compression() {
     let compression = "compression = { types = [\"text/plain\"], min_bytes = 300 }";
-    // One client wants it packed.
-    assert_eq!(compare_files("packed", compression).await, 4);
+    assert_eq!(compare_files("packed", compression).await, 7);
+  }
+
+  #[tokio::test]
+  async fn a_packed_file_has_a_length_because_it_was_packed_before() {
+    let compression = "compression = { types = [\"text/plain\"] }";
+    let (_gateway, address, folder) = with_files("length", compression).await;
+    for coding in ["zstd", "br", "gzip", "zstd"] {
+      let request =
+        format!("GET /large.txt HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {coding}\r\n{LANE}\r\n");
+      let all = send_for_bytes(address, &request).await;
+      let end = all.windows(4).position(|four| four == b"\r\n\r\n");
+      let (head, body) = all.split_at(end.expect("a head") + 4);
+      let (_, headers, _) = read(&String::from_utf8_lossy(head));
+      assert_eq!(headers["content-encoding"], [coding]);
+      assert_eq!(headers["content-length"], [body.len().to_string()]);
+    }
+    let _ = std::fs::remove_dir_all(folder);
   }
 
   /// How often the large file came as a whole.

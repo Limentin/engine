@@ -30,6 +30,6 @@ pub use limentin_expression::{Condition, Field, Moment, Network, RegularExpressi
 pub use plugin::{Plugin, PluginFile, PluginKind, PluginService};
 pub use rule::{
   Action, Answer, AnswerBody, Ask, Buffering, Coding, Compression, CookieChange, Copy, Counter,
-  Fault, Fetch, GoTo, HeaderChange, Limiter, LogTarget, Password, Rate, Rule, Share, Split, Table,
-  TableKind, Timeouts, read_range,
+  Fault, Fetch, GoTo, HeaderChange, Levels, Limiter, LogTarget, Password, Rate, Rule, Share, Split,
+  Table, TableKind, Timeouts, read_range,
 };

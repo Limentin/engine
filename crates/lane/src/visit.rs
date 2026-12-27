@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use limentin_base::Name;
 use limentin_client::resolve;
-use limentin_config::{Config, Route, VirtualServer};
+use limentin_config::{Coding, Config, Route, VirtualServer};
 use limentin_files::{Look, Page};
+use limentin_http::{Exchange, Fitting, is_grpc, pack_all};
 use limentin_limits::caps;
 use limentin_request::{clean_path, merge_slashes, read_host};
 use limentin_rules::{path_for_backend, select_route, select_virtual_server};
@@ -17,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::answer::{Framing, Head, take_out};
 use crate::ask::{Failure, Question, finish};
-use crate::facts::{Known, find};
+use crate::facts::{Known, Sent, find};
 use crate::head::{MOST_HEADERS, Read, Request, read_request, room, take_apart};
 use crate::io::Clock;
 use crate::relay::Limits;
@@ -29,6 +30,9 @@ use limentin_message::ToClient;
 /// The longest request, with its head and its body. We have all of it before a server hears of it,
 /// so it can go to another one if the first one fails.
 const LONGEST: usize = 32 * 1024;
+
+/// Files up to this length are packed as a whole, and the copy stays in memory.
+pub const LONGEST_PACKED: u64 = 4 * 1024 * 1024;
 
 /// Where an authority for certificates looks for its proof.
 const CHALLENGES: &str = "/.well-known/acme-challenge/";
@@ -186,7 +190,7 @@ impl Ready<'_> {
       return true;
     };
     if !matches!(request.method, Method::GET | Method::HEAD) {
-      return route.pool.is_some() && !(route.compression && self.server.compression.is_some());
+      return route.pool.is_some();
     }
     let below = if route.strip_prefix {
       let below = path_for_backend(route, &self.path, None);
@@ -208,12 +212,13 @@ impl Ready<'_> {
     };
     let compression = self.server.compression.as_ref();
     let compression = compression.filter(|_| route.compression);
+    let is_too_long = |page: &Page| {
+      page.plain.length() > LONGEST_PACKED
+        && compression.is_some_and(|compression| page.is_to_be_packed(compression))
+    };
     match look {
-      // The lane doesn't pack anything.
-      Some(Look::File(page)) if compression.is_some_and(|one| page.is_to_be_packed(one)) => {
-        return false;
-      }
-      Some(Look::Nothing) if compression.is_some() => return false,
+      // It has to be packed on its way, because it is too long to keep a packed copy.
+      Some(Look::File(page)) if is_too_long(&page) => return false,
       Some(Look::File(page)) => self.page = Some(page),
       // The pool answers, or nobody does.
       Some(Look::Nothing) => return files.otherwise.is_none(),
@@ -432,6 +437,7 @@ impl<'a> Trip<'a> {
       body: self.body,
       idle: goal.idle,
       since: visit.known.started,
+      trip: self,
     };
     let mut out = Buffer::default();
     match question.ask(visit, client, &mut out).await {
@@ -518,6 +524,32 @@ impl<'a> Trip<'a> {
     }))
   }
 
+  /// Finds out whether this answer has to be packed, and how. Its headers say so then.
+  pub fn fit(
+    &self,
+    visit: &Visit<'_>,
+    head: &mut Head<'_>,
+    length: Option<u64>,
+  ) -> Option<(Coding, u8)> {
+    let compression = self.server.compression.as_ref()?;
+    let wishes = Sent(visit.known.headers);
+    if self.route.is_some_and(|route| !route.compression) || is_grpc(&wishes) {
+      return None;
+    }
+    let exchange = Exchange {
+      wishes: &wishes,
+      is_secret: visit.known.scheme == "https",
+      is_head: visit.known.request.method == Method::HEAD,
+      status: head.status,
+      length,
+    };
+    match exchange.fit(compression, head) {
+      Fitting::Pack(coding) => Some((coding, compression.levels.of(coding))),
+      // `Plan` keeps out what may have to be unpacked.
+      Fitting::AsItIs | Fitting::AsThisClientLikes | Fitting::Unpack(_) => None,
+    }
+  }
+
   /// The gateway answers itself.
   async fn answer<W: Way>(
     &self,
@@ -532,6 +564,14 @@ impl<'a> Trip<'a> {
       self.route.map_or(&[][..], |route| &route.rules),
     ];
     finish(self.rooms, visit, lists, "", None, &mut head);
+    let length = Some(own.body.len() as u64);
+    let packed = match self.fit(visit, &mut head, length) {
+      Some((coding, level)) => pack_all(own.body.as_bytes(), coding, level).map(Some),
+      None => Ok(None),
+    };
+    let Ok(packed) = packed else {
+      return Done::Broken;
+    };
     if own.is_silence {
       (visit.known.bytes, visit.known.finished) = (Some(0), true);
       return Done::Broken;
@@ -540,7 +580,7 @@ impl<'a> Trip<'a> {
     let framing = if is_empty {
       Framing::Nothing
     } else {
-      Framing::Length(own.body.len())
+      Framing::Length(packed.as_ref().map_or(own.body.len(), Vec::len))
     };
     let mut out = Buffer::default();
     if own.is_last {
@@ -557,7 +597,7 @@ impl<'a> Trip<'a> {
     let body = if is_empty || visit.known.request.method == Method::HEAD {
       &[][..]
     } else {
-      own.body.as_bytes()
+      packed.as_deref().unwrap_or(own.body.as_bytes())
     };
     visit.known.bytes = Some(body.len() as u64);
     let limit = self.rooms.config().limits.idle_timeout;

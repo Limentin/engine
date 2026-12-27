@@ -741,6 +741,8 @@ pub struct Buffering {
 pub struct Compression {
   /// What the gateway offers, the best first.
   pub codings: Vec<String>,
+  /// How hard it tries, for each coding.
+  pub levels: CompressionLevels,
   /// Shorter answers go as they are.
   pub min_bytes: u64,
   /// The content types that are worth it.
@@ -757,6 +759,7 @@ impl Default for Compression {
     let all = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
     Self {
       codings: all(&["zstd", "br", "gzip"]),
+      levels: CompressionLevels::default(),
       min_bytes: 1024,
       types: all(&[
         "application/javascript",
@@ -773,6 +776,29 @@ impl Default for Compression {
       ]),
       private: false,
       unpack: false,
+    }
+  }
+}
+
+/// Higher levels make answers shorter and take more computing time. The hardest ones are for files that
+/// are packed in advance: with them, clients wait longer than a shorter answer saves.
+#[derive(Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompressionLevels {
+  /// From 1 to 19.
+  pub zstd: u8,
+  /// For Brotli, from 0 to 11.
+  pub br: u8,
+  /// From 1 to 9.
+  pub gzip: u8,
+}
+
+impl Default for CompressionLevels {
+  fn default() -> Self {
+    Self {
+      zstd: 3,
+      br: 5,
+      gzip: 5,
     }
   }
 }

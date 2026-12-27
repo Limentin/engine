@@ -80,3 +80,14 @@ sudo limentin purge pages --tag product-17      # what the server named in Cache
 ## Smaller answers
 
 `compression = {}` packs texts with zstd, Brotli or gzip, whatever the client knows.
+
+How hard it tries is a level for each of the three. These are the ones without the option:
+
+<!-- in: virtual_servers -->
+```toml
+compression = { levels = { zstd = 3, br = 5, gzip = 5 } }
+routes = [{ path = "/", pool = "web" }]
+```
+
+- **A higher level makes answers a little shorter and costs much more computing time.** From zstd 3 to 6, a page gets about 6 % shorter and takes three times as long. Go higher when your line is slow and your processor has nothing to do, and lower when it is the other way round.
+- **Files from a folder are packed once** and stay in memory, up to 4 MB each. So a high level, such as `br = 9`, costs little for a site of files. Answers of your own servers are packed anew for each client.

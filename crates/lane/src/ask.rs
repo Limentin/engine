@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use http::{HeaderMap, StatusCode, header};
 use limentin_base::Place;
 use limentin_config::{Retry, Route, VirtualServer};
+use limentin_http::{ChangeFields, Packer};
 use limentin_upstream::{Ask, Pool, SendError, Stream, Taken, Wires};
 use limentin_workers::Buffer;
 use tokio::time::sleep;
@@ -15,6 +16,7 @@ use crate::answer::{Framing, Head, write_header, write_headers};
 use crate::head::{Ends, LARGEST_HEAD, read_answer, room};
 use crate::io::{poll_read, send};
 use crate::rules::{Own, Visit, unavailable};
+use crate::visit::Trip;
 use crate::way::Way;
 use crate::{Client, Rooms};
 
@@ -34,6 +36,16 @@ pub struct Got {
   /// Whether the connection can have another request.
   pub is_reusable: bool,
   pub taken: Taken,
+  /// Packs the body on its way to the client.
+  pub packer: Option<Packer>,
+}
+
+/// How an answer goes on after its head.
+struct Heard {
+  buffer: Buffer,
+  ends: Ends,
+  is_reusable: bool,
+  packer: Option<Packer>,
 }
 
 pub enum Failure {
@@ -67,6 +79,7 @@ pub struct Question<'a, 'q> {
   pub idle: Duration,
   /// When it went on its way.
   pub since: Instant,
+  pub trip: &'q Trip<'a>,
 }
 
 /// Before the next try, after `tries` of them. A part of it is random, so that many requests that
@@ -105,13 +118,14 @@ impl<'a> Question<'a, '_> {
       };
       tries += 1;
       let trouble = match self.try_once(visit, client, &request, &taken, out).await {
-        Ok((stream, buffer, ends, is_reusable)) => {
+        Ok((stream, heard)) => {
           return Ok(Got {
             stream,
             place: taken.address(),
-            buffer,
-            ends,
-            is_reusable,
+            buffer: heard.buffer,
+            ends: heard.ends,
+            is_reusable: heard.is_reusable,
+            packer: heard.packer,
             taken,
           });
         }
@@ -185,7 +199,7 @@ impl<'a> Question<'a, '_> {
     request: &Buffer,
     taken: &Taken,
     out: &mut Buffer,
-  ) -> Result<(Stream, Buffer, Ends, bool), Trouble> {
+  ) -> Result<(Stream, Heard), Trouble> {
     let is_idempotent = visit.known.request.method.is_idempotent();
     let mut reused = 0;
     loop {
@@ -202,8 +216,9 @@ impl<'a> Question<'a, '_> {
       // A server may answer and close before it has read everything, so the answer counts first.
       let answer = self.read_head(visit, client, &mut stream, taken, out);
       match (answer.await, sent) {
-        (Ok((buffer, ends, is_reusable)), sent) => {
-          return Ok((stream, buffer, ends, is_reusable && sent.is_ok()));
+        (Ok(mut heard), sent) => {
+          heard.is_reusable &= sent.is_ok();
+          return Ok((stream, heard));
         }
         (Err(Trouble::Stale), _) if !is_new && is_idempotent => reused += 1,
         (Err(Trouble::Stale), Err(error)) => return Err(Trouble::Broken(error.to_string())),
@@ -220,7 +235,7 @@ impl<'a> Question<'a, '_> {
     stream: &mut Stream,
     taken: &Taken,
     out: &mut Buffer,
-  ) -> Result<(Buffer, Ends, bool), Trouble> {
+  ) -> Result<Heard, Trouble> {
     let mut buffer = Buffer::large();
     let mut preliminary = 0;
     loop {
@@ -233,7 +248,14 @@ impl<'a> Question<'a, '_> {
           }
           continue;
         }
-        Look::Head(ends, is_reusable) => return Ok((buffer, ends, is_reusable)),
+        Look::Head(ends, is_reusable, packer) => {
+          return Ok(Heard {
+            buffer,
+            ends,
+            is_reusable,
+            packer,
+          });
+        }
       }
       if buffer.is_full() {
         let size = buffer.bytes().len();
@@ -294,7 +316,17 @@ impl<'a> Question<'a, '_> {
       own: Vec::new(),
     };
     self.finish(visit, taken, &mut head);
+    let length = match answer.ends {
+      Ends::AtOnce => Some(0),
+      Ends::After(length) => Some(length),
+      Ends::Chunked | Ends::WithTheConnection => None,
+    };
+    let packing = self.trip.fit(visit, &mut head, length);
+    let packer = packing.map(|(coding, level)| Packer::new(coding, level, length));
+    let packer = packer.transpose();
+    let packer = packer.map_err(|error| Trouble::Broken(error.to_string()))?;
     let framing = match answer.ends {
+      _ if packer.is_some() => Framing::Unknown,
       Ends::Chunked | Ends::WithTheConnection => Framing::Unknown,
       Ends::AtOnce | Ends::After(0) => Framing::Nothing,
       Ends::After(_) => Framing::Said,
@@ -304,7 +336,7 @@ impl<'a> Question<'a, '_> {
     let ends = answer.ends;
     let is_reusable = !answer.is_last && ends != Ends::WithTheConnection;
     buffer.used(size);
-    Ok(Look::Head(ends, is_reusable))
+    Ok(Look::Head(ends, is_reusable, packer))
   }
 
   fn finish(&self, visit: &mut Visit<'a>, taken: &Taken, head: &mut Head<'_>) {
@@ -349,8 +381,9 @@ enum Look {
   More,
   /// There was one that doesn't count.
   Preliminary,
-  /// How its body ends, and whether the connection can have another request after it.
-  Head(Ends, bool),
+  /// How its body ends, and whether the connection can have another request after it, and
+  /// what packs it.
+  Head(Ends, bool, Option<Packer>),
 }
 
 pub enum Event {

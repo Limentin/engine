@@ -11,16 +11,20 @@ use http_body_util::{BodyExt, Empty};
 use tokio::time::{Instant, Sleep, sleep_until};
 
 use crate::Body;
+use crate::fitting::Fields;
 
 const DEADLINE_EXCEEDED: HeaderValue = HeaderValue::from_static("4");
 
 #[must_use]
-pub fn is_grpc(headers: &HeaderMap) -> bool {
-  headers
-    .get(header::CONTENT_TYPE)
-    .and_then(|kind| kind.as_bytes().strip_prefix(b"application/grpc"))
+pub fn is_grpc(headers: &impl Fields) -> bool {
+  let mut is_it = false;
+  headers.any(&header::CONTENT_TYPE, &mut |kind| {
+    let rest = kind.strip_prefix(b"application/grpc");
     // Not `application/grpc-web`, which any HTTP proxy can carry.
-    .is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';')))
+    is_it = rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'+' | b';')));
+    true
+  });
+  is_it
 }
 
 /// How long the client is willing to wait.

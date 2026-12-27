@@ -205,33 +205,17 @@ fn is_open(config: &Config, server: &VirtualServer, route: &Route) -> bool {
     || route.mcp.is_some()
     || route.dns.is_some()
     || route.admin
-    || !stays_as_it_is(server, route);
+    || is_unpacked(server, route);
   let pool = route.pool.as_ref();
   !is_special
     && pool.is_none_or(|pool| is_plain_pool(config, pool))
     && are_known(config, &route.rules)
 }
 
-/// Our own answers when something is wrong are shorter than this.
-const SHORT: u64 = 256;
-
-/// Nothing is packed in the lane. Many files needn't be, such as images. Which ones is seen once the
-/// file is found, so nothing else may answer, and no rule may change what the answer depends on.
-fn stays_as_it_is(server: &VirtualServer, route: &Route) -> bool {
-  let Some(compression) = server.compression.as_ref().filter(|_| route.compression) else {
-    return true;
-  };
-  let about_the_body = [header::CONTENT_TYPE, header::CONTENT_ENCODING, header::VARY];
-  let rules = [&server.rules, &route.rules];
-  let mut actions = rules.into_iter().flatten().flat_map(|rule| &rule.actions);
-  let matters = |action: &Action| match action {
-    Action::Pool(_) | Action::Answer(_) => true,
-    Action::AnswerHeader(
-      HeaderChange::Set(name, _) | HeaderChange::Add(name, _) | HeaderChange::Remove(name),
-    ) => about_the_body.contains(name),
-    _ => false,
-  };
-  route.files.is_some() && compression.min_bytes >= SHORT && !actions.any(matters)
+/// Clients that can't unpack an answer are so rare that the lane doesn't do it for them.
+fn is_unpacked(server: &VirtualServer, route: &Route) -> bool {
+  let compression = server.compression.as_ref();
+  compression.is_some_and(|compression| route.compression && compression.unpack)
 }
 
 fn is_plain_pool(config: &Config, name: &Name) -> bool {

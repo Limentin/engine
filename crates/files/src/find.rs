@@ -240,7 +240,7 @@ fn open(config: &Config, dir: &Dir, file: &Path) -> io::Result<At> {
     packed.push((coding, Arc::new(OpenFile::open(dir, &copy, headers)?)));
   }
   let plain = Arc::new(OpenFile::open(dir, file, headers)?);
-  Ok(At::File(Arc::new(Page { plain, packed })))
+  Ok(At::File(Arc::new(Page::new(plain, packed))))
 }
 
 #[cfg(test)]

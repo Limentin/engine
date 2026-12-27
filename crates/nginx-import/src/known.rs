@@ -120,11 +120,8 @@ pub fn not_needed(name: &str) -> Option<&'static str> {
     | "client_header_buffer_size"
     | "large_client_header_buffers"
     | "gzip_buffers"
-    | "gzip_comp_level"
-    | "brotli_comp_level"
     | "brotli_window"
     | "brotli_buffers"
-    | "zstd_comp_level"
     | "zstd_buffers"
     | "proxy_buffering"
     | "proxy_buffers"
@@ -232,6 +229,7 @@ pub const HANDLED: &[&str] = &[
   "auth_request_set",
   "autoindex",
   "brotli",
+  "brotli_comp_level",
   "brotli_min_length",
   "brotli_static",
   "brotli_types",
@@ -272,6 +270,7 @@ pub const HANDLED: &[&str] = &[
   "grpc_send_timeout",
   "grpc_set_header",
   "gzip",
+  "gzip_comp_level",
   "gzip_min_length",
   "gzip_static",
   "gzip_types",
@@ -349,6 +348,7 @@ pub const HANDLED: &[&str] = &[
   "types",
   "upstream",
   "valid_referers",
+  "zstd_comp_level",
 ];
 
 /// Why a directive has no translation, and what helps instead.

@@ -1,51 +1,41 @@
 use std::error::Error;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 
-use brotli::CompressorWriter;
-use bytes::Bytes;
-use flate2::Compression;
+use bytes::{Buf, Bytes};
 use flate2::bufread::MultiGzDecoder;
-use flate2::write::GzEncoder;
-use http::{HeaderMap, header};
+use http::header;
 use http_body::{Body as HttpBody, Frame};
 use http_body_util::BodyExt;
 use limentin_config::Coding;
-use zstd::zstd_safe::CParameter;
 
 use crate::Body;
+use crate::fitting::Fields;
+use crate::packer::{After, Packer};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Output is passed on in pieces of about this size.
 const PIECE: usize = 16 * 1024;
 
-/// How much memory packing may take: a window of 512 KB.
-const WINDOW: u32 = 19;
-/// Packing happens while the client waits, so none of these is the hardest level.
-const GZIP_LEVEL: u32 = 5;
-const BROTLI_LEVEL: u32 = 4;
-const ZSTD_LEVEL: i32 = 3;
-
 /// The first of `offered` that the client likes best. `None` if it wants the plain text.
 #[must_use]
-pub fn choose_coding(headers: &HeaderMap, offered: &[Coding]) -> Option<Coding> {
-  let wishes: Vec<(String, f32)> = headers
-    .get_all(header::ACCEPT_ENCODING)
-    .iter()
-    .filter_map(|value| value.to_str().ok())
-    .flat_map(|value| value.split(','))
-    .map(|wish| {
+pub fn choose_coding(headers: &(impl Fields + ?Sized), offered: &[Coding]) -> Option<Coding> {
+  let mut wishes: Vec<(String, f32)> = Vec::new();
+  headers.any(&header::ACCEPT_ENCODING, &mut |value| {
+    let value = std::str::from_utf8(value).unwrap_or_default();
+    wishes.extend(value.split(',').map(|wish| {
       let (name, more) = wish.split_once(';').unwrap_or((wish, ""));
       let weight = more
         .trim()
         .strip_prefix("q=")
         .map_or(Some(1.0), |q| q.parse().ok());
       (name.trim().to_ascii_lowercase(), weight.unwrap_or(0.0))
-    })
-    .collect();
+    }));
+    false
+  });
   let weight = |name: &str| {
     let named = wishes.iter().find(|(other, _)| other == name);
     let any = || wishes.iter().find(|(other, _)| other == "*");
@@ -71,23 +61,9 @@ pub fn choose_coding(headers: &HeaderMap, offered: &[Coding]) -> Option<Coding> 
 ///
 /// # Errors
 /// When there is no memory for it.
-pub fn pack(body: Body, coding: Coding) -> io::Result<Body> {
-  let output = Vec::new();
-  let coder = match coding {
-    Coding::Gzip => Coder::Gzip(GzEncoder::new(output, Compression::new(GZIP_LEVEL))),
-    Coding::Brotli => Coder::Brotli(Box::new(CompressorWriter::new(
-      output,
-      PIECE,
-      BROTLI_LEVEL,
-      WINDOW,
-    ))),
-    Coding::Zstd => {
-      let mut encoder = zstd::stream::write::Encoder::new(output, ZSTD_LEVEL)?;
-      encoder.set_parameter(CParameter::WindowLog(WINDOW))?;
-      Coder::Zstd(encoder)
-    }
-  };
-  Ok(Packed::new(body, coder).boxed_unsync())
+pub fn pack(body: Body, coding: Coding, level: u8) -> io::Result<Body> {
+  let packer = Packer::new(coding, level, body.size_hint().exact())?;
+  Ok(Packed::new(body, packer).boxed_unsync())
 }
 
 /// Unpacks a body while it passes. A few bytes can stand for a very long text, so it comes out piece
@@ -193,70 +169,75 @@ impl HttpBody for Unpacked {
   }
 }
 
-enum Coder {
-  Gzip(GzEncoder<Vec<u8>>),
-  Brotli(Box<CompressorWriter<Vec<u8>>>),
-  Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
-}
-
-impl Coder {
-  fn writer(&mut self) -> &mut dyn Write {
-    match self {
-      Self::Gzip(coder) => coder,
-      Self::Brotli(coder) => coder,
-      Self::Zstd(coder) => coder,
-    }
-  }
-
-  fn output(&mut self) -> &mut Vec<u8> {
-    match self {
-      Self::Gzip(coder) => coder.get_mut(),
-      Self::Brotli(coder) => coder.get_mut(),
-      Self::Zstd(coder) => coder.get_mut(),
-    }
-  }
-
-  fn finish(self) -> io::Result<Vec<u8>> {
-    match self {
-      Self::Gzip(coder) => coder.finish(),
-      Self::Brotli(coder) => Ok(coder.into_inner()),
-      Self::Zstd(coder) => coder.finish(),
-    }
-  }
-}
-
 struct Packed {
   body: Body,
   /// Gone at the end.
-  coder: Option<Coder>,
+  packer: Option<Packer>,
   input: Bytes,
-  /// Whether something that came in may still wait inside the coder.
+  output: Vec<u8>,
+  /// Whether something that came in may still wait inside the packer.
   waits: bool,
+  /// Whether nothing more comes in.
+  is_over: bool,
   trailers: Option<Frame<Bytes>>,
 }
 
 impl Packed {
-  fn new(body: Body, coder: Coder) -> Self {
+  fn new(body: Body, packer: Packer) -> Self {
     Self {
       body,
-      coder: Some(coder),
+      packer: Some(packer),
       input: Bytes::new(),
+      output: Vec::new(),
       waits: false,
+      is_over: false,
       trailers: None,
     }
   }
 
+  /// Packs what came. `true`: that was all. `false`: the output is full first.
+  fn work(&mut self, after: After) -> io::Result<bool> {
+    let Some(packer) = &mut self.packer else {
+      return Ok(true);
+    };
+    let mut end = self.output.len();
+    self.output.resize(PIECE, 0);
+    let mut left = &*self.input;
+    let is_done = loop {
+      let room = self.output.get_mut(end..).unwrap_or_default();
+      if room.is_empty() {
+        break false;
+      }
+      let step = packer.step(&mut left, room, after)?;
+      end += step.written;
+      if step.is_done {
+        break true;
+      }
+    };
+    let used = self.input.len() - left.len();
+    self.input.advance(used);
+    self.output.truncate(end);
+    Ok(is_done)
+  }
+
   fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
     loop {
-      let Some(coder) = &mut self.coder else {
+      if self.packer.is_none() {
         return Poll::Ready(self.trailers.take().map(Ok));
-      };
+      }
       if !self.input.is_empty() {
-        let piece = self.input.split_to(PIECE.min(self.input.len()));
-        coder.writer().write_all(&piece)?;
         self.waits = true;
-        if coder.output().len() >= PIECE {
-          return some(std::mem::take(coder.output()));
+        if !self.work(After::More)? {
+          return some(std::mem::take(&mut self.output));
+        }
+        continue;
+      }
+      if self.is_over {
+        if self.work(After::End)? {
+          self.packer = None;
+        }
+        if !self.output.is_empty() {
+          return some(std::mem::take(&mut self.output));
         }
         continue;
       }
@@ -265,20 +246,12 @@ impl Packed {
           Ok(data) => self.input = data,
           Err(trailers) => self.trailers = Some(trailers),
         },
-        Poll::Ready(None) => {
-          let Some(coder) = self.coder.take() else {
-            continue;
-          };
-          let rest = coder.finish()?;
-          if !rest.is_empty() {
-            return some(rest);
-          }
-        }
+        Poll::Ready(None) => self.is_over = true,
         Poll::Pending => {
-          if std::mem::replace(&mut self.waits, false) {
-            coder.writer().flush()?;
-            if !coder.output().is_empty() {
-              return some(std::mem::take(coder.output()));
+          if self.waits {
+            self.waits = !self.work(After::Pause)?;
+            if !self.output.is_empty() {
+              return some(std::mem::take(&mut self.output));
             }
           }
           return Poll::Pending;
@@ -302,20 +275,20 @@ impl HttpBody for Packed {
   ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
     let frame = self.poll(cx);
     if let Poll::Ready(Some(Err(_))) = &frame {
-      self.coder = None;
+      self.packer = None;
       self.trailers = None;
     }
     frame
   }
 
   fn is_end_stream(&self) -> bool {
-    self.coder.is_none() && self.trailers.is_none()
+    self.packer.is_none() && self.trailers.is_none()
   }
 }
 
 #[cfg(test)]
 mod tests {
-  use http::HeaderValue;
+  use http::{HeaderMap, HeaderValue};
 
   use super::*;
   use crate::full;
@@ -332,7 +305,7 @@ mod tests {
       .map(|number| format!("line {number}\n"))
       .collect();
     for coding in ALL {
-      let packed = read(pack(full(text.clone()), coding).expect("a coder")).await;
+      let packed = read(pack(full(text.clone()), coding, 3).expect("a coder")).await;
       assert!(
         packed.len() < text.len() / 2,
         "{coding:?}: {}",
@@ -340,7 +313,7 @@ mod tests {
       );
       let again = read(unpack(full(packed.clone()), coding).expect("a coder")).await;
       assert_eq!(again, text.as_bytes(), "{coding:?}");
-      let empty = read(pack(full(""), coding).expect("a coder")).await;
+      let empty = read(pack(full(""), coding, 3).expect("a coder")).await;
       assert_eq!(
         read(unpack(full(empty), coding).expect("a coder")).await,
         ""
@@ -358,7 +331,7 @@ mod tests {
   async fn a_long_text_never_is_in_memory_at_once() {
     for coding in ALL {
       let zeros = vec![0; 20_000_000];
-      let packed = read(pack(full(zeros), coding).expect("a coder")).await;
+      let packed = read(pack(full(zeros), coding, 3).expect("a coder")).await;
       let mut body = unpack(full(packed), coding).expect("a coder");
       let (mut longest, mut all) = (0, 0);
       while let Some(frame) = body.frame().await {
@@ -375,7 +348,7 @@ mod tests {
     use http_body_util::channel::Channel;
     for coding in ALL {
       let (mut sender, body) = Channel::<Bytes, BoxError>::new(4);
-      let packed = pack(body.boxed_unsync(), coding).expect("a coder");
+      let packed = pack(body.boxed_unsync(), coding, 3).expect("a coder");
       let mut plain = unpack(packed, coding).expect("a coder");
       for text in ["first", "second"] {
         sender.send_data(Bytes::from(text)).await.expect("room");

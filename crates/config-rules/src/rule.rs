@@ -191,7 +191,7 @@ pub struct Fetch {
 }
 
 /// A way to pack an answer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Coding {
   Gzip,
   Brotli,
@@ -216,11 +216,43 @@ impl Coding {
   }
 }
 
+/// How hard the gateway tries, for each way to pack.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Levels {
+  pub zstd: u8,
+  pub brotli: u8,
+  pub gzip: u8,
+}
+
+/// Packing happens while the client waits, so none of these is the hardest level.
+/// `bench/README.md` in the workspace says what each one costs.
+impl Default for Levels {
+  fn default() -> Self {
+    Self {
+      zstd: 3,
+      brotli: 5,
+      gzip: 5,
+    }
+  }
+}
+
+impl Levels {
+  #[must_use]
+  pub fn of(self, coding: Coding) -> u8 {
+    match coding {
+      Coding::Zstd => self.zstd,
+      Coding::Brotli => self.brotli,
+      Coding::Gzip => self.gzip,
+    }
+  }
+}
+
 /// Which answers of a virtual server are packed on their way to the client.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Compression {
   /// The first one wins, if the client likes several of them just as much.
   pub codings: Vec<Coding>,
+  pub levels: Levels,
   pub min_bytes: u64,
   /// Such as `text/html`.
   pub types: Vec<String>,

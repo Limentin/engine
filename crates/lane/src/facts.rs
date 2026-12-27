@@ -11,6 +11,7 @@ use httparse::Header;
 use limentin_base::Name;
 use limentin_config::{Field, Template};
 use limentin_expression::{Facts, Found};
+use limentin_http::Fields;
 use limentin_request::decode;
 
 use crate::head::{Left, Request};
@@ -18,6 +19,16 @@ use crate::{Between, Rooms};
 
 /// What the client left behind with when it didn't wait for an answer, as NGINX logs it.
 const NOBODY_THERE: u16 = 499;
+
+/// Headers as they came.
+pub struct Sent<'a>(pub &'a [Header<'a>]);
+
+impl Fields for Sent<'_> {
+  fn any(&self, name: &HeaderName, see: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let mut headers = self.0.iter();
+    headers.any(|one| one.name.eq_ignore_ascii_case(name.as_str()) && see(one.value))
+  }
+}
 
 /// One request. When it goes, the request is over, and the logs hear about it.
 pub struct Known<'a> {

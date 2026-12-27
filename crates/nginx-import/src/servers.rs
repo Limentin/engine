@@ -545,7 +545,24 @@ impl<'a> Import<'a> {
          that know zstd or Brotli get these, which are smaller.",
       );
     }
+    let mut levels = Entries::new();
+    for (name, coding, allowed) in [
+      ("zstd_comp_level", "zstd", 1..=19),
+      ("brotli_comp_level", "br", 0..=11),
+      ("gzip_comp_level", "gzip", 1..=9),
+    ] {
+      let Some(one) = scope.last(name).filter(|_| codings.contains(&coding)) else {
+        continue;
+      };
+      self.notes.done_all([one]);
+      if let Ok(level) = one.word(0).parse::<u64>() {
+        levels.push(entry(coding, level.clamp(*allowed.start(), *allowed.end())));
+      }
+    }
     entries.push(entry("codings", codings));
+    if !levels.is_empty() {
+      entries.push(entry("levels", table(levels)));
+    }
     let length = scope
       .last("gzip_min_length")
       .and_then(|one| one.word(0).parse::<u64>().ok());
@@ -932,14 +949,14 @@ mod tests {
   fn what_counts_for_all_stands_at_the_top() {
     http(
       "client_max_body_size 20m; client_header_timeout 5s; set_real_ip_from 10.0.0.0/8;
-       gzip on; gzip_types text/css; gzip_min_length 1000;
+       gzip on; gzip_types text/css; gzip_min_length 1000; gzip_comp_level 6;
        server {
          location / { proxy_pass http://127.0.0.1:81; }
          location /big { client_max_body_size 0; gzip off; proxy_pass http://127.0.0.1:81; }
        }",
     )
     .has("trusted_proxies = [\"10.0.0.0/8\"]\nlimits = { header_timeout_seconds = 5, max_request_bytes = 20971520 }")
-    .has("compression = { private = true, codings = [\"gzip\"], min_bytes = 1000, types = [\"text/html\", \"text/css\"] }")
+    .has("compression = { private = true, codings = [\"gzip\"], levels = { gzip = 6 }, min_bytes = 1000, types = [\"text/html\", \"text/css\"] }")
     .has("max_request_bytes = 9223372036854775807\npool = \"127-0-0-1-81\"\ncompression = false")
     .is_all();
   }

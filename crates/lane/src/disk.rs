@@ -7,8 +7,9 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use http::{HeaderMap, HeaderValue, Method, header};
+use limentin_config::Coding;
 use limentin_files::{Now, OpenFile, Page, send_first};
-use limentin_http::choose_coding;
+use limentin_http::{choose_coding, pack_all};
 use limentin_request::Piece;
 use limentin_workers::Buffer;
 use tokio::io::Interest;
@@ -21,7 +22,7 @@ use crate::ask::finish;
 use crate::facts::collect;
 use crate::io::Clock;
 use crate::rules::Visit;
-use crate::visit::{Done, Trip};
+use crate::visit::{Done, LONGEST_PACKED, Trip};
 use crate::way::Way;
 
 /// So much is read at once when it isn't in the memory of the system.
@@ -47,6 +48,25 @@ fn wishes(visit: &Visit<'_>) -> HeaderMap {
 }
 
 impl<'a> Trip<'a> {
+  /// The packed copy of a file, if it has to be packed.
+  async fn copy_of(
+    &self,
+    page: &Page,
+    packing: Option<(Coding, u8)>,
+  ) -> io::Result<Option<Arc<OpenFile>>> {
+    let (Some((coding, level)), Some(files)) =
+      (packing, self.route.and_then(|one| one.files.as_ref()))
+    else {
+      return Ok(None);
+    };
+    if let Some(copy) = page.made(coding, level) {
+      return Ok(Some(copy));
+    }
+    let folder = self.rooms.folder(&files.folder);
+    let folder = folder.ok_or(io::ErrorKind::NotFound)?;
+    folder.packed(page, coding, level, pack_all).await.map(Some)
+  }
+
   /// Answers with a file.
   pub async fn send_page<W: Way>(
     &self,
@@ -73,8 +93,24 @@ impl<'a> Trip<'a> {
       self.route.map_or(&[][..], |route| &route.rules),
     ];
     finish(self.rooms, visit, lists, "", None, &mut head);
+    let length = file.length();
+    // A longer one is here only if a rule has made a text of it, and then it stays as it is.
+    let packing = match length <= LONGEST_PACKED {
+      true => self.fit(visit, &mut head, Some(length)),
+      false => None,
+    };
+    let copy = match self.copy_of(page, packing).await {
+      Ok(copy) => copy,
+      Err(_) => return Done::Broken,
+    };
+    let (file, pieces) = match &copy {
+      Some(copy) => (copy, vec![Piece::Part(0..copy.length())]),
+      None => (file, pieces),
+    };
     let framing = if status == http::StatusCode::NOT_MODIFIED {
       Framing::Nothing
+    } else if let Some(copy) = &copy {
+      Framing::Length(usize::try_from(copy.length()).unwrap_or(usize::MAX))
     } else if head.has(&header::CONTENT_LENGTH) {
       Framing::Said
     } else {
