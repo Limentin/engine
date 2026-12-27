@@ -720,8 +720,37 @@ impl<'a> Import<'a> {
       }
       self.notes.done(one);
     }
-    let verify = get("ssl_verify_client").filter(|one| one.word(0) != "off");
-    let authorities = get("ssl_client_certificate").or(get("ssl_trusted_certificate"));
+    let verifies = servers.iter().filter_map(|scope| {
+      let verify = scope.last("ssl_verify_client")?;
+      (verify.word(0) != "off").then_some((*scope, verify))
+    });
+    // The strictest one counts for the whole address, so that nobody gets in who didn't before.
+    let strictness = |word: &str| {
+      ["optional_no_ca", "optional", "on"]
+        .iter()
+        .position(|one| *one == word)
+    };
+    let strictest = verifies
+      .clone()
+      .rev()
+      .max_by_key(|(_, one)| strictness(one.word(0)));
+    let authorities_of = |scope: &Scope<'a>| {
+      let own = scope.last("ssl_client_certificate");
+      own.or_else(|| scope.last("ssl_trusted_certificate"))
+    };
+    let verify = strictest.map(|(_, verify)| verify);
+    let authorities = strictest.and_then(|(scope, _)| authorities_of(scope));
+    for (scope, other) in verifies {
+      let theirs = authorities_of(scope).map(|one| one.word(0));
+      if theirs != authorities.map(|one| one.word(0)) {
+        self.notes.missing(
+          other,
+          "an address has one file with authorities, and another server there has a different one",
+        );
+      } else {
+        self.notes.done(other);
+      }
+    }
     if let (Some(verify), Some(authorities)) = (verify, authorities) {
       let file = self.conf_file(authorities.word(0));
       let mut client = vec![entry("authorities", file)];
@@ -959,5 +988,34 @@ mod tests {
     .has("compression = { private = true, codings = [\"gzip\"], levels = { gzip = 6 }, min_bytes = 1000, types = [\"text/html\", \"text/css\"] }")
     .has("max_request_bytes = 9223372036854775807\npool = \"127-0-0-1-81\"\ncompression = false")
     .is_all();
+  }
+
+  #[test]
+  fn the_strictest_server_says_who_needs_a_certificate() {
+    let server = |name: &str, verify: &str, file: &str| {
+      format!(
+        "server {{ listen 443 ssl; server_name {name}; ssl_certificate a.pem;
+           ssl_certificate_key a.key; ssl_client_certificate {file}; ssl_verify_client {verify};
+           root /srv; }}"
+      )
+    };
+    let two = |one: &str, other: &str, file: &str| {
+      let (one, other) = (
+        server("a.example", one, "ca.pem"),
+        server("b.example", other, file),
+      );
+      http(&format!("{one} {other}"))
+    };
+    for imported in [
+      two("optional", "on", "ca.pem"),
+      two("on", "optional_no_ca", "ca.pem"),
+    ] {
+      imported
+        .has_not("required = false")
+        .has_not("verify = false");
+    }
+    two("optional", "optional_no_ca", "ca.pem")
+      .has("tls = { certificates = [\"a\"], client_certificates = { authorities = \"/n/ca.pem\", required = false } }");
+    two("on", "on", "cb.pem").says("another server there has a different one");
   }
 }

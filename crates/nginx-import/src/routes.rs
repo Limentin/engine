@@ -8,7 +8,7 @@ use crate::out::{Entries, Section, Value, entry, table};
 use crate::pools::Talk;
 use crate::read::Directive;
 use crate::rewrite::{At, Phase};
-use crate::scope::{Scope, uses_brackets};
+use crate::scope::{Scope, uses_brackets, variables};
 
 /// A route before it is written, in the groups that several routes may share.
 #[derive(Default)]
@@ -212,12 +212,49 @@ impl<'a> Import<'a> {
       "auth_request_set" => false,
       name => name.starts_with("auth_") || name.starts_with("access_by_lua"),
     };
-    let mut all = scope
-      .chain
-      .iter()
-      .flat_map(|level| level.iter())
-      .filter(is_check);
-    all.find(|one| self.notes.is_missing(one))
+    let all = scope.chain.iter().flat_map(|level| level.iter());
+    let mut checks = all.clone().filter(is_check);
+    checks.find(|one| self.notes.is_missing(one)).or_else(|| {
+      let asking = all.filter(|one| one.name == "if" && one.inner().iter().any(refuses));
+      let asked = asking.flat_map(|one| one.texts().flat_map(variables));
+      self.lost_value(scope, asked.collect())
+    })
+  }
+
+  /// A line that gives one of these variables a value, if it isn't translated. A check that asks
+  /// about them would let everybody in.
+  fn lost_value(&self, scope: &Scope<'a>, mut names: Vec<String>) -> Option<&'a Directive> {
+    let mut at = 0;
+    while let Some(name) = names.get(at).cloned() {
+      at += 1;
+      let mut found = Vec::new();
+      for one in scope.chain.iter().flat_map(|level| level.iter()) {
+        let sets = |one: &&Directive| {
+          one.name == "set" && one.word(0).trim_start_matches('$') == name.as_str()
+        };
+        let inner = one.inner().iter().filter(|_| one.name == "if");
+        let Some(set) = std::iter::once(one).chain(inner).find(sets) else {
+          continue;
+        };
+        if let Some(lost) = [one, set]
+          .into_iter()
+          .find(|one| self.notes.is_missing(one))
+        {
+          return Some(lost);
+        }
+        found.extend(variables(set.word(1)));
+        found.extend(one.texts().filter(|_| one.name == "if").flat_map(variables));
+      }
+      if let Some(source) = self.sources.get(name.as_str()) {
+        let mut lines = source.block.inner().iter();
+        if let Some(lost) = lines.find(|line| self.notes.is_missing(line)) {
+          return Some(lost);
+        }
+      }
+      found.retain(|name| !names.contains(name));
+      names.extend(found);
+    }
+    None
   }
 
   /// What is written in an `if` besides `rewrite`, `return` and `set`.
@@ -657,7 +694,7 @@ pub fn without_slash(site: &Site) -> Option<Rule> {
 
 #[cfg(test)]
 mod tests {
-  use crate::testing::server;
+  use crate::testing::{http, server};
 
   const TO: &str = "proxy_set_header Host $host; proxy_pass http://127.0.0.1:81;";
 
@@ -756,5 +793,31 @@ mod tests {
     ))
     .has("rules = [{ headers = { set = { X-A = \"a\", X-B = \"b\" } } }]")
     .is_all();
+  }
+
+  #[test]
+  fn a_place_is_closed_when_a_value_that_its_check_needs_is_lost() {
+    let closed =
+      "answer = { status = 501, text = \"this part of nginx.conf is not translated\\n\" }";
+    let bad = "if ($http_user_agent ~ '(?<=x)y')";
+    for lost in [
+      format!("set $bad 0; {bad} {{ set $bad 1; }}"),
+      format!("set $a 0; {bad} {{ set $a 1; }} set $bad $a;"),
+      format!("set $a 0; {bad} {{ set $a 1; }} if ($a) {{ set $bad 1; }}"),
+    ] {
+      server(&format!(
+        "location /a {{ {lost} if ($bad) {{ return 403; }} {TO} }}"
+      ))
+      .has(&format!("rules = [{{ {closed} }}]"))
+      .says("Without this check, nobody gets in");
+    }
+    let map = |line: &str| {
+      http(&format!(
+        "map $http_user_agent $bad {{ default 0; {line} 1; }}
+         server {{ if ($bad) {{ return 403; }} location /a {{ {TO} }} }}"
+      ))
+    };
+    map("'~(?<=x)y'").has(&format!("rules = [{{ {closed} }}]"));
+    map("'~xy'").has_not("501").is_all();
   }
 }

@@ -105,7 +105,13 @@ impl<'a> Import<'a> {
           }
           self.notes.done(one);
         }
-        Err(why) => self.notes.missing(one, &why),
+        Err(why) => {
+          self.notes.missing(one, &why);
+          if name != "host" {
+            // NGINX overwrites what the client says there, and the server believes it.
+            all.rules.push(remove("headers", one.word(0)));
+          }
+        }
       }
     }
     if !says_host {
@@ -509,5 +515,18 @@ mod tests {
     .has("cookies = { path = \"/c/\", secure = true, same_site = \"Lax\" }")
     .has("answer_headers = { remove = [\"X-By\"] }")
     .is_all();
+  }
+
+  #[test]
+  fn what_the_gateway_would_have_said_is_never_left_to_the_client() {
+    server(
+      "location /a { proxy_set_header Host $host; proxy_set_header X-Verified $ssl_client_verify;
+         proxy_pass http://127.0.0.1:81; }
+       location /b { fastcgi_param SCRIPT_FILENAME /srv$fastcgi_script_name;
+         fastcgi_param HTTP_X_VERIFIED $ssl_client_verify; fastcgi_pass 127.0.0.1:9000; }",
+    )
+    .has("rules = [{ headers = { remove = [\"X-Verified\"] } }]")
+    .has("fastcgi = { folder = \"/srv\", params = { HTTP_X_VERIFIED = \"\" } }")
+    .says("there is no value for $ssl_client_verify");
   }
 }

@@ -422,7 +422,13 @@ impl<'a> Import<'a> {
                        the gateway in trusted_proxies, and what they say about it counts";
             self.notes.different(one, how);
           }
-          Err(why) => self.notes.missing(one, &why),
+          Err(why) => {
+            self.notes.missing(one, &why);
+            if name.starts_with("HTTP_") {
+              // Without it, the script would take what a client writes into this header.
+              params.push(entry(name, ""));
+            }
+          }
         },
       }
     }

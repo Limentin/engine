@@ -8,6 +8,8 @@ use crate::scope::{Meaning, Scope, is_true, variables};
 use crate::values::networks_of;
 use crate::words::{size, time};
 
+const NOT_KEPT: &str = "So nothing is kept here";
+
 impl<'a> Import<'a> {
   /// The rules between `rewrite` and the servers, in the order of NGINX.
   pub fn access(&mut self, scope: &Scope<'a>, ask: Option<Entries>) -> Vec<Rule> {
@@ -296,8 +298,10 @@ impl<'a> Import<'a> {
     } else if !statuses.is_empty() {
       caching.push(entry("statuses", table(statuses)));
     }
+    // Without all of its key or of its exceptions, it would show answers to the wrong clients.
+    let mut is_safe = true;
     if let Some(key) = get("_key") {
-      self.cache_key(key, scope, &mut caching);
+      is_safe &= self.cache_key(key, scope, &mut caching);
     }
     if let Some(ignored) = scope.last(&format!("{prefix}_ignore_headers")) {
       let has = |name: &str| ignored.texts().any(|word| word.eq_ignore_ascii_case(name));
@@ -336,11 +340,17 @@ impl<'a> Import<'a> {
             when = when.and(logic.not());
             self.notes.done(one);
           }
-          Err(why) => self.notes.missing(one, &why),
+          Err(why) => {
+            self.notes.missing(one, &format!("{why}. {NOT_KEPT}"));
+            is_safe = false;
+          }
         }
       }
     }
-    vec![Rule::new(when, vec![entry("cache", table(caching))])]
+    match is_safe {
+      true => vec![Rule::new(when, vec![entry("cache", table(caching))])],
+      false => Vec::new(),
+    }
   }
 
   /// Whether a text with variables is neither empty nor `0`.
@@ -350,7 +360,7 @@ impl<'a> Import<'a> {
       let one = match self.has_variable_values(&name, scope) {
         true => {
           let Meaning::Field(field) = self.meaning(&name, scope)? else {
-            continue;
+            return Err(format!("a condition can't ask about ${name} here"));
           };
           is_true(&field)
         }
@@ -361,7 +371,8 @@ impl<'a> Import<'a> {
     Ok(logic)
   }
 
-  fn cache_key(&mut self, one: &Directive, scope: &Scope<'a>, caching: &mut Entries) {
+  /// Whether the key is the same here.
+  fn cache_key(&mut self, one: &Directive, scope: &Scope<'a>, caching: &mut Entries) -> bool {
     let usual = [
       "scheme",
       "proxy_host",
@@ -382,7 +393,10 @@ impl<'a> Import<'a> {
     for name in &others {
       match self.meaning(name, scope) {
         Ok(meaning) => key.push(meaning.template()),
-        Err(why) => return self.notes.missing(one, &why),
+        Err(why) => {
+          self.notes.missing(one, &format!("{why}. {NOT_KEPT}"));
+          return false;
+        }
       }
     }
     if !has(&["request_uri", "args", "query_string"])
@@ -394,6 +408,7 @@ impl<'a> Import<'a> {
       caching.push(entry("key", key));
     }
     self.notes.done(one);
+    true
   }
 
   fn cache_of(&mut self, zone: &str, path: &Directive) -> String {
@@ -533,5 +548,20 @@ mod tests {
     )
     .has("cache = { in = \"a\", statuses = { 200-599 = 60 }, ignore_server = true }")
     .is_all();
+  }
+
+  #[test]
+  fn nothing_is_kept_when_its_key_or_an_exception_is_lost() {
+    for lost in [
+      "proxy_cache_key $host$uri$ssl_client_fingerprint;",
+      "proxy_no_cache $ssl_client_fingerprint;",
+      "proxy_cache_bypass $cookie_n$ssl_client_fingerprint;",
+    ] {
+      let imported = http(&format!(
+        "proxy_cache_path /var/cache/a keys_zone=a:10m;
+         server {{ location / {{ proxy_cache a; proxy_cache_valid 1m; {lost} {TO} }} }}"
+      ));
+      imported.has_not("cache = {").says("nothing is kept here");
+    }
   }
 }

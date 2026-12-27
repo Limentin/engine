@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::logic::{Logic, quote};
 use crate::read::Directive;
+use crate::words::plain_in_regex;
 
 /// One place, such as a location: the blocks around it from the outside to the inside, and what is
 /// known about variables there.
@@ -240,8 +241,23 @@ pub fn is_value(field: &str, value: &str) -> Logic {
       let version = if version == "1" { "1.0" } else { version };
       Logic::Test(format!("{field} == {}", quote(version)))
     }
+    // Right before the last quote, a `\\` would mean something else.
+    _ if value.ends_with('\\') => is_text(field, value, ""),
     _ => Logic::Test(format!("{field} == {}", quote(value))),
   }
+}
+
+/// The same for a `map`, which doesn't tell large letters from small ones.
+pub fn is_value_in_map(field: &str, value: &str) -> Logic {
+  match value.contains(|letter: char| letter.is_ascii_alphabetic()) {
+    true if field != "tls.version" => is_text(field, value, "(?i)"),
+    _ => is_value(field, value),
+  }
+}
+
+fn is_text(field: &str, value: &str, how: &str) -> Logic {
+  let pattern = format!("{how}^{}$", plain_in_regex(value));
+  Logic::Test(format!("{field} ~ {}", quote(&pattern)))
 }
 
 #[cfg(test)]

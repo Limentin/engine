@@ -6,7 +6,7 @@ use crate::import::{Cases, Import};
 use crate::logic::{Logic, quote};
 use crate::out::{Entries, Section, Value, entry, table};
 use crate::read::Directive;
-use crate::scope::{Meaning, Scope, is_value, variables};
+use crate::scope::{Meaning, Scope, is_value_in_map, variables};
 use crate::words::regex;
 
 /// Where a variable gets its value from.
@@ -235,7 +235,7 @@ impl<'a> Import<'a> {
     lines.sort_by_key(rank);
     for line in lines {
       let test = match &line.key {
-        Key::Text(text) => is_value(&field, text),
+        Key::Text(text) => is_value_in_map(&field, text),
         Key::Pattern(pattern) => Logic::Test(format!("{field} ~ {}", quote(pattern))),
         Key::Below(end) => Logic::Test(format!("{field} ends_with {}", quote(end))),
         Key::Networks(all) => Logic::one_of(&field, all),
@@ -494,7 +494,22 @@ mod tests {
          location /b { return 200 $deep; }
        }",
     )
-    .has("X-P = \"${scheme}\" } } },\n{ when = \"header.x-proto == 'https'\", headers = { set = { X-P = \"https\" } } },")
+    .has("X-P = \"${scheme}\" } } },\n{ when = \"header.x-proto ~ '(?i)^https$'\", headers = { set = { X-P = \"https\" } } },")
     .says("$deep looks up another variable of a map or a split");
+  }
+
+  #[test]
+  fn a_map_does_not_tell_large_letters_from_small_ones() {
+    http(
+      "map $http_x_key $to { default $http_a; Secret $http_b; 12 $http_c; }
+       server { location / { return 200 $to; } }",
+    )
+    .has("{ when = \"header.x-key ~ '(?i)^Secret$'\"");
+  }
+
+  #[test]
+  fn a_backslash_at_the_end_is_no_quote() {
+    http("server { location / { if ($http_x = 'a\\\\') { return 403; } return 200; } }")
+      .has(r#"when = "header.x ~ '^a\\\\$'""#);
   }
 }
