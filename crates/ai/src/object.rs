@@ -11,7 +11,7 @@ pub struct Object(Vec<(String, Box<RawValue>)>);
 impl Object {
   /// # Errors
   /// When it isn't an object, or has a name twice. Two readers could take different ones, and a
-  /// rule about one would say nothing about the other.
+  /// rule about one would say nothing about the other. Large letters make no other name of it.
   pub fn parse(bytes: &[u8]) -> Result<Self, String> {
     serde_json::from_slice(bytes).map_err(|error| format!("the body is no JSON object: {error}"))
   }
@@ -78,7 +78,7 @@ impl<'de> Deserialize<'de> for Object {
           if all.len() >= MOST {
             return Err(A::Error::custom("too many names"));
           }
-          if all.iter().any(|(known, _)| *known == name) {
+          if all.iter().any(|(known, _)| is_like(known, &name)) {
             return Err(A::Error::custom(format!("{name:?} is there twice")));
           }
           all.push((name, value));
@@ -91,6 +91,17 @@ impl<'de> Deserialize<'de> for Object {
 }
 
 const MOST: usize = 200;
+
+/// Whether some reader takes one name for the other. Those in Go don't tell large letters from
+/// small ones, and know that `ſ` is an old s.
+#[must_use]
+pub fn is_like(one: &str, other: &str) -> bool {
+  let fold = |text: &str| -> String {
+    let large = text.chars().flat_map(char::to_uppercase);
+    large.flat_map(char::to_lowercase).collect()
+  };
+  one == other || fold(one) == fold(other)
+}
 
 #[cfg(test)]
 mod tests {
@@ -119,6 +130,8 @@ mod tests {
     for bad in [
       r#"{"model":"a","model":"b"}"#,
       r#"{"model":"a","\u006dodel":"b"}"#,
+      // A server in Go would take the second one.
+      r#"{"model":"a","Model":"b"}"#,
       "[]",
       "{",
       "",

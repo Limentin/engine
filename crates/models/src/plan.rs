@@ -16,6 +16,8 @@ use crate::account::{Account, Report};
 
 /// Of an estimate, because pictures are long texts and few tokens.
 const MOST_EXPECTED: u64 = 100_000;
+/// Of a model. It gets into the logs, whatever a client writes there.
+const LONGEST_NAME: usize = 256;
 
 /// A request of a client.
 pub struct Asked<'a> {
@@ -132,6 +134,9 @@ impl Service {
     let name: String = object
       .get("model")
       .ok_or_else(|| bad("model is missing, or is no text"))?;
+    if name.len() > LONGEST_NAME {
+      return Err(bad("the name of the model is too long"));
+    }
     report.asked_for(&name);
     let model = self.find(&name, facts).ok_or_else(|| {
       let text = format!("there is no model {name:?} for you here");

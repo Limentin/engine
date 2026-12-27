@@ -6,7 +6,7 @@ use bytes::{Bytes, BytesMut};
 use serde_json::{Value, json};
 
 use crate::events::Events;
-use crate::object::Object;
+use crate::object::{Object, is_like};
 
 /// The numbers of the protocol for a request that nobody can answer like this.
 const HEADERS_DIFFER: i32 = -32020;
@@ -66,6 +66,19 @@ pub fn call_of(
 ) -> Result<Call, Refusal> {
   let bad = |message: &str| refuse(400, "", INVALID_REQUEST, message);
   let object = Object::parse(body).map_err(|why| bad(&why))?;
+  // Another reader could take `Method` for the method, and we would have seen none.
+  let is_odd = |object: &Object, known: &[&str]| {
+    let mut names = object.names();
+    names.any(|name| {
+      known
+        .iter()
+        .any(|known| name != *known && is_like(name, known))
+    })
+  };
+  let odd = "a name has large letters where it must not";
+  if is_odd(&object, &["jsonrpc", "id", "method", "params"]) {
+    return Err(bad(odd));
+  }
   let id = object.raw("id").unwrap_or("").to_owned();
   // Notifications have a method too. Without one, it is an answer to the server.
   let method = object.get::<String>("method");
@@ -79,6 +92,9 @@ pub fn call_of(
         Some(method) if method.starts_with("resources/") => "uri",
         _ => "name",
       };
+      if is_odd(&params, &[field]) {
+        return Err(bad(odd));
+      }
       params.get::<String>(field)
     }
     _ => None,
@@ -269,6 +285,22 @@ mod tests {
     ] {
       assert!(call_of(bad.as_bytes(), None, None).is_err(), "{bad}");
     }
+  }
+
+  #[test]
+  fn a_name_that_only_some_readers_know_is_refused() {
+    for odd in [
+      r#"{"id":1,"Method":"tools/call","params":{"name":"drop"}}"#,
+      r#"{"id":1,"method":"ping","METHOD":"tools/call","params":{"name":"drop"}}"#,
+      r#"{"id":1,"method":"tools/call","Params":{"name":"drop"}}"#,
+      r#"{"id":1,"method":"tools/call","paramſ":{"name":"drop"}}"#,
+      r#"{"id":1,"method":"tools/call","params":{"name":"get_x","Name":"drop"}}"#,
+    ] {
+      assert!(call_of(odd.as_bytes(), None, None).is_err(), "{odd}");
+    }
+    // What a tool gets is its own business.
+    let good = r#"{"id":1,"method":"tools/call","params":{"name":"a","arguments":{"Name":"b"}}}"#;
+    assert!(call_of(good.as_bytes(), None, None).is_ok());
   }
 
   #[test]
