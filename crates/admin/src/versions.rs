@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as Fast, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use http::Method;
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name, log};
 use limentin_config::Config;
 use limentin_proxy::{Before, Gateway, Status};
 use limentin_share::{
@@ -246,7 +246,7 @@ impl Admin {
     if let Some(file) = self.gateway.config().admin.change_log {
       let written = spawn_blocking(move || append(&file, &change)).await;
       if let Ok(Err(error)) = written {
-        log(&format!("a change is missing in the change log: {error}"));
+        Level::Error.log(&format!("a change is missing in the change log: {error}"));
       }
     }
   }
@@ -372,7 +372,7 @@ impl Admin {
       new.number, new.from
     ));
     for note in notes {
-      log(note);
+      Level::Warning.log(note);
     }
     lock(&self.now).clone_from(&new);
     lock(&self.trouble).clear();
@@ -494,7 +494,7 @@ impl Configs for Admin {
         let text = format!("config {number} of {from} can't be used here: {error}");
         let mut trouble = lock(&self.trouble);
         if *trouble != text {
-          log(&text);
+          Level::Error.log(&text);
           *trouble = text;
         }
       }

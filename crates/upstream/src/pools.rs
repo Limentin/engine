@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use limentin_base::{Name, Names, Place, log};
+use limentin_base::{Level, Name, Names, Place, log};
 use limentin_config::{self as config, Config, ServerName};
 use limentin_tls::Tls;
 use tokio::net::lookup_host;
@@ -140,7 +140,7 @@ async fn look_up(pool: &config::Pool, known: Found) -> Found {
             Ok(Err(error)) => error.to_string(),
             _ => "no answer in time".to_owned(),
           };
-          log(&format!(
+          Level::Error.log(&format!(
             "pool {}: could not look up {}: {reason}",
             pool.name, server.address
           ));

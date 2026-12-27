@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use http::HeaderValue;
 use limentin_acme::{Challenges, needs_renewal, obtain};
-use limentin_base::{Name, log};
+use limentin_base::{Level, Name, log};
 use limentin_calls::{Gate, Source};
 use limentin_config::{Condition, Config, Http3, Listener, UdpListener, WebRtc, is_behind};
 use limentin_quic::{Endpoint, Ports};
@@ -187,7 +187,7 @@ impl Gateway {
     match self.apply_to(&mut addresses, config).await {
       Ok(_) => log("changed files were read again"),
       // Often a file that somebody is still writing.
-      Err(error) => log(&format!("new files, but the old ones stay in use: {error}")),
+      Err(error) => Level::Error.log(&format!("new files, but the old ones stay in use: {error}")),
     }
   }
 
@@ -215,7 +215,7 @@ impl Gateway {
       notes.push("limits.threads counts from the next start on".to_owned());
     }
     if let Some(note) = left_out(&config) {
-      log(&note);
+      Level::Warning.log(&note);
       notes.push(note);
     }
     let limits = config.limits.clone();
@@ -293,7 +293,7 @@ impl Gateway {
         Err(error) if options.http3 == Http3::On => return Err(error),
         Err(error) => {
           let note = format!("{error}, so its clients get no HTTP/3");
-          log(&note);
+          Level::Warning.log(&note);
           notes.push(note);
         }
       }
@@ -335,6 +335,7 @@ impl Gateway {
       .snapshot
       .write()
       .unwrap_or_else(PoisonError::into_inner) = Arc::clone(&new);
+    new.observer.logs.listen();
     self.rooms.set(&new);
     old.make_way_for(&new);
     if let Some(metrics) = metrics {
@@ -601,12 +602,12 @@ impl Gateway {
     }
     let models = Arc::clone(&self.snapshot().models);
     if let Ok(Err(error)) = spawn_blocking(move || models.save()).await {
-      log(&format!("the usage of AI models was not saved: {error}"));
+      Level::Error.log(&format!("the usage of AI models was not saved: {error}"));
     }
     let access = Arc::clone(&self.snapshot().access);
     let wrong = spawn_blocking(move || access.save()).await;
     for error in wrong.unwrap_or_default() {
-      log(&format!("the usage of API keys was not saved: {error}"));
+      Level::Error.log(&format!("the usage of API keys was not saved: {error}"));
     }
   }
 
@@ -644,7 +645,7 @@ impl Gateway {
       }
     };
     if timeout(limit, all).await.is_err() {
-      log("some requests did not finish in time and were cut");
+      Level::Warning.log("some requests did not finish in time and were cut");
     }
     self.save_usage().await;
     let snapshot = self.snapshot();
@@ -705,7 +706,7 @@ async fn look_after_files(gateway: Weak<Gateway>) {
     if warned.is_none_or(|warned| warned.elapsed() > WARN_AGAIN) {
       for certificate in gateway.snapshot().tls.status() {
         if certificate.ends_soon {
-          log(&format!(
+          Level::Warning.log(&format!(
             "certificate {} ends in {} days",
             certificate.name, certificate.days_left
           ));
@@ -762,7 +763,7 @@ async fn renew_certificates(gateway: Weak<Gateway>) {
           let wait = FIRST_WAIT
             .saturating_mul(1 << failed.min(10))
             .min(LONGEST_WAIT);
-          log(&format!(
+          Level::Error.log(&format!(
             "certificate {name}: no new one, next try in {} minutes: {error}",
             wait.as_secs() / 60
           ));

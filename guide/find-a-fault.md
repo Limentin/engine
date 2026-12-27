@@ -8,7 +8,7 @@ Something doesn't work. The gateway knows a lot about why, and this is where it 
 | What would happen with this address? | `limentin explain <address>` |
 | What happened with a request? | The access log, with the reason in `why` |
 | What do requests look like right now? | `limentin capture` |
-| What does the gateway itself say? | `journalctl -u limentin` |
+| What does the gateway itself say? | `journalctl -u limentin`, or the file of [`[[error_logs]]`](logs.md#what-the-gateway-itself-says-and-errors) |
 | Who changed what? | `limentin changes`, `limentin history` |
 
 ## A server dies

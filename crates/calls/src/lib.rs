@@ -482,7 +482,7 @@ impl Entrance {
           let address = self.door.local;
           self
             .quiet
-            .log(&format!("{address} (WebRTC): could not read: {error}"));
+            .error(&format!("{address} (WebRTC): could not read: {error}"));
           sleep(PAUSE).await;
         }
         Vec::new()

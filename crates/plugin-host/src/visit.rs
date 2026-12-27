@@ -6,6 +6,7 @@ use std::time::Instant;
 use bytes::Bytes;
 use http::HeaderMap;
 use http_body_util::BodyExt;
+use limentin_base::Level;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 use tokio::time::timeout;
 
@@ -166,7 +167,7 @@ impl Plugin {
   fn failed(&self, why: String) -> Failed {
     let lasting = &self.shared.lasting;
     lasting.failures.fetch_add(1, Ordering::Relaxed);
-    self.shared.say(&format!("failed: {why}"));
+    self.shared.say(Level::Error, &format!("failed: {why}"));
     Failed(why)
   }
 }
@@ -354,7 +355,11 @@ impl Visit {
     match came {
       Came::Change(host::Change::Replace(bytes)) => Ok(Change::Replace(bytes)),
       Came::Change(host::Change::Stop(why)) => {
-        self.0.plugin.shared.say(&format!("stopped it: {why}"));
+        self
+          .0
+          .plugin
+          .shared
+          .say(Level::Error, &format!("stopped it: {why}"));
         Err(Failed(why))
       }
       _ => Ok(Change::Keep),

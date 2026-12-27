@@ -327,7 +327,7 @@ impl Talk {
             NoServer::Busy => "all servers are busy",
             NoServer::Failing => "too many of its connections fail",
           };
-          NOBODY.log(&format!("stream {}: {why}", self.stream));
+          NOBODY.error(&format!("stream {}: {why}", self.stream));
         }
         None
       }
@@ -337,7 +337,7 @@ impl Talk {
   pub fn server_failed(&mut self, taken: &Taken, status: StatusCode, why: &str) {
     taken.failed();
     self.status = status;
-    TROUBLE.log(&format!("{}: {why}", taken.label()));
+    TROUBLE.error(&format!("{}: {why}", taken.label()));
   }
 }
 

@@ -28,7 +28,7 @@ use std::time::Duration;
 use http::uri::{Authority, PathAndQuery};
 use http::{HeaderName, HeaderValue, StatusCode};
 use limentin_base::Name;
-pub use limentin_base::{Place, UnixSocket};
+pub use limentin_base::{Level, Place, UnixSocket};
 use limentin_config_rules::{access, cache, check_plugin, check_rule, files, filter, rule};
 
 use limentin_config_file::{
@@ -58,7 +58,7 @@ pub use limentin_expression::{
   Condition, Field, Moment, Network, RegularExpression, Template, is_public,
 };
 pub use mqtt::{BrokerLogin, Mqtt, MqttGroup, SameBrokerBy};
-pub use observe::{AccessLog, LogFormat, Sessions, Traces};
+pub use observe::{AccessLog, ErrorLog, LogFormat, REQUEST_ERROR, Sessions, Traces, Way, Writing};
 pub use route::Fits;
 pub use stream::{Datagrams, Protocol, StartTls, Stream, is_behind};
 pub use webrtc::{Relay, WebRtc};
@@ -103,6 +103,7 @@ pub struct Config {
   pub filters: Vec<Filter>,
   pub bots: Vec<Bots>,
   pub access_logs: Vec<AccessLog>,
+  pub error_logs: Vec<ErrorLog>,
   /// Where Prometheus finds the metrics.
   pub metrics: Option<SocketAddr>,
   pub traces: Option<Traces>,

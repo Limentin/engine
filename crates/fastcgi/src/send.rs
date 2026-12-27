@@ -441,7 +441,7 @@ impl Talk {
     let trouble = std::mem::take(&mut self.trouble);
     let text = String::from_utf8_lossy(trouble.trim_ascii());
     if !text.is_empty() {
-      TROUBLE.log(&format!("pool {}: a script says {text:?}", self.pool));
+      TROUBLE.error(&format!("pool {}: a script says {text:?}", self.pool));
     }
   }
 }

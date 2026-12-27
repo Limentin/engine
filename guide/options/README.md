@@ -42,6 +42,7 @@ What can stand in the config, one page for each setting.
 | [`bots`](bots.md) | Keeps out programs that nobody invited. The rule `bots` turns it on. |
 | [`plugin_signers`](plugin_signers.md) | Files with public keys. With them, every plugin needs a signature. |
 | [`access_logs`](access_logs.md) | Logs about requests, connections and calls. |
+| [`error_logs`](error_logs.md) | What the gateway says about its own work, and why requests failed. Without any, only the former goes to the error output. |
 | [`metrics`](metrics.md) | Numbers for Prometheus. |
 | [`traces`](traces.md) | Traces for OpenTelemetry. |
 | [A rule](rule.md) | Something that happens to a request, an answer or a connection. Without `when`, it always does. |

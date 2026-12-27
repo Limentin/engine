@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use http::{Request, Response};
-use limentin_base::log;
+use limentin_base::{Level, log};
 use limentin_tls::BackendTls;
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -308,7 +308,7 @@ impl Server {
       return;
     };
     if self.failures == 0 && tell {
-      log(&format!(
+      Level::Warning.log(&format!(
         "{host} ({address}): no HTTP/3, so requests go over TCP: {reason}"
       ));
     }

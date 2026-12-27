@@ -10,7 +10,7 @@ use http::Method;
 use limentin_access::{add_api_key, new_api_key, read_secret, sign_link};
 use limentin_admin::{Admin, call, in_words, open, open_after, show, usual_socket};
 use limentin_authority::{Kind, create, revoke, sign};
-use limentin_base::log;
+use limentin_base::{Level, log, log_at_once};
 use limentin_compare::compare;
 use limentin_config::Config;
 use limentin_nginx_import::translate;
@@ -186,7 +186,7 @@ fn main() -> ExitCode {
   match done {
     Ok(()) => ExitCode::SUCCESS,
     Err(message) => {
-      log(&message);
+      log_at_once(&message);
       ExitCode::FAILURE
     }
   }
@@ -332,7 +332,7 @@ fn notify(text: &str) {
   if let Some(place) = std::env::var_os("NOTIFY_SOCKET") {
     let told = UnixDatagram::unbound().and_then(|socket| socket.send_to(text.as_bytes(), place));
     if let Err(error) = told {
-      log(&format!("systemd was not told: {error}"));
+      Level::Warning.log(&format!("systemd was not told: {error}"));
     }
   }
 }
@@ -378,7 +378,7 @@ fn run(file: &Path, options: &[&str]) -> Result<(), String> {
           return Ok(());
         }
         _ = hang_up.recv() => if let Err(refused) = admin.reload().await {
-          log(&format!("the config stays as it is: {refused}"));
+          Level::Error.log(&format!("the config stays as it is: {refused}"));
         },
       }
     }

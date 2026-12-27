@@ -69,6 +69,7 @@
   - [bots](options/bots.md)
   - [plugin_signers](options/plugin_signers.md)
   - [access_logs](options/access_logs.md)
+  - [error_logs](options/error_logs.md)
   - [metrics](options/metrics.md)
   - [traces](options/traces.md)
   - [rule](options/rule.md)

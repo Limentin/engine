@@ -1,94 +1,122 @@
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::net::{SocketAddr, UdpSocket};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use limentin_base::{QuietLog, Utc, log};
-use limentin_config::LogTarget;
+use limentin_config::{LogTarget, Way, Writing};
 
-/// Lines that may wait. When the disk is slower than the requests, lines are lost, not requests.
-const WAITING: usize = 10_000;
-/// Lines are written together, at the latest after this time or when there are this many. Waking
-/// a thread for each one would cost more than everything else about it.
+use crate::output::{Line, Output};
+
+/// A thread that has lines collects more for so long, or until there are this many. Waking it for
+/// each one would cost more than everything else about it.
 const PAUSE: Duration = Duration::from_millis(200);
 const MANY: usize = 1000;
 
-/// Writes lines somewhere, on a thread of its own.
+/// Writes lines somewhere, on a thread of its own unless the config wants everybody to wait.
 pub struct Writer {
-  shared: Arc<Shared>,
-  thread: Mutex<Option<thread::JoinHandle<()>>>,
+  how: How,
+  lost: Arc<AtomicU64>,
+}
+
+enum How {
+  AtOnce(Mutex<Output>),
+  Thread {
+    shared: Arc<Shared>,
+    /// The most lines that wait.
+    queue: usize,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+  },
 }
 
 #[derive(Default)]
 struct Shared {
   waiting: Mutex<Waiting>,
   wake: Condvar,
-  lost: AtomicU64,
 }
 
 #[derive(Default)]
 struct Waiting {
-  lines: Vec<String>,
+  lines: Vec<Line>,
+  /// The thread has nothing to do until somebody wakes it.
+  is_asleep: bool,
   is_over: bool,
-}
-
-enum Target {
-  Console,
-  File(PathBuf, BufWriter<File>, (u64, u64)),
-  Syslog(UdpSocket, SocketAddr),
-  SyslogSocket(UnixDatagram, PathBuf),
 }
 
 impl Writer {
   /// # Errors
   /// When the file or the socket can't be opened.
-  pub fn open(to: &LogTarget) -> Result<Self, String> {
-    let mut target = Target::open(to)?;
-    let shared = Arc::<Shared>::default();
-    let theirs = Arc::clone(&shared);
-    let thread = thread::Builder::new()
-      .name("access-log".to_owned())
-      .spawn(move || write_all(&theirs, &mut target))
-      .map_err(|error| error.to_string())?;
-    Ok(Self {
-      shared,
-      thread: Mutex::new(Some(thread)),
-    })
+  pub fn open(to: &LogTarget, writing: &Writing) -> Result<Self, String> {
+    let lost = Arc::<AtomicU64>::default();
+    let output = Output::open(to, writing, Arc::clone(&lost))?;
+    let how = match writing.way {
+      Way::AtOnce => How::AtOnce(Mutex::new(output)),
+      Way::Thread { queue, flush, .. } => {
+        let shared = Arc::<Shared>::default();
+        let theirs = Arc::clone(&shared);
+        let many = MANY.min(queue.div_ceil(2));
+        let thread = thread::Builder::new()
+          .name("log".to_owned())
+          .spawn(move || write_all(&theirs, output, many, flush))
+          .map_err(|error| error.to_string())?;
+        How::Thread {
+          shared,
+          queue,
+          thread: Mutex::new(Some(thread)),
+        }
+      }
+    };
+    Ok(Self { how, lost })
   }
 
-  pub fn write(&self, line: String) {
-    let mut waiting = self.shared.lock();
-    if waiting.is_over || waiting.lines.len() >= WAITING {
-      self.shared.lost.fetch_add(1, Ordering::Relaxed);
-      return;
-    }
-    waiting.lines.push(line);
-    let is_many = waiting.lines.len() == MANY;
-    drop(waiting);
-    if is_many {
-      self.shared.wake.notify_one();
+  pub fn write(&self, line: Line) {
+    match &self.how {
+      How::AtOnce(output) => {
+        let mut output = output.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        output.add(&line, now);
+        output.flush(Duration::ZERO, now);
+      }
+      How::Thread { shared, queue, .. } => {
+        let mut waiting = shared.lock();
+        if waiting.is_over || waiting.lines.len() >= *queue {
+          drop(waiting);
+          self.lost.fetch_add(1, Ordering::Relaxed);
+          return;
+        }
+        waiting.lines.push(line);
+        let is_many = waiting.lines.len() == MANY.min(queue.div_ceil(2));
+        let was_asleep = std::mem::take(&mut waiting.is_asleep);
+        drop(waiting);
+        if is_many || was_asleep {
+          shared.wake.notify_one();
+        }
+      }
     }
   }
 
-  /// Lines that found no room.
+  /// Lines that found no room, or that could not be written.
   #[must_use]
   pub fn lost(&self) -> u64 {
-    self.shared.lost.load(Ordering::Relaxed)
+    self.lost.load(Ordering::Relaxed)
   }
 
   /// Writes what is still waiting.
   pub fn finish(&self) {
-    self.shared.lock().is_over = true;
-    self.shared.wake.notify_one();
-    let mut thread = self.thread.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(thread) = thread.take() {
-      let _ = thread.join();
+    if let How::Thread { shared, thread, .. } = &self.how {
+      shared.end();
+      let mut thread = thread.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(thread) = thread.take() {
+        let _ = thread.join();
+      }
+    }
+  }
+}
+
+/// A config without this log is in use now. The thread writes what it has and ends.
+impl Drop for Writer {
+  fn drop(&mut self) {
+    if let How::Thread { shared, .. } = &self.how {
+      shared.end();
     }
   }
 }
@@ -98,145 +126,202 @@ impl Shared {
     self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
+  fn end(&self) {
+    self.lock().is_over = true;
+    self.wake.notify_one();
+  }
+
   /// Fills `lines`, which has to be empty. Returns whether these are the last ones.
-  fn take(&self, lines: &mut Vec<String>) -> bool {
-    let is_quiet = |waiting: &mut Waiting| !waiting.is_over && waiting.lines.len() < MANY;
-    let waited = self
-      .wake
-      .wait_timeout_while(self.lock(), PAUSE, is_quiet)
-      .unwrap_or_else(PoisonError::into_inner);
-    let mut waiting = waited.0;
+  fn take(&self, lines: &mut Vec<Line>, many: usize, pause: Duration, may_sleep: bool) -> bool {
+    let mut waiting = self.lock();
+    if may_sleep && waiting.lines.is_empty() && !waiting.is_over {
+      waiting.is_asleep = true;
+      let is_asleep = |waiting: &mut Waiting| waiting.is_asleep && !waiting.is_over;
+      let woken = self.wake.wait_while(waiting, is_asleep);
+      waiting = woken.unwrap_or_else(PoisonError::into_inner);
+    }
+    let is_quiet = |waiting: &mut Waiting| !waiting.is_over && waiting.lines.len() < many;
+    let waited = self.wake.wait_timeout_while(waiting, pause, is_quiet);
+    let mut waiting = waited.unwrap_or_else(PoisonError::into_inner).0;
     std::mem::swap(&mut waiting.lines, lines);
     waiting.is_over
   }
 }
 
-fn write_all(shared: &Shared, target: &mut Target) {
-  let quiet = QuietLog::default();
+fn write_all(shared: &Shared, mut output: Output, many: usize, flush: Duration) {
   let mut lines = Vec::new();
+  // Collecting them has already taken this much of their time.
+  let pause = PAUSE.min(flush);
+  let longest = flush.saturating_sub(pause);
   loop {
-    let is_over = shared.take(&mut lines);
-    let mut result = target.follow();
+    let is_over = shared.take(&mut lines, many, pause, !output.has_waiting());
+    let now = Instant::now();
     for line in lines.drain(..) {
-      result = result.and(target.write(&line));
+      output.add(&line, now);
     }
-    if let Err(error) = result.and_then(|()| target.flush()) {
-      quiet.log(&format!("access log: {error}"));
-    }
+    output.flush(if is_over { Duration::ZERO } else { longest }, now);
     if is_over {
       return;
     }
   }
 }
 
-fn open(path: &Path) -> Result<(BufWriter<File>, (u64, u64)), String> {
-  let wrong = |error: std::io::Error| format!("{}: {error}", path.display());
-  let mut options = OpenOptions::new();
-  options.append(true).create(true).mode(0o640);
-  let file = options.open(path).map_err(wrong)?;
-  let about = file.metadata().map_err(wrong)?;
-  Ok((
-    BufWriter::with_capacity(64 * 1024, file),
-    (about.dev(), about.ino()),
-  ))
-}
-
-impl Target {
-  fn open(to: &LogTarget) -> Result<Self, String> {
-    Ok(match to {
-      LogTarget::Console => Self::Console,
-      LogTarget::File(path) => {
-        let (file, id) = open(path)?;
-        Self::File(path.clone(), file, id)
-      }
-      LogTarget::Syslog(address) => {
-        let any = if address.is_ipv4() {
-          "0.0.0.0:0"
-        } else {
-          "[::]:0"
-        };
-        let socket = UdpSocket::bind(any).map_err(|error| error.to_string())?;
-        Self::Syslog(socket, *address)
-      }
-      LogTarget::SyslogSocket(path) => {
-        let socket = UnixDatagram::unbound().map_err(|error| error.to_string())?;
-        Self::SyslogSocket(socket, path.clone())
-      }
-    })
-  }
-
-  fn write(&mut self, line: &str) -> Result<(), String> {
-    let result = match self {
-      Self::Console => {
-        log(line);
-        Ok(())
-      }
-      Self::File(_, file, _) => writeln!(file, "{line}"),
-      Self::Syslog(socket, address) => {
-        // RFC 5424. 134 is "local0" with "informational".
-        let time = Utc::now().stamp();
-        let id = std::process::id();
-        let message = format!("<134>1 {time} - limentin {id} access - {line}");
-        socket.send_to(message.as_bytes(), *address).map(|_| ())
-      }
-      Self::SyslogSocket(socket, path) => {
-        let message = format!("<134>limentin[{}]: {line}", std::process::id());
-        socket.send_to(message.as_bytes(), path).map(|_| ())
-      }
-    };
-    result.map_err(|error| error.to_string())
-  }
-
-  /// Starts a new file when the old one was moved away, as `logrotate` does.
-  fn follow(&mut self) -> Result<(), String> {
-    if let Self::File(path, file, id) = self {
-      let now = std::fs::metadata(&*path).ok();
-      if now.map(|about| (about.dev(), about.ino())) != Some(*id) {
-        (*file, *id) = open(path)?;
-      }
-    }
-    Ok(())
-  }
-
-  fn flush(&mut self) -> Result<(), String> {
-    match self {
-      Self::File(_, file, _) => file.flush().map_err(|error| error.to_string()),
-      _ => Ok(()),
-    }
-  }
-}
-
 #[cfg(test)]
 mod tests {
+  use std::io::Read;
+  use std::net::UdpSocket;
+  use std::path::PathBuf;
+
+  use flate2::read::MultiGzDecoder;
+  use limentin_base::Level;
+
   use super::*;
+
+  const THREAD: Way = Way::Thread {
+    queue: 100,
+    flush: PAUSE,
+    gzip: None,
+  };
+
+  fn writing(way: Way) -> Writing {
+    Writing {
+      way,
+      facility: 16,
+      tag: "limentin".to_owned(),
+    }
+  }
+
+  fn line(text: &str) -> Line {
+    Line {
+      text: text.to_owned(),
+      level: Level::Info,
+      file: None,
+    }
+  }
+
+  fn place(test: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("limentin-log-{}-{test}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+  }
 
   #[test]
   fn starts_a_new_file_when_the_old_one_is_moved() {
-    let path = std::env::temp_dir().join(format!("limentin-log-{}", std::process::id()));
-    let old = path.with_extension("old");
-    let writer = Writer::open(&LogTarget::File(path.clone())).expect("a file");
-    writer.write("one".to_owned());
-    thread::sleep(PAUSE * 2);
-    std::fs::rename(&path, &old).expect("a move");
-    writer.write("two".to_owned());
-    writer.finish();
-    writer.write("three".to_owned());
-    assert_eq!(writer.lost(), 1);
-    for (path, text) in [(&old, "one\n"), (&path, "two\n")] {
-      assert_eq!(std::fs::read_to_string(path).expect("a file"), text);
-      let _ = std::fs::remove_file(path);
+    for (test, way) in [("thread", THREAD), ("at-once", Way::AtOnce)] {
+      let path = place(test);
+      let old = path.with_extension("old");
+      let writer = Writer::open(&LogTarget::File(path.clone()), &writing(way)).expect("a file");
+      writer.write(line("one"));
+      thread::sleep(PAUSE * 2);
+      std::fs::rename(&path, &old).expect("a move");
+      writer.write(line("two"));
+      writer.finish();
+      for (path, text) in [(&old, "one\n"), (&path, "two\n")] {
+        assert_eq!(std::fs::read_to_string(path).expect("a file"), text);
+        let _ = std::fs::remove_file(path);
+      }
     }
+  }
+
+  #[test]
+  fn at_once_means_that_the_line_is_there_when_write_returns() {
+    let path = place("now");
+    let writer = Writer::open(&LogTarget::File(path.clone()), &writing(Way::AtOnce));
+    let writer = writer.expect("a file");
+    for number in 1..=3 {
+      writer.write(line("x"));
+      let text = std::fs::read_to_string(&path).expect("a file");
+      assert_eq!(text.lines().count(), number);
+    }
+    let _ = std::fs::remove_file(path);
+  }
+
+  #[test]
+  fn a_full_queue_loses_lines_and_counts_them() {
+    let path = place("full");
+    let way = Way::Thread {
+      queue: 2,
+      flush: Duration::from_secs(60),
+      gzip: None,
+    };
+    let writer = Writer::open(&LogTarget::File(path.clone()), &writing(way)).expect("a file");
+    if let How::Thread { shared, .. } = &writer.how {
+      // The thread can't take any while somebody else has them.
+      let mut waiting = shared.lock();
+      waiting.lines.extend([line("a"), line("b")]);
+      waiting.is_over = true;
+    }
+    writer.write(line("c"));
+    assert_eq!(writer.lost(), 1);
+    writer.finish();
+    assert_eq!(std::fs::read_to_string(&path).expect("a file"), "a\nb\n");
+    let _ = std::fs::remove_file(path);
+  }
+
+  #[test]
+  fn a_log_that_is_gone_from_the_config_still_gets_its_last_lines() {
+    let path = place("gone");
+    let writer = Writer::open(&LogTarget::File(path.clone()), &writing(THREAD)).expect("a file");
+    writer.write(line("last"));
+    drop(writer);
+    let start = Instant::now();
+    while std::fs::read_to_string(&path).expect("a file") != "last\n" {
+      assert!(start.elapsed() < Duration::from_secs(5));
+      thread::sleep(Duration::from_millis(5));
+    }
+    let _ = std::fs::remove_file(path);
+  }
+
+  #[test]
+  fn a_packed_file_can_be_read_while_it_grows() {
+    let path = place("packed");
+    let way = Way::Thread {
+      queue: 100_000,
+      flush: PAUSE,
+      gzip: Some(1),
+    };
+    let writer = Writer::open(&LogTarget::File(path.clone()), &writing(way)).expect("a file");
+    let read = || {
+      let file = std::fs::File::open(&path).expect("a file");
+      let mut text = String::new();
+      let read = MultiGzDecoder::new(file).read_to_string(&mut text);
+      read.expect("whole pieces");
+      text.lines().count()
+    };
+    writer.write(line("first"));
+    thread::sleep(PAUSE * 3);
+    assert_eq!(read(), 1);
+    let long = "a line like many others ".repeat(10);
+    for _ in 0..5000 {
+      writer.write(line(&long));
+    }
+    writer.finish();
+    assert_eq!((read(), writer.lost()), (5001, 0));
+    let size = std::fs::metadata(&path).expect("a file").len();
+    assert!(size < 100_000, "{size}");
+    let _ = std::fs::remove_file(path);
   }
 
   #[test]
   fn speaks_syslog() {
     let server = UdpSocket::bind("127.0.0.1:0").expect("a port");
     let address = server.local_addr().expect("an address");
-    let writer = Writer::open(&LogTarget::Syslog(address)).expect("a socket");
-    writer.write("hello".to_owned());
+    let how = Writing {
+      way: THREAD,
+      facility: 23,
+      tag: "edge".to_owned(),
+    };
+    let writer = Writer::open(&LogTarget::Syslog(address), &how).expect("a socket");
+    let level = Level::Error;
+    writer.write(Line {
+      level,
+      ..line("hello")
+    });
     let mut buffer = [0; 200];
     let (length, _) = server.recv_from(&mut buffer).expect("a message");
     let message = String::from_utf8_lossy(&buffer[..length]);
-    assert!(message.starts_with("<134>1 20") && message.ends_with(" access - hello"));
+    // 23 * 8 + 3.
+    let is_right = message.starts_with("<187>1 20") && message.ends_with(" - - hello");
+    assert!(is_right && message.contains(" edge "), "{message}");
   }
 }

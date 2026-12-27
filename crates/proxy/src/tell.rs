@@ -29,7 +29,7 @@ pub async fn tell_again_and_again(gateway: Weak<Gateway>) {
     };
     snapshot.observer.logs.look_after();
     if let Err(error) = send_spans(&snapshot).await {
-      quiet.log(&format!("traces: {error}"));
+      quiet.error(&format!("traces: {error}"));
     }
   }
 }
