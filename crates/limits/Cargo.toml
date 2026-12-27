@@ -11,6 +11,7 @@ limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-expression.workspace = true
 limentin-workers.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 
 [lints]
