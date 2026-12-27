@@ -5,6 +5,7 @@ use limentin_expression::{Moment, Template};
 
 use crate::check::{Result, wrong};
 use crate::check_rule::Names;
+use crate::check_stream::uses;
 use crate::{Check, Pool, PoolHttp3, Protocol, ServerName, Source, Stream, VirtualServer, file};
 
 /// More is a mistake.
@@ -162,10 +163,11 @@ pub fn check_uses(pools: &[Pool], servers: &[VirtualServer], streams: &[Stream])
       }
     }
   }
-  for (stream, pool) in streams
-    .iter()
-    .filter_map(|stream| Some((stream, find(&stream.pool)?)))
-  {
+  for (stream, pool) in streams.iter().flat_map(|stream| {
+    // Rules can choose others.
+    let mine = pools.iter().filter(move |pool| uses(stream, &pool.name));
+    mine.map(move |pool| (stream, pool))
+  }) {
     if stream.protocol == Protocol::Udp && has_socket(pool) {
       return wrong(format!(
         "stream {}: a Unix socket takes no datagrams",
@@ -265,5 +267,22 @@ mod tests {
     assert!(check(socket, "udp").contains("no datagrams"));
     let scripts = "servers = [\"a:9000\"]\nfastcgi = { folder = \"/a\" }";
     assert!(check(scripts, "tcp").contains("for virtual servers"));
+  }
+
+  #[test]
+  fn a_rule_of_a_stream_cant_choose_a_server_of_scripts_either() {
+    let config = |server: &str, more: &str, protocol: &str| {
+      Config::parse(&format!(
+        "[[pools]]\nname = \"a\"\nservers = [\"{server}\"]\n{more}\n[[streams]]\nname = \"s\"\n\
+         listen = \"127.0.0.1:81\"\nprotocol = \"{protocol}\"\nrules = [{{ pool = \"a\" }}]\n"
+      ))
+    };
+    let scripts = "fastcgi = { folder = \"/srv\" }";
+    let wrong = config("127.0.0.1:9000", scripts, "tcp").expect_err("scripts");
+    assert!(wrong.to_string().contains("has fastcgi"), "{wrong}");
+    let wrong = config("unix:/run/a.sock", "", "udp").expect_err("a socket");
+    assert!(wrong.to_string().contains("no datagrams"), "{wrong}");
+    config("127.0.0.1:9000", "", "tcp").expect("a good stream");
+    config("unix:/run/a.sock", "", "tcp").expect("a good stream");
   }
 }

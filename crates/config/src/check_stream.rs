@@ -254,7 +254,8 @@ pub fn check_hash_texts(pools: &[Pool], streams: &[Stream], known: &Names) -> Re
   Ok(())
 }
 
-fn uses(stream: &Stream, pool: &Name) -> bool {
+/// Whether the stream sends connections there, always or by a rule.
+pub fn uses(stream: &Stream, pool: &Name) -> bool {
   let mut chosen = stream.rules.iter().flat_map(|rule| &rule.actions);
   stream.pool.as_ref() == Some(pool)
     || chosen.any(|action| matches!(action, Action::Pool(name) if name == pool))

@@ -337,6 +337,11 @@ fn check_brokers(what: &str, pool: &Pool) -> Result<()> {
       "{what}: pool {name} looks at requests, and same_broker_by already says who goes where"
     ));
   }
+  if pool.fastcgi.is_some() {
+    return wrong(format!(
+      "{what}: pool {name} has fastcgi, which is for virtual servers"
+    ));
+  }
   if pool.source == Source::Client {
     return wrong(format!(
       "{what}: pool {name} has source = \"client\", which is only for streams"
@@ -395,6 +400,14 @@ mod tests {
     );
     let mut addresses = config.listeners.iter().map(|one| one.address.port());
     assert!(addresses.any(|port| port == 18473));
+  }
+
+  #[test]
+  fn a_server_of_scripts_is_no_broker() {
+    let scripts = "servers = [\"127.0.0.1:1883\"]\n    fastcgi = { folder = \"/srv\" }";
+    let wrong =
+      check(&GOOD.replace("servers = [\"127.0.0.1:1883\"]", scripts)).expect_err("scripts");
+    assert!(wrong.contains("has fastcgi"), "{wrong}");
   }
 
   #[test]
