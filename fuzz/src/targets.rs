@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -13,7 +14,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri, V
 use http_body_util::{BodyExt, Full};
 use limentin_config::{Config, FilterMode};
 use limentin_dns::{Asked, Finish};
-use limentin_expression::{Condition, Template};
+use limentin_expression::{Condition, Facts, Field, Found, Template};
 use limentin_forward::Capsules;
 use limentin_message::ToClient;
 use limentin_mqtt::{Between, Broker, Limits, Rights};
@@ -48,6 +49,7 @@ pub const ALL: &[(&str, Target)] = &[
   ("names", names),
   ("picker", picker),
   ("requests", requests),
+  ("rewrites", rewrites),
   ("socks", socks),
   ("turn", turn),
 ];
@@ -206,6 +208,51 @@ fn conditions(bytes: &[u8]) {
   }
   if let Ok(template) = Template::parse(text) {
     let _ = (template.moment(), template.as_fixed(), template.has_query());
+  }
+}
+
+/// The same value wherever a rule asks for one.
+struct Always<'a>(&'a str);
+
+impl Facts for Always<'_> {
+  fn get(&self, _: &Field) -> Option<Cow<'_, str>> {
+    Some(Cow::Borrowed(self.0))
+  }
+}
+
+/// Rules that write a new address with something of the client in it, and how many `&` are theirs.
+static REWRITES: LazyLock<Vec<(Template, Option<usize>)>> = LazyLock::new(|| {
+  let texts = [
+    ("/a/${query.a}/b", Some(0)),
+    ("/a?b=${query.a}&c=1", Some(1)),
+    ("/${header.a}?b=${cookie.a}&${user}&c=1", Some(2)),
+    ("/a${path}", None),
+    ("${path}${with_query}", None),
+    ("/a?b=1${and_query}", None),
+    ("${sent_target}", None),
+  ];
+  let parse = |(text, count)| Some((Template::parse(text).ok()?, count));
+  texts.into_iter().filter_map(parse).collect()
+});
+
+/// Whatever a client says, the address stays one word, and what the config wrote keeps its meaning.
+fn rewrites(bytes: &[u8]) {
+  let Ok(text) = from_utf8(bytes) else { return };
+  assert_eq!(REWRITES.len(), 7, "the templates are right");
+  for (template, count) in &*REWRITES {
+    let Some((path, query)) = template.fill_target(&Always(text), &Found::default()) else {
+      continue;
+    };
+    let query = query.unwrap_or_default();
+    let is_plain = |byte: u8| byte > b' ' && byte != 0x7f && byte != b'#';
+    assert!(
+      path.bytes().chain(query.bytes()).all(is_plain),
+      "{path:?} {query:?}"
+    );
+    assert!(!path.contains('?'), "{path:?}");
+    if let Some(count) = count {
+      assert_eq!(query.matches('&').count(), *count, "{query:?}");
+    }
   }
 }
 

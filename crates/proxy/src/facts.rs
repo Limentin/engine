@@ -197,7 +197,7 @@ impl Known {
       .headers
       .get_all(header::COOKIE)
       .iter()
-      .filter_map(|value| value.to_str().ok())
+      .filter_map(|value| std::str::from_utf8(value.as_bytes()).ok())
       .flat_map(|value| value.split(';'))
       .filter_map(|pair| pair.trim().split_once('='))
       .find(|(name, _)| *name == wanted)

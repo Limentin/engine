@@ -182,7 +182,7 @@ mod tests {
     .await;
     for (path, wanted) in [
       ("/old/a%20b?c=d", "GET /a%20b?c=d HTTP/1.1"),
-      ("/tidy?a=1&b=2%26", "GET /x?only=2& HTTP/1.1"),
+      ("/tidy?a=1&b=2%26", "GET /x?only=2%26 HTTP/1.1"),
       ("/last", "GET /word HTTP/1.1"),
       ("//as//it/%69s", "GET //as//it/is HTTP/1.1"),
       ("/app//x", "GET /x HTTP/1.1"),
