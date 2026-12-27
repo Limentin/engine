@@ -476,6 +476,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -729,6 +738,7 @@ version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
+ "crc32fast",
  "zlib-rs",
 ]
 
@@ -1523,6 +1533,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "limentin-config",
+ "limentin-message",
  "tempfile",
  "tokio",
  "zstd",
@@ -1576,6 +1587,7 @@ dependencies = [
  "limentin-config",
  "limentin-expression",
  "limentin-workers",
+ "sha2 0.11.3",
  "tokio",
 ]
 
@@ -1610,6 +1622,7 @@ name = "limentin-observe"
 version = "0.1.0"
 dependencies = [
  "fastrand",
+ "flate2",
  "http",
  "limentin-base",
  "limentin-config",
@@ -1690,6 +1703,7 @@ dependencies = [
  "hyper-util",
  "limentin-base",
  "limentin-config",
+ "limentin-expression",
  "limentin-tls",
  "limentin-workers",
  "nix",
@@ -1728,6 +1742,7 @@ dependencies = [
  "aws-lc-rs",
  "base64",
  "bytes",
+ "limentin-base",
  "md-5 0.11.0",
  "serde",
  "serde_json",
