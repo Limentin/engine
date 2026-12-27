@@ -109,7 +109,7 @@ pub fn read_request<'h, 'b>(
 /// The same for a head of HTTP/2 or HTTP/3, which was taken apart before.
 pub fn take_apart<'h, 'b>(
   head: &'b limentin_message::Head,
-  headers: &'h mut [Header<'b>; MOST_HEADERS],
+  headers: &'h mut [Header<'b>],
 ) -> Option<Request<'h, 'b>> {
   let count = 1 + head.fields.len();
   let used = headers.get_mut(..count)?;

@@ -336,6 +336,178 @@ mod tests {
     assert!(long.contains("x-kind: usual"), "{long}");
   }
 
+  /// A folder with files of every kind, and routes for it.
+  async fn with_files(name: &str, more: &str) -> (Arc<Gateway>, SocketAddr, PathBuf) {
+    let folder = std::env::temp_dir().join(format!("limentin-lane-{name}-{}", std::process::id()));
+    for inner in ["docs", "empty"] {
+      std::fs::create_dir_all(folder.join(inner)).expect("a folder");
+    }
+    let large = "0123456789".repeat(300_000);
+    for (file, content) in [
+      ("index.html", "home"),
+      ("docs/index.html", "docs"),
+      ("nothing.txt", ""),
+      ("app.js", "plain"),
+      ("app.js.gz", "packed"),
+      ("run.php", "secret"),
+      (".env", "secret"),
+      ("large.txt", &large),
+    ] {
+      std::fs::write(folder.join(file), content).expect("a file");
+    }
+    let text = format!(
+      r#"
+      [[virtual_servers]]
+      name = "web"
+      listen = "127.0.0.1:0"
+      {more}
+      rules = [{{ when = "header.x-pool != ''", pool = "dead" }}]
+      routes = [
+        {{ path = "/", files = {{ folder = {folder:?}, packed = ["gzip"] }}, rules = [
+          {{ security_headers = {{}} }},
+          {{ when = "header.x-part != ''", headers = {{ set = {{ Range = "bytes=0-1" }} }} }},
+          {{ when = "status == 200", answer_headers = {{ set = {{ X-Length = "${{answer.content-length}}" }} }} }},
+        ] }},
+        {{ path = "/site", strip_prefix = true, files = {{ folder = {folder:?}, fallback = "/index.html" }} }},
+        {{ path = "/else", strip_prefix = true, files = {{ folder = {folder:?}, otherwise = "/app.js" }} }},
+        {{ path = "/both", strip_prefix = true, files = {folder:?}, pool = "dead" }},
+      ]
+      [[pools]]
+      name = "dead"
+      servers = ["127.0.0.1:1"]
+      "#
+    );
+    let gateway = Gateway::start(Config::parse(&text).expect("a config"));
+    let gateway = gateway.await.expect("a gateway");
+    let address = gateway.addresses().await[0];
+    (gateway, address, folder)
+  }
+
+  #[tokio::test]
+  async fn files_are_the_same_in_the_lane_and_outside() {
+    assert_eq!(compare_files("files", "").await, 7);
+  }
+
+  #[tokio::test]
+  async fn files_are_the_same_with_compression() {
+    let compression = "compression = { types = [\"text/plain\"], min_bytes = 300 }";
+    // One client wants it packed.
+    assert_eq!(compare_files("packed", compression).await, 4);
+  }
+
+  /// How often the large file came as a whole.
+  async fn compare_files(name: &str, more: &str) -> usize {
+    let (gateway, address, folder) = with_files(name, more).await;
+    let tag = "GET /large.txt HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+    let (_, headers, _) = read(&send(address, tag).await);
+    let tag = &headers["etag"][0];
+    let (same, part_of_same) = (
+      format!("If-None-Match: {tag}\r\n"),
+      format!("If-Range: {tag}\r\nRange: bytes=1048570-1048590\r\n"),
+    );
+    let mut large = 0;
+    for path in [
+      "/",
+      "/index.html",
+      "/docs",
+      "/docs/",
+      "/docs/?a=b",
+      "/empty/",
+      "/nothing.txt",
+      "/app.js",
+      "/run.php",
+      "/.env",
+      "/no",
+      "/large.txt",
+      "/large.txt/",
+      "/%6carge.txt",
+      "/docs//../large.txt",
+      "/site",
+      "/site/",
+      "/site/no/where",
+      "/site/large.txt",
+      "/else/app.js",
+      "/else/no",
+      "/both/app.js",
+      "/both/no",
+    ] {
+      for (method, more) in [
+        ("GET", ""),
+        ("HEAD", ""),
+        ("POST", ""),
+        ("GET", "Accept-Encoding: gzip, br\r\n"),
+        ("GET", "Range: bytes=1-3\r\n"),
+        ("GET", "Range: bytes=-3\r\n"),
+        ("GET", "Range: bytes=9999999-\r\n"),
+        (
+          "GET",
+          "If-Modified-Since: Sun, 01 Jan 2040 00:00:00 GMT\r\n",
+        ),
+        ("GET", "If-Match: \"x\"\r\n"),
+        ("GET", "X-Part: 1\r\n"),
+        ("GET", "X-Pool: 1\r\n"),
+        ("GET", &same),
+        ("GET", &part_of_same),
+      ] {
+        let request = |way| format!("{method} {path} HTTP/1.1\r\nHost: a\r\n{more}{way}\r\n");
+        let long = read(&send(address, &request(LONG_WAY)).await);
+        let lane = read(&send(address, &request(LANE)).await);
+        assert!(
+          long == lane,
+          "{method} {path} {more}: {:?} {:?}",
+          long.1,
+          lane.1
+        );
+        large += usize::from(lane.2.len() == 3_000_000);
+      }
+    }
+    gateway.stop().await;
+    let _ = std::fs::remove_dir_all(folder);
+    large
+  }
+
+  #[tokio::test]
+  async fn several_parts_of_a_file_are_all_there() {
+    let (_gateway, address, folder) = with_files("parts", "").await;
+    let request = format!(
+      "GET /large.txt HTTP/1.1\r\nHost: a\r\nRange: bytes=0-2,1000000-1300000\r\n{LANE}\r\n"
+    );
+    let (first, headers, body) = read(&send(address, &request).await);
+    assert_eq!(first, "HTTP/1.1 206 Partial Content");
+    assert_eq!(headers["content-length"][0], body.len().to_string());
+    assert!(body.contains("\r\n\r\n012\r\n--"));
+    assert!(body.contains(&"0123456789".repeat(30_000)));
+    let _ = std::fs::remove_dir_all(folder);
+  }
+
+  #[tokio::test]
+  async fn many_files_on_one_connection_and_a_new_version_after_a_second() {
+    let (_gateway, address, folder) = with_files("new", "").await;
+    let mut stream = TcpStream::connect(address).await.expect("connected");
+    let mut ask = async |path: &str| {
+      let request = format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n");
+      stream.write_all(request.as_bytes()).await.expect("sent");
+      let (mut all, mut buffer) = (String::new(), vec![0; 100_000]);
+      while !is_whole(&all) {
+        let count = stream.read(&mut buffer).await.expect("an answer");
+        assert!(count > 0, "closed after {all}");
+        all.push_str(&String::from_utf8_lossy(&buffer[..count]));
+      }
+      read(&all).2
+    };
+    for _ in 0..3 {
+      assert_eq!(ask("/").await, "home");
+      assert_eq!(ask("/large.txt").await.len(), 3_000_000);
+      assert_eq!(ask("/no").await, "nothing is served here\n");
+    }
+    std::fs::write(folder.join("index.html"), "new").expect("a file");
+    std::fs::write(folder.join("no"), "yes").expect("a file");
+    sleep(Duration::from_millis(1100)).await;
+    assert_eq!(ask("/").await, "new");
+    assert_eq!(ask("/no").await, "yes");
+    let _ = std::fs::remove_dir_all(folder);
+  }
+
   #[tokio::test]
   async fn a_limiter_counts_in_the_lane_too() {
     let all = setup("limits", "").await;

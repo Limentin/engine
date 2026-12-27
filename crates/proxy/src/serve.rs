@@ -42,6 +42,7 @@ impl<'a> Visit<'a> {
     }
     let nothing = || Failure::new(StatusCode::NOT_FOUND, "nothing is served here");
     let folder = self.snapshot.folder(&files.folder).ok_or_else(nothing)?;
+    let folder = Arc::clone(folder);
     // The prefix alone is the folder without its slash.
     let is_prefix = is_stripped && path.path() == "/" && !self.known.sent_path.ends_with('/');
     let question = Question {

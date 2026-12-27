@@ -14,7 +14,9 @@ httpdate.workspace = true
 limentin-base.workspace = true
 limentin-config.workspace = true
 limentin-request.workspace = true
+limentin-workers.workspace = true
 mime_guess.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

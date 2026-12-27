@@ -139,10 +139,16 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+  use tokio::sync::Mutex;
+
   use super::*;
+
+  /// All tests have the same workers, and these count their connections.
+  static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
 
   #[tokio::test]
   async fn connections_go_to_the_least_busy_worker_and_stay_there() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     assert_eq!(number(), None);
     let mut loads = Vec::new();
     for _ in 0..count() * 3 {
@@ -163,6 +169,7 @@ mod tests {
 
   #[tokio::test]
   async fn a_worker_keeps_its_connections_unless_it_has_far_too_many() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     if count() < 2 {
       return;
     }
@@ -177,6 +184,7 @@ mod tests {
 
   #[tokio::test]
   async fn a_worker_prefers_itself() {
+    let _alone = ONE_AT_A_TIME.lock().await;
     let last = all().last().expect("a worker");
     let chosen = last.spawn(async { least_busy().is_some_and(Worker::is_this_thread) });
     assert!(chosen.await.expect("an answer"));

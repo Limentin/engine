@@ -10,6 +10,7 @@ mod again;
 mod answer;
 mod ask;
 mod chunks;
+mod disk;
 mod facts;
 mod head;
 mod io;
@@ -23,6 +24,7 @@ mod way;
 
 use std::borrow::Cow;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::task::Poll;
@@ -32,6 +34,7 @@ use http::HeaderValue;
 use limentin_base::Name;
 use limentin_client::TlsFacts;
 use limentin_config::{Config, Field};
+use limentin_files::Folder;
 use limentin_limits::{Limiters, caps};
 use limentin_observe::{Logs, Requests};
 use limentin_upstream::{Pool, Wires};
@@ -97,6 +100,8 @@ pub trait Rooms: Send + Sync {
   /// Whether somebody wants to see whole requests, or this address is for something else.
   fn is_closed(&self, address: SocketAddr) -> bool;
   fn pool(&self, name: &Name) -> Option<(&Pool, &Arc<Wires>)>;
+  /// A folder that a route serves.
+  fn folder(&self, path: &Path) -> Option<&Arc<Folder>>;
   fn counters(&self, server: &Name) -> Option<&Arc<caps::Counters>>;
   fn numbers(&self, server: &Name) -> Option<&Requests>;
   fn limiters(&self) -> &Limiters;
@@ -160,7 +165,7 @@ pub async fn serve<S>(
   leave: impl Future<Output = ()>,
 ) -> Outcome<S>
 where
-  S: AsyncRead + AsyncWrite + Send + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
   let mut leave = pin!(leave);
   let (mut buffer, mut clock, mut early) = (Buffer::default(), Clock::default(), Vec::new());

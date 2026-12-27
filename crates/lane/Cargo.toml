@@ -15,6 +15,7 @@ limentin-base.workspace = true
 limentin-client.workspace = true
 limentin-config.workspace = true
 limentin-expression.workspace = true
+limentin-files.workspace = true
 limentin-http.workspace = true
 limentin-limits.workspace = true
 limentin-message.workspace = true

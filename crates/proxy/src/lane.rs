@@ -3,12 +3,14 @@
 use std::borrow::Cow;
 use std::future::poll_fn;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::BodyExt;
 use limentin_base::Name;
 use limentin_config::{Config, Field};
+use limentin_files::Folder;
 use limentin_lane::{
   Again, Between, House, Known, Limits, Now, Outcome, Plan, Rooms, pass_one, serve,
 };
@@ -52,6 +54,10 @@ impl Rooms for Snapshot {
     Some((self.pools.get(name)?, &self.backend(name)?.wires))
   }
 
+  fn folder(&self, path: &Path) -> Option<&Arc<Folder>> {
+    self.folder(path)
+  }
+
   fn counters(&self, server: &Name) -> Option<&Arc<caps::Counters>> {
     self.counters(server)
   }
@@ -93,7 +99,7 @@ pub fn between(ends: &Ends) -> Between<'_> {
 /// Answers the requests of a connection until one isn't ordinary. That one comes back.
 pub async fn go<S>(stream: S, limits: Limits, gateway: &Gateway, ends: &Ends) -> Option<Again<S>>
 where
-  S: AsyncRead + AsyncWrite + Send + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
   let leave = ends.have_to_leave();
   match serve(stream, gateway, &between(ends), limits, leave).await {

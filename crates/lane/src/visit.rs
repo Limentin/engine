@@ -1,13 +1,14 @@
 //! One request on its way through the lane.
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use limentin_base::Name;
 use limentin_client::resolve;
 use limentin_config::{Config, Route, VirtualServer};
+use limentin_files::{Look, Page};
 use limentin_limits::caps;
 use limentin_request::{clean_path, merge_slashes, read_host};
 use limentin_rules::{path_for_backend, select_route, select_virtual_server};
@@ -87,7 +88,7 @@ pub async fn pass<S>(
   between: &Between<'_>,
 ) -> Step
 where
-  S: AsyncRead + AsyncWrite + Send + Unpin,
+  S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
   let mut headers = room();
   let request = match read_request(bytes, &mut headers) {
@@ -96,7 +97,7 @@ where
     Read::Whole(request) => request,
   };
   let rooms = house.rooms();
-  let Some(ready) = prepare(&request, &*rooms.0, between) else {
+  let Some(mut ready) = prepare(&request, &*rooms.0, between) else {
     return Step::Unusual;
   };
   let length = usize::try_from(request.length).ok();
@@ -108,6 +109,9 @@ where
   let Some(body) = bytes.get(request.size..size) else {
     return Step::Body(size);
   };
+  if !ready.find_file(&request).await {
+    return Step::Unusual;
+  }
   let mut client = Client { way, clock };
   client.way.is_watched = bytes.len() == size;
   client.way.is_last |= request.is_last;
@@ -128,14 +132,17 @@ pub async fn pass_one<T: ToClient>(
   between: &Between<'_>,
 ) -> Option<(limentin_message::Head, T)> {
   {
-    let mut headers = [httparse::EMPTY_HEADER; MOST_HEADERS];
+    // Only as many as there are, because the future of a request is moved around.
+    let count = MOST_HEADERS.min(1 + head.fields.len());
+    let mut headers = vec![httparse::EMPTY_HEADER; count];
     let request = take_apart(&head, &mut headers);
     let rooms = house.rooms();
     let ready = request.as_ref();
     let ready = ready.and_then(|request| prepare(request, &*rooms.0, between));
     let mut clock = Clock::default();
-    if let (Some(request), Some(ready)) = (&request, ready)
+    if let (Some(request), Some(mut ready)) = (&request, ready)
       && request.length <= LONGEST as u64
+      && ready.find_file(request).await
     {
       let whole = clock.within(BODY_TIMEOUT, |cx| stream.poll_whole(cx, LONGEST));
       if let Some(Some(body)) = whole.await {
@@ -165,6 +172,55 @@ struct Ready<'a> {
   server: &'a VirtualServer,
   /// The one for the path as it came.
   route: Option<&'a Route>,
+  /// What its folder has at the path.
+  page: Option<Arc<Page>>,
+}
+
+impl Ready<'_> {
+  /// Looks for the file if the route has a folder. `false`: the request isn't for the lane.
+  async fn find_file(&mut self, request: &Request<'_, '_>) -> bool {
+    let Some((route, files)) = self
+      .route
+      .and_then(|route| Some((route, route.files.as_ref()?)))
+    else {
+      return true;
+    };
+    if !matches!(request.method, Method::GET | Method::HEAD) {
+      return route.pool.is_some() && !(route.compression && self.server.compression.is_some());
+    }
+    let below = if route.strip_prefix {
+      let below = path_for_backend(route, &self.path, None);
+      let Some(below) = below else {
+        return false;
+      };
+      // The prefix alone is the folder without its slash.
+      let is_prefix = below.path() == "/" && !self.sent_path.ends_with('/');
+      Cow::Owned(if is_prefix { "" } else { below.path() }.to_owned())
+    } else {
+      Cow::Borrowed(&*self.sent_path)
+    };
+    let Some(folder) = self.rooms.folder(&files.folder) else {
+      return false;
+    };
+    let look = match folder.remember(files, &below) {
+      Some(look) => Some(look),
+      None => folder.look(files, &below).await,
+    };
+    let compression = self.server.compression.as_ref();
+    let compression = compression.filter(|_| route.compression);
+    match look {
+      // The lane doesn't pack anything.
+      Some(Look::File(page)) if compression.is_some_and(|one| page.is_to_be_packed(one)) => {
+        return false;
+      }
+      Some(Look::Nothing) if compression.is_some() => return false,
+      Some(Look::File(page)) => self.page = Some(page),
+      // The pool answers, or nobody does.
+      Some(Look::Nothing) => return files.otherwise.is_none(),
+      None => return false,
+    }
+    true
+  }
 }
 
 /// `None`: the request isn't for the lane.
@@ -192,6 +248,7 @@ fn prepare<'a>(
     sent_path,
     server,
     route,
+    page: None,
   })
 }
 
@@ -206,8 +263,10 @@ async fn answer<'a, W: Way>(
     between,
     server,
     route,
+    ref page,
     ..
   } = ready;
+  let page = page.clone();
   let mut visit = Visit::new(Known {
     rooms,
     between,
@@ -247,6 +306,7 @@ async fn answer<'a, W: Way>(
     rooms,
     server,
     route: None,
+    page,
     body,
     inside: None,
   };
@@ -314,23 +374,29 @@ fn introduce<'a>(visit: &mut Visit<'a>, config: &Config, request: &'a Request<'a
   }
 }
 
-enum Done {
+pub enum Done {
   /// The client has its answer.
   Good,
   Broken,
 }
 
-struct Trip<'a> {
-  rooms: &'a dyn Rooms,
-  server: &'a VirtualServer,
-  route: Option<&'a Route>,
+pub struct Trip<'a> {
+  pub rooms: &'a dyn Rooms,
+  pub server: &'a VirtualServer,
+  pub route: Option<&'a Route>,
+  page: Option<Arc<Page>>,
   body: &'a [u8],
   /// The request counts until its answer is through.
   inside: Option<caps::Inside>,
 }
 
 /// Where a request goes.
-struct Goal<'a> {
+enum Goal<'a> {
+  Page(Arc<Page>),
+  Server(Place<'a>),
+}
+
+struct Place<'a> {
   pool: &'a Name,
   path: Cow<'a, str>,
   idle: Duration,
@@ -348,7 +414,8 @@ impl<'a> Trip<'a> {
     route: Option<&'a Route>,
   ) -> Done {
     let goal = match self.choose(visit, route) {
-      Ok(goal) => goal,
+      Ok(Goal::Server(goal)) => goal,
+      Ok(Goal::Page(page)) => return self.send_page(visit, client, &page).await,
       Err(own) => return self.answer(visit, client, own).await,
     };
     let (Some(route), Some((pool, wires))) = (self.route, self.rooms.pool(goal.pool)) else {
@@ -421,6 +488,9 @@ impl<'a> Trip<'a> {
     if has_rules {
       visit.run(&route.rules)?;
     }
+    if let Some(page) = self.page.take().filter(|_| visit.pool.is_none()) {
+      return Ok(Goal::Page(page));
+    }
     let known = &visit.known;
     let query = known.query.as_deref();
     let path = if visit.is_rewritten {
@@ -439,13 +509,13 @@ impl<'a> Trip<'a> {
       visit.refuse(own)
     })?;
     let pool = visit.pool.or(route.pool.as_ref());
-    Ok(Goal {
+    Ok(Goal::Server(Place {
       pool: pool.ok_or_else(|| visit.refuse(nothing()))?,
       path,
       idle: route
         .idle
         .unwrap_or(self.rooms.config().limits.idle_timeout),
-    })
+    }))
   }
 
   /// The gateway answers itself.

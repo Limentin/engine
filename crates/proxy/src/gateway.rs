@@ -697,6 +697,7 @@ async fn look_after_files(gateway: Weak<Gateway>) {
       return;
     };
     gateway.read_new_files().await;
+    gateway.snapshot().tidy();
     gateway.save_usage().await;
     if warned.is_none_or(|warned| warned.elapsed() > WARN_AGAIN) {
       for certificate in gateway.snapshot().tls.status() {

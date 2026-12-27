@@ -153,7 +153,7 @@ allowed_external_dependencies = [
 name = "limentin-files"
 path = "crates/files"
 layer = "part"
-allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-request"]
+allowed_internal_dependencies = ["limentin-base", "limentin-config", "limentin-request", "limentin-workers"]
 allowed_external_dependencies = [
   "bytes",
   "cap-std",
@@ -162,6 +162,7 @@ allowed_external_dependencies = [
   "http-body-util",
   "httpdate",
   "mime_guess",
+  "rustix",
   "serde_json",
   "tokio",
 ]
@@ -420,7 +421,7 @@ allowed_external_dependencies = ["bytes", "futures-util", "h2", "http", "http-bo
 name = "limentin-lane"
 path = "crates/lane"
 layer = "assembly"
-allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-http", "limentin-limits", "limentin-message", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
+allowed_internal_dependencies = ["limentin-base", "limentin-client", "limentin-config", "limentin-expression", "limentin-files", "limentin-http", "limentin-limits", "limentin-message", "limentin-observe", "limentin-request", "limentin-rules", "limentin-upstream", "limentin-workers"]
 allowed_external_dependencies = ["bytes", "fastrand", "http", "httparse", "httpdate", "tokio"]
 
 [[packages]]
