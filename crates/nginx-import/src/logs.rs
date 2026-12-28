@@ -405,7 +405,7 @@ mod tests {
     ));
     all.has("file = \"/var/log/limentin/access.log\"");
     all.has("file = \"/var/log/limentin/shop-all.log\"");
-    all.has("disk = { folder = \"/var/cache/limentin/nginx\", mb = 1 }");
+    all.has("disk = { folder = \"/var/cache/limentin/nginx\", mb = 1, answers = 8000 }");
     all.says("it goes to /var/log/limentin/access.log, because NGINX still writes");
     assert_eq!(all.report.different, 2, "{}", all.report.text);
 

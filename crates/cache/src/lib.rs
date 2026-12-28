@@ -105,8 +105,9 @@ impl<T: Clone + Send + Sync + 'static> Cache<T> {
   #[must_use]
   pub fn start(config: limentin_config::Cache) -> Arc<Self> {
     let disk = config.disk.as_ref();
+    let (most, answers) = disk.map_or((0, 0), |disk| (disk.most, disk.answers));
     let cache = Arc::new(Self {
-      store: Store::new(config.memory, disk.map_or(0, |disk| disk.most)),
+      store: Store::new(config.memory, most, answers),
       disk: disk.map(|disk| Arc::new(Disk::new(&disk.folder))),
       config,
       writes: Semaphore::new(MOST_WRITES),

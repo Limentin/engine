@@ -58,6 +58,11 @@ mod tests {
     for (cache, rule, wanted) in [
       ("", "\"d\"", "no cache named d"),
       ("memory_mb = 0", "\"c\"", "memory_mb"),
+      (
+        "disk = { folder = \"/a\", mb = 1, answers = 0 }",
+        "\"c\"",
+        "answers",
+      ),
       ("memory_mb = 1\nlargest_mb = 2", "\"c\"", "largest_mb"),
       ("disk = { folder = \"\", mb = 1 }", "\"c\"", "folder"),
       ("disk = { folder = \"/a\", mb = 0 }", "\"c\"", "mb"),

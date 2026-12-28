@@ -71,6 +71,7 @@ The first rule keeps what the server allows with `Cache-Control`. The second one
 
 - **A thousand visitors for one page are one request** for your server.
 - **Nobody gets the page of somebody else:** answers for clients with cookies or passwords are only kept when the server allows it itself, and an answer that sets a cookie never.
+- **The disk has two limits:** `mb` for the room, and `answers` for how many there are, 500,000 without it. When one is reached, the answer goes that nobody has asked for the longest. The gateway holds a list of them in memory, so raise `answers` for a cache of many small files, and lower it on a computer with little memory.
 - **Is it from the cache?** `limentin explain`, the header `Cache-Status` with `tell_clients = true`, or `${cache}` in the log: `hit`, `miss` and so on.
 
 After a change that can't wait:

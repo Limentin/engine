@@ -8,6 +8,8 @@ use crate::scope::{Meaning, Scope, is_true, variables};
 use crate::values::networks_of;
 use crate::words::{size, time};
 
+/// As NGINX's documentation says it for `keys_zone`.
+const ANSWERS_IN_A_MEGABYTE: u64 = 8000;
 const NOT_KEPT: &str = "So nothing is kept here";
 
 impl<'a> Import<'a> {
@@ -424,13 +426,20 @@ impl<'a> Import<'a> {
       .and_then(|text| size(text).ok())
       .unwrap_or(1 << 30);
     let mb = u32::try_from(most >> 20).unwrap_or(u32::MAX).max(1);
-    entries.push(entry(
-      "disk",
-      table(vec![
-        entry("folder", place.as_deref().unwrap_or(folder)),
-        entry("mb", mb),
-      ]),
-    ));
+    let mut disk = vec![
+      entry("folder", place.as_deref().unwrap_or(folder)),
+      entry("mb", mb),
+    ];
+    // NGINX gives a size for the list of its answers.
+    let zone = option(path, "keys_zone").and_then(|zone| zone.split(':').nth(1));
+    if let Some(list) = zone.and_then(|text| size(text).ok()) {
+      let answers = (list >> 10) * ANSWERS_IN_A_MEGABYTE / 1024;
+      disk.push(entry(
+        "answers",
+        u32::try_from(answers).unwrap_or(u32::MAX).max(1),
+      ));
+    }
+    entries.push(entry("disk", table(disk)));
     let comment = format!("{} {}", path.place, path.show());
     self
       .caches
@@ -542,7 +551,7 @@ mod tests {
          location /any {{ proxy_cache a; proxy_cache_valid any 1m; proxy_ignore_headers Set-Cookie Cache-Control; {TO} }}
        }}"
     ))
-    .has("[[caches]]\nname = \"a\"\ndisk = { folder = \"/var/cache/a\", mb = 1024 }")
+    .has("[[caches]]\nname = \"a\"\ndisk = { folder = \"/var/cache/a\", mb = 1024, answers = 80000 }")
     .has(
       "{ when = \"!(cookie.n && cookie.n != '0')\", cache = { in = \"a\", statuses = { 200 = 600, 302 = 600, 404 = 60 }, stale_on_error_seconds = 86400, stale_while_refresh_seconds = 86400 } },",
     )

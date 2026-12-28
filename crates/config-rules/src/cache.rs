@@ -29,6 +29,8 @@ pub struct Disk {
   pub folder: PathBuf,
   /// In bytes.
   pub most: u64,
+  /// How many answers.
+  pub answers: u64,
 }
 
 /// How a rule uses a cache.
@@ -87,6 +89,7 @@ pub fn check_cache(cache: file::Cache) -> Result<Cache> {
     Some(disk) => Some(Disk {
       folder: disk.folder.into(),
       most: bytes("disk: mb", disk.mb)?,
+      answers: above_zero(&format!("{what}: disk: answers"), disk.answers)?.into(),
     }),
   };
   Ok(Cache {

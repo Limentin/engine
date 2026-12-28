@@ -80,6 +80,7 @@ mod tests {
       disk: disk.map(|folder| Disk {
         folder: folder.to_owned(),
         most: 16 * MEGABYTE,
+        answers: 1000,
       }),
       largest: MEGABYTE,
     }

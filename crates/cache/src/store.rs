@@ -22,6 +22,9 @@ const MOST_VARIANTS: usize = 64;
 const OVERHEAD: usize = 1500;
 /// The same for each header.
 const OVERHEAD_OF_HEADER: usize = 120;
+/// What an answer on disk may take in memory for its address and the like, in bytes, before it counts
+/// as more than one. Otherwise a client could fill the memory with a few long addresses.
+const ONE_ON_DISK: usize = 1024;
 /// Purges that answers on their way are compared with.
 const MOST_PURGES: usize = 1000;
 /// Keys of answers that can't be kept, for each shard, and how long that is remembered.
@@ -67,6 +70,18 @@ pub struct Stored {
   /// Of its file.
   pub name: String,
   pub size: u64,
+}
+
+impl Stored {
+  /// How many answers it counts as in the list of them.
+  fn weight(&self) -> u64 {
+    let vary = self.vary.iter();
+    let vary =
+      vary.map(|(name, value)| name.as_str().len() + value.as_ref().map_or(0, String::len));
+    let tags = self.tags.iter().map(String::len);
+    let all = self.key.address.len() + self.key.more.len() + vary.chain(tags).sum::<usize>();
+    1 + u64::try_from(all / ONE_ON_DISK).unwrap_or(u64::MAX - 1)
+  }
 }
 
 /// What to throw away.
@@ -194,25 +209,31 @@ pub struct Store {
   hasher: RandomState,
   most_memory: u64,
   most_disk: u64,
+  /// How many answers may be there.
+  most_on_disk: u64,
   pub memory: AtomicU64,
   pub disk: AtomicU64,
   pub entries: AtomicUsize,
   pub entries_on_disk: AtomicUsize,
+  /// The same, but long ones count as several.
+  weight_on_disk: AtomicU64,
   clock: AtomicU64,
   purges: Mutex<VecDeque<(u64, Purge)>>,
 }
 
 impl Store {
-  pub fn new(most_memory: u64, most_disk: u64) -> Self {
+  pub fn new(most_memory: u64, most_disk: u64, most_on_disk: u64) -> Self {
     Self {
       shards: (0..SHARDS).map(|_| Mutex::new(Shard::new())).collect(),
       hasher: RandomState::new(),
       most_memory,
       most_disk,
+      most_on_disk,
       memory: AtomicU64::new(0),
       disk: AtomicU64::new(0),
       entries: AtomicUsize::new(0),
       entries_on_disk: AtomicUsize::new(0),
+      weight_on_disk: AtomicU64::new(0),
       clock: AtomicU64::new(1),
       purges: Mutex::new(VecDeque::new()),
     }
@@ -349,12 +370,14 @@ impl Store {
         name = stored.name.clone();
         self.disk.fetch_add(stored.size, Ordering::Relaxed);
         self.entries_on_disk.fetch_add(1, Ordering::Relaxed);
+        let weight = stored.weight();
+        self.weight_on_disk.fetch_add(weight, Ordering::Relaxed);
         variants.push(Arc::new(stored));
       }
     }
     let mut names = self.count_out_of_disk(&gone);
     names.retain(|gone| *gone != name);
-    while self.disk.load(Ordering::Relaxed) > self.most_disk {
+    while self.is_disk_full() {
       let oldest = self.oldest(|shard| Some(shard.disk.peek_lru()?.1.used));
       let Some(mut shard) = oldest else {
         break;
@@ -367,9 +390,16 @@ impl Store {
     names
   }
 
+  fn is_disk_full(&self) -> bool {
+    self.disk.load(Ordering::Relaxed) > self.most_disk
+      || self.weight_on_disk.load(Ordering::Relaxed) > self.most_on_disk
+  }
+
   fn count_out_of_disk(&self, gone: &[Arc<Stored>]) -> Vec<String> {
     let size = gone.iter().map(|stored| stored.size).sum();
     self.disk.fetch_sub(size, Ordering::Relaxed);
+    let weight = gone.iter().map(|stored| stored.weight()).sum();
+    self.weight_on_disk.fetch_sub(weight, Ordering::Relaxed);
     self
       .entries_on_disk
       .fetch_sub(gone.len(), Ordering::Relaxed);
@@ -584,7 +614,7 @@ mod tests {
 
   #[test]
   fn each_variant_has_its_place() {
-    let store = Store::new(1 << 20, 0);
+    let store = Store::new(1 << 20, 0, 1000);
     store.put(entry(&store, "a", Some("fr"), "1"));
     store.put(entry(&store, "a", Some("en"), "2"));
     store.put(entry(&store, "a", Some("fr"), "3"));
@@ -602,7 +632,7 @@ mod tests {
 
   #[test]
   fn what_nobody_asks_for_makes_room() {
-    let store = Store::new(200_000, 0);
+    let store = Store::new(200_000, 0, 1000);
     for number in 0..10_000 {
       store.put(entry(&store, &number.to_string(), None, ""));
     }
@@ -631,7 +661,7 @@ mod tests {
   #[test]
   fn purges_by_address_prefix_and_tag() {
     let there = |purge: Purge| {
-      let store = Store::new(1 << 20, 1 << 20);
+      let store = Store::new(1 << 20, 1 << 20, 1000);
       store.put(entry(&store, "https://a/x", None, "red"));
       store.put(entry(&store, "https://a/x?1", None, "blue"));
       store.put(entry(&store, "https://b/x", Some("fr"), "red"));
@@ -648,7 +678,7 @@ mod tests {
 
   #[test]
   fn an_answer_that_was_on_its_way_during_a_purge_is_not_kept() {
-    let store = Store::new(1 << 20, 1 << 20);
+    let store = Store::new(1 << 20, 1 << 20, 1000);
     let old = entry(&store, "a", None, "red");
     let other = entry(&store, "b", None, "blue");
     store.purge(&Purge::Tag("red".into()));
@@ -673,7 +703,7 @@ mod tests {
 
   #[test]
   fn the_disk_has_a_limit_too() {
-    let store = Store::new(0, 10_000);
+    let store = Store::new(0, 10_000, 1000);
     let mut gone = 0;
     for number in 0..100 {
       let stored = stored(&number.to_string(), &number.to_string());
@@ -688,10 +718,38 @@ mod tests {
     assert!(files.is_empty());
   }
 
+  #[test]
+  fn the_list_of_the_disk_has_a_limit_of_its_own() {
+    let store = Store::new(0, u64::MAX, 100);
+    let put = |address: &str| {
+      let gone = store.put_on_disk(stored(address, address), store.now(), false);
+      let weight = store.weight_on_disk.load(Ordering::Relaxed);
+      assert!(weight <= 100, "{weight}");
+      gone
+    };
+    for number in 0..100 {
+      assert!(put(&number.to_string()).is_empty(), "{number}");
+    }
+    // Somebody still wants the first one, so the second one goes.
+    let first = store.find_on_disk(&key("0"), &HeaderMap::new());
+    assert!(first.is_some());
+    assert_eq!(put("100"), ["1"]);
+    assert_eq!(store.entries_on_disk.load(Ordering::Relaxed), 100);
+    // One with 20 KB takes the place of many.
+    assert_eq!(put(&"x".repeat(20 * 1024)).len(), 21);
+    // One that is longer than everything together isn't kept.
+    let long = "y".repeat(200 * 1024);
+    assert!(put(&long).contains(&long));
+    store.purge(&Purge::All);
+    put("a");
+    store.purge(&Purge::All);
+    assert_eq!(store.weight_on_disk.load(Ordering::Relaxed), 0);
+  }
+
   /// A client chooses these values, and they are kept with each answer.
   #[test]
   fn what_a_client_sent_counts_as_memory() {
-    let store = Store::new(1 << 20, 0);
+    let store = Store::new(1 << 20, 0, 1000);
     for number in 0..100 {
       let language = format!("{number}{}", "x".repeat(50_000));
       store.put(entry(&store, &number.to_string(), Some(&language), "1"));
@@ -703,7 +761,7 @@ mod tests {
   /// Or a client could fill the memory with long addresses whose answers nobody may keep.
   #[test]
   fn long_addresses_that_pass_are_not_held() {
-    let store = Store::new(1 << 20, 0);
+    let store = Store::new(1 << 20, 0, 1000);
     let long = key(&"x".repeat(50_000));
     store.let_pass(&long);
     assert!(store.is_passing(&long));

@@ -263,6 +263,15 @@ pub struct Disk {
   pub folder: String,
   /// How much room it takes.
   pub mb: u32,
+  /// How many answers it keeps. Then the one goes that nobody has asked for the longest. The list of
+  /// them is in memory, with about 0.7 KB for each. One with a long address or long tags counts as
+  /// several.
+  #[serde(default = "answers")]
+  pub answers: u32,
+}
+
+fn answers() -> u32 {
+  500_000
 }
 
 fn memory() -> u32 {
