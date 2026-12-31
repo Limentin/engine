@@ -12,8 +12,7 @@ description: |
   gRPC, WebRTC, MQTT and DNS, a config API, a web console and certificates that it
   gets by itself.
 homepage: https://github.com/Limentin
-# Until a licence is chosen.
-license: All rights reserved
+license: Apache-2.0
 
 overrides:
   deb:

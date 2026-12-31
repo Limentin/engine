@@ -69,3 +69,7 @@ The static image runs the same way, but what a config needs has to be mounted:
 - A socket for `limentin status` needs its folder: `--tmpfs /run/limentin:uid=65532`. Then `docker exec <container> /limentin status` works.
 
 The image of a release is a third one. `packaging/image.sh` makes it out of the finished archives, with the console in it.
+
+## Licence
+
+[Apache 2.0](LICENSE). The code in `vendor/` and the OWASP rules in `crates/waf/crs` have their own licence files.
